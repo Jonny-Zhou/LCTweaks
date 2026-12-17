@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-17 13:15",
+  "date": "2026-12-17 13:20",
   "dylib": "LCDesktop.dylib",
-  "notes": "修复桌面模式下点 LC 悬浮按钮不回本体的问题；壁纸设置与 LC 本体一致，壁纸转场回读、后台解码换图",
-  "sha256": "7363fc7a6fd5e5f504c8e3edec2e1b5ea48b5b21074b30bba95d51d50183e977",
-  "size": 247616,
-  "version": "1.0.15"
+  "notes": "修复点「立即重启」后只退出不重开的问题：重启后自动重新打开 LiveContainer",
+  "sha256": "946a35a4bec3576a591a488b6bcfed29a327739c87b369ff2d1ea7e7cfef0619",
+  "size": 248256,
+  "version": "1.0.16"
 }
