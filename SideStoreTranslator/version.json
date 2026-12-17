@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-17 14:59",
+  "date": "2026-12-17 15:45",
   "dylib": "SideStoreTranslator.dylib",
-  "notes": "新增：SideStore 简体中文翻译模块，覆盖内嵌 SideStore 全部界面文案；支持在线更新，外部 zh-Hans.json 可自行修订。",
-  "sha256": "e4926a2129b41e1b7da9f174ff5ed64ec609f639f553cf0183637045364ff1fd",
-  "size": 176552,
-  "version": "1.0.0"
+  "notes": "优化：模块改为平铺在 Tweaks 根目录（与 LCDesktop 同规矩），旧文件夹副本自动迁移清理；翻译表不变。",
+  "sha256": "bec0f73c90ef7aab127a0c523903b234411e766f58299d0139b920fd721940d6",
+  "size": 176560,
+  "version": "1.0.1"
 }
