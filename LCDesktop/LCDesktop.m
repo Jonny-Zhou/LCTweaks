@@ -50,7 +50,7 @@
 - (UIImage *)iconIsDarkIcon:(BOOL)isDarkIcon;
 @end
 
-static NSString *const LCDVersion = @"1.0.32";
+static NSString *const LCDVersion = @"1.0.48";
 
 // MARK: - 日志
 
@@ -343,6 +343,134 @@ static NSComparisonResult LCDCompareAppNames(LCDAppItem *a, LCDAppItem *b) {
 - (BOOL)isFolder { return self.folder != nil; }
 @end
 
+// MARK: - 软件更新角标（LC 本体判定、LCD 只读展示）
+//
+// LC（.26 起）把去重后的可更新客体 BID 写入 Documents/LCUpdateBadges.json
+// （{"bids":[…],"timestamp":…,"enabled":bool}），判定重算时更新。LCD 在桌面
+// 显示与客体刷新时重读（文件戳未变则跳过解析），图标右上角按 iOS 主屏幕
+// 角标规格（红胶囊、白字 14pt semibold、高 24、最小宽 24、横向内边距 6、
+// 角标中心落在图标右上角外偏 (1,-1)）显示计数：app 为 1，文件夹为其内
+// 可更新 app 数。ZC 的 HomeSourcesIcon 角标（20×20、12pt）真机对照偏小，
+// 已弃用；ZC 按 iOS 26.5 实测的堆叠角标（23pt、中心外偏 1pt）与此一致。
+// 「软件更新提醒」开关与 LC 同步：LC defaults 键 LCUpdateReminderEnabled 与
+// json 的 enabled 标志双写互读——LCD 拨动时两处都写；刷新时 json 带 enabled
+// 则采纳并回写 defaults（LC 判定重算的写出最新）。关时桌面不显示角标。
+// 旧版 LC 无此文件 → 无角标（fail closed，不误报）。
+
+static NSString *const LCDUpdateBadgesChangedNotification = @"LCDUpdateBadgesChanged";
+static NSSet<NSString *> *LCDUpdatableBIDs = nil;
+static BOOL LCDUpdateReminderOn = YES;
+static NSString *LCDUpdateBadgesStamp = nil;
+
+static NSString *LCDUpdateBadgesPath(void) {
+    return [LCDDocumentsPath() stringByAppendingPathComponent:@"LCUpdateBadges.json"];
+}
+
+// 从 json 提取 BID 集：容忍 LC 侧几种合理形状（bids/bundleIdentifiers/
+// bundleIDs/apps/updatable 数组，元素为字符串或带 BID 键的字典；顶层数组；
+// 或以 BID 为键的字典）。
+static NSSet<NSString *> *LCDExtractUpdatableBIDs(id json) {
+    NSMutableSet<NSString *> *out = [NSMutableSet set];
+    NSArray *list = nil;
+    if ([json isKindOfClass:[NSArray class]]) {
+        list = json;
+    } else if ([json isKindOfClass:[NSDictionary class]]) {
+        for (NSString *key in @[@"bids", @"bundleIdentifiers", @"bundleIDs", @"apps", @"updatable"]) {
+            if ([json[key] isKindOfClass:[NSArray class]]) { list = json[key]; break; }
+        }
+        if (!list) {
+            for (NSString *key in json) {
+                if ([key containsString:@"."]) [out addObject:key];
+            }
+            return out;
+        }
+    }
+    for (id el in list ?: @[]) {
+        if ([el isKindOfClass:[NSString class]] && [el length]) {
+            [out addObject:el];
+        } else if ([el isKindOfClass:[NSDictionary class]]) {
+            for (NSString *key in @[@"bundleIdentifier", @"bid", @"bundleID", @"id"]) {
+                if ([el[key] isKindOfClass:[NSString class]] && [el[key] length]) { [out addObject:el[key]]; break; }
+            }
+        }
+    }
+    return out;
+}
+
+// 重读角标数据：桌面显示、客体刷新、设置页打开时调用。文件戳（大小+修改
+// 时间）未变且已读过则直接返回；变化时更新全局并广播，图标视图各自刷新。
+static void LCDRefreshUpdateBadges(void) {
+    NSString *path = LCDUpdateBadgesPath();
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    NSString *stamp = attrs ? [NSString stringWithFormat:@"%llu-%f",
+        (unsigned long long)attrs.fileSize, attrs.fileModificationDate.timeIntervalSince1970] : @"missing";
+    if (LCDUpdatableBIDs && [stamp isEqualToString:LCDUpdateBadgesStamp]) return;
+    LCDUpdateBadgesStamp = stamp;
+    NSSet<NSString *> *bids = [NSSet set];
+    id json = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (data) json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (json) bids = LCDExtractUpdatableBIDs(json);
+    // 开关状态：json 的 enabled 优先（LC 写出最新），采纳后回写 defaults 同步；
+    // json 无此键时读 defaults（LC 键及别名）；都没有默认开。
+    NSUserDefaults *defs = [NSUserDefaults standardUserDefaults];
+    BOOL on = YES;
+    if ([json isKindOfClass:[NSDictionary class]] && [json[@"enabled"] isKindOfClass:[NSNumber class]]) {
+        on = [json[@"enabled"] boolValue];
+        [defs setBool:on forKey:@"LCUpdateReminderEnabled"];
+    } else {
+        for (NSString *key in @[@"LCUpdateReminderEnabled", @"LCUpdateBadgesEnabled", @"LCShowUpdateBadges"]) {
+            if ([defs objectForKey:key]) { on = [defs boolForKey:key]; break; }
+        }
+    }
+    BOOL changed = !LCDUpdatableBIDs || ![bids isEqualToSet:LCDUpdatableBIDs] || on != LCDUpdateReminderOn;
+    LCDUpdatableBIDs = bids;
+    LCDUpdateReminderOn = on;
+    if (changed) {
+        LCDLog(@"updatebadges: %lu updatable, reminder=%d", (unsigned long)bids.count, on);
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCDUpdateBadgesChangedNotification object:nil];
+    }
+}
+
+static BOOL LCDUpdateReminderEnabled(void) {
+    LCDRefreshUpdateBadges();
+    return LCDUpdateReminderOn;
+}
+
+// 设置页拨动「软件更新提醒」：defaults 与 json 双写（json 保留 bids 等既有
+// 字段，只改 enabled 与 timestamp），立即广播刷新桌面角标。
+static void LCDSetUpdateReminderEnabled(BOOL on) {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"LCUpdateReminderEnabled"];
+    NSString *path = LCDUpdateBadgesPath();
+    NSMutableDictionary *json = [NSMutableDictionary dictionary];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if ([parsed isKindOfClass:[NSDictionary class]]) [json addEntriesFromDictionary:parsed];
+    if (!json[@"bids"]) json[@"bids"] = LCDUpdatableBIDs.allObjects ?: @[];
+    json[@"enabled"] = @(on);
+    json[@"timestamp"] = @((long long)[NSDate date].timeIntervalSince1970);
+    NSData *out = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
+    if (out) [out writeToFile:path atomically:YES];
+    LCDUpdateBadgesStamp = nil; // 强制下次刷新重读
+    LCDUpdateReminderOn = on;
+    LCDLog(@"updatebadges: reminder set %d (defaults+json)", on);
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCDUpdateBadgesChangedNotification object:nil];
+}
+
+// 条目角标数：app 可更新=1；文件夹=其内可更新 app 数。提醒关或无数据=0。
+static NSInteger LCDUpdateBadgeCountForEntry(LCDEntry *entry) {
+    if (!entry || !LCDUpdateReminderOn || !LCDUpdatableBIDs.count) return 0;
+    if (entry.folder) {
+        NSInteger n = 0;
+        for (LCDAppItem *app in entry.folder.items) {
+            if (app.bundleIdentifier.length && [LCDUpdatableBIDs containsObject:app.bundleIdentifier]) n++;
+        }
+        return n;
+    }
+    NSString *bid = entry.app.bundleIdentifier;
+    return bid.length && [LCDUpdatableBIDs containsObject:bid] ? 1 : 0;
+}
+
 // LC 的客体目录：Documents/Applications 与 AppGroup/LiveContainer/Applications（LCPath）。
 static NSArray<NSString *> *LCDBundleDirectories(void) {
     NSMutableArray *dirs = [NSMutableArray array];
@@ -353,6 +481,318 @@ static NSArray<NSString *> *LCDBundleDirectories(void) {
         if (group) [dirs addObject:[[group.path stringByAppendingPathComponent:@"LiveContainer"] stringByAppendingPathComponent:@"Applications"]];
     }
     return dirs;
+}
+
+// MARK: - 客体图标：包内原图（与 LC 本体 .31 同路）
+//
+// IconServices 渲染图把图面内缩、边距里烘了投影，暗色图标边缘读成一圈黑边。
+// 桌面图标改走客体包内原图：只切系统 squircle 圆角（0.2237 连续角），
+// 不裁切、不描边、不烘投影；图自带圆角 alpha 的原样显示。取图顺序：
+// LC .31 的 V3 缓存文件 → 桌面自有缓存 → 包内原图提取（松散图标文件 /
+// Assets.car 按外观取）→ LCAppInfo 的图标兜底。
+
+@interface LCDCUICatalog : NSObject
+- (instancetype)initWithURL:(NSURL *)url error:(NSError **)error;
+- (UIImage *)imageWithName:(NSString *)name scaleFactor:(CGFloat)scaleFactor;
+@end
+
+static CGSize LCDIconPixelSize(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    return cg ? CGSizeMake(CGImageGetWidth(cg), CGImageGetHeight(cg)) : CGSizeZero;
+}
+
+static BOOL LCDIconRawUsable(UIImage *image) {
+    CGSize px = LCDIconPixelSize(image);
+    if (px.width < 120 || px.height < 120) return NO;
+    return fabs(px.width - px.height) <= MAX(px.width, px.height) * 0.02;
+}
+
+static BOOL LCDIconCornersTransparent(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return NO;
+    const size_t side = 16;
+    uint8_t pixels[16 * 16 * 4] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, side, side, 8, side * 4, space,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) return NO;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, side, side), cg);
+    CGContextRelease(ctx);
+    const size_t corners[4] = {0, (side - 1) * 4, (side - 1) * side * 4, ((side - 1) * side + (side - 1)) * 4};
+    for (int i = 0; i < 4; i++) {
+        if (pixels[corners[i] + 3] >= 128) return NO;
+    }
+    return YES;
+}
+
+static UIImage *LCDIconSystemCornerImage(UIImage *image) {
+    if (!image.CGImage) return image;
+    if (LCDIconCornersTransparent(image)) return image;
+    CGSize px = LCDIconPixelSize(image);
+    CGFloat side = MIN(MAX(px.width, px.height), 512);
+    if (side <= 0) return image;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = 1;
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side) format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull context) {
+        CGContextSetInterpolationQuality(context.CGContext, kCGInterpolationHigh);
+        CALayer *iconLayer = [CALayer layer];
+        iconLayer.frame = CGRectMake(0, 0, side, side);
+        iconLayer.contents = (id)image.CGImage;
+        iconLayer.contentsGravity = kCAGravityResizeAspectFill;
+        iconLayer.contentsScale = 1;
+        iconLayer.cornerRadius = side * 0.2237;
+        iconLayer.cornerCurve = kCACornerCurveContinuous;
+        iconLayer.masksToBounds = YES;
+        [iconLayer renderInContext:context.CGContext];
+    }];
+}
+
+static BOOL LCDIconImagesLookSame(UIImage *a, UIImage *b) {
+    if (!a.CGImage || !b.CGImage) return NO;
+    const size_t side = 24;
+    uint8_t pa[24 * 24 * 4] = {0};
+    uint8_t pb[24 * 24 * 4] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ca = CGBitmapContextCreate(pa, side, side, 8, side * 4, space,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef cb = CGBitmapContextCreate(pb, side, side, 8, side * 4, space,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ca || !cb) {
+        if (ca) CGContextRelease(ca);
+        if (cb) CGContextRelease(cb);
+        return NO;
+    }
+    CGContextDrawImage(ca, CGRectMake(0, 0, side, side), a.CGImage);
+    CGContextDrawImage(cb, CGRectMake(0, 0, side, side), b.CGImage);
+    CGContextRelease(ca);
+    CGContextRelease(cb);
+    return memcmp(pa, pb, sizeof(pa)) == 0;
+}
+
+static NSDictionary *LCDIconBundleInfo(NSString *bundlePath) {
+    return [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+}
+
+static NSString *LCDPrimaryIconName(NSString *bundlePath) {
+    NSDictionary *info = LCDIconBundleInfo(bundlePath);
+    for (NSString *key in @[@"CFBundleIcons", @"CFBundleIcons~ipad"]) {
+        NSDictionary *icons = info[key];
+        if (![icons isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
+        if (![primary isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = primary[@"CFBundleIconName"];
+        if ([name isKindOfClass:NSString.class] && name.length > 0) return name;
+        NSArray *files = primary[@"CFBundleIconFiles"];
+        if ([files isKindOfClass:NSArray.class]) {
+            for (id file in files) {
+                if ([file isKindOfClass:NSString.class] && [file length] > 0) return file;
+            }
+        }
+    }
+    NSString *topLevelName = info[@"CFBundleIconName"];
+    if ([topLevelName isKindOfClass:NSString.class] && topLevelName.length > 0) return topLevelName;
+    return @"AppIcon";
+}
+
+static UIImage *LCDRawIconFromLooseFiles(NSString *bundlePath) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSDictionary *info = LCDIconBundleInfo(bundlePath);
+    NSMutableArray<NSString *> *stems = [NSMutableArray array];
+    for (NSString *key in @[@"CFBundleIcons", @"CFBundleIcons~ipad"]) {
+        NSDictionary *icons = info[key];
+        if (![icons isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
+        if (![primary isKindOfClass:NSDictionary.class]) continue;
+        NSArray *files = primary[@"CFBundleIconFiles"];
+        if ([files isKindOfClass:NSArray.class]) {
+            for (id file in files) {
+                if ([file isKindOfClass:NSString.class] && [file length] > 0) [stems addObject:file];
+            }
+        }
+    }
+    NSArray *topFiles = info[@"CFBundleIconFiles"];
+    if ([topFiles isKindOfClass:NSArray.class]) {
+        for (id file in topFiles) {
+            if ([file isKindOfClass:NSString.class] && [file length] > 0) [stems addObject:file];
+        }
+    }
+    NSString *single = info[@"CFBundleIconFile"];
+    if ([single isKindOfClass:NSString.class] && single.length > 0) [stems addObject:single];
+    for (NSString *stem in stems) {
+        NSString *base = stem;
+        if ([base.lowercaseString hasSuffix:@".png"]) base = [base substringToIndex:base.length - 4];
+        for (NSString *suffix in @[@".png", @"@3x.png", @"@2x.png", @"@3x~ipad.png", @"@2x~ipad.png", @"~ipad.png", @"@1x.png"]) {
+            [candidates addObject:[base stringByAppendingString:suffix]];
+        }
+        [candidates addObject:stem];
+    }
+    for (NSString *name in [fm contentsOfDirectoryAtPath:bundlePath error:nil]) {
+        NSString *lower = name.lowercaseString;
+        if ([lower hasSuffix:@".png"] && [lower containsString:@"appicon"]) {
+            [candidates addObject:name];
+        }
+    }
+    UIImage *best = nil;
+    CGFloat bestSide = 0;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *name in candidates) {
+        if ([seen containsObject:name]) continue;
+        [seen addObject:name];
+        NSString *path = [bundlePath stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:path]) continue;
+        UIImage *image = [UIImage imageWithContentsOfFile:path];
+        if (!LCDIconRawUsable(image)) continue;
+        CGFloat side = MIN(CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage));
+        if (side > bestSide) {
+            bestSide = side;
+            best = image;
+        }
+    }
+    return best;
+}
+
+static UIImage *LCDIconFromCatalogAppearance(id catalog, NSString *name, NSInteger appearance) {
+    SEL sel = @selector(imageWithName:scaleFactor:deviceIdiom:deviceSubtype:displayGamut:layoutDirection:appearance:);
+    if (![catalog respondsToSelector:sel]) return nil;
+    UIImage *result = nil;
+    @try {
+        NSMethodSignature *sig = [catalog methodSignatureForSelector:sel];
+        if (!sig) return nil;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = catalog;
+        inv.selector = sel;
+        double scale = 3.0;
+        long long idiom = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? 2 : 1;
+        unsigned long long subtype = 0;
+        long long gamut = 0;
+        long long direction = 0;
+        long long appearanceValue = appearance;
+        [inv setArgument:&name atIndex:2];
+        [inv setArgument:&scale atIndex:3];
+        [inv setArgument:&idiom atIndex:4];
+        [inv setArgument:&subtype atIndex:5];
+        [inv setArgument:&gamut atIndex:6];
+        [inv setArgument:&direction atIndex:7];
+        [inv setArgument:&appearanceValue atIndex:8];
+        [inv invoke];
+        [inv getReturnValue:&result];
+    } @catch (NSException *e) {
+        return nil;
+    }
+    return LCDIconRawUsable(result) ? result : nil;
+}
+
+static UIImage *LCDRawIconFromCatalog(NSString *bundlePath, BOOL dark) {
+    NSString *catalogPath = [bundlePath stringByAppendingPathComponent:@"Assets.car"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:catalogPath]) return nil;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSString *primary = LCDPrimaryIconName(bundlePath);
+    if (primary.length > 0) [names addObject:primary];
+    if (![names containsObject:@"AppIcon"]) [names addObject:@"AppIcon"];
+
+    NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
+    if (bundle) {
+        UITraitCollection *style = [UITraitCollection traitCollectionWithUserInterfaceStyle:dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight];
+        UITraitCollection *scale = [UITraitCollection traitCollectionWithDisplayScale:3.0];
+        UITraitCollection *traits = [UITraitCollection traitCollectionWithTraitsFromCollections:@[style, scale]];
+        for (NSString *name in names) {
+            UIImage *image = [UIImage imageNamed:name inBundle:bundle compatibleWithTraitCollection:traits];
+            if (LCDIconRawUsable(image)) return image;
+        }
+    }
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI", RTLD_LAZY | RTLD_GLOBAL);
+    });
+    Class catalogClass = objc_lookUpClass("CUICatalog");
+    if (!catalogClass) return nil;
+    if (![catalogClass instancesRespondToSelector:@selector(initWithURL:error:)]) return nil;
+    id catalog = [[catalogClass alloc] initWithURL:[NSURL fileURLWithPath:catalogPath] error:nil];
+    if (!catalog) return nil;
+
+    UIImage *light = nil;
+    if ([catalog respondsToSelector:@selector(imageWithName:scaleFactor:)]) {
+        for (NSString *name in names) {
+            UIImage *image = [catalog imageWithName:name scaleFactor:3.0];
+            if (LCDIconRawUsable(image)) {
+                light = image;
+                break;
+            }
+        }
+    }
+    if (!dark) return light;
+    for (NSString *name in names) {
+        for (NSNumber *appearance in @[@2, @1]) {
+            UIImage *candidate = LCDIconFromCatalogAppearance(catalog, name, appearance.integerValue);
+            if (!candidate) continue;
+            if (light && LCDIconImagesLookSame(candidate, light)) continue;
+            return candidate;
+        }
+    }
+    return nil;
+}
+
+// 包内原图提取（未切角）：客体自选的替代图标优先（LCAltIcon.png，
+// 与 LC 本体同规则），然后按外观取原图。
+static UIImage *LCDRawIconArtwork(NSString *bundlePath, BOOL dark) {
+    NSString *altPath = [bundlePath stringByAppendingPathComponent:@"LCAltIcon.png"];
+    UIImage *alt = [UIImage imageWithContentsOfFile:altPath];
+    if (alt) return alt;
+    if (!dark) {
+        return LCDRawIconFromLooseFiles(bundlePath) ?: LCDRawIconFromCatalog(bundlePath, NO);
+    }
+    return LCDRawIconFromCatalog(bundlePath, YES);
+}
+
+static NSString *LCDIconCacheDirectory(void) {
+    NSString *dir = [LCDHomePath() stringByAppendingPathComponent:@"iconcache"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSDate *LCDIconSourceModDate(NSString *bundlePath) {
+    NSDate *latest = nil;
+    for (NSString *name in @[@"Info.plist", @"Assets.car", @"LCAltIcon.png"]) {
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:[bundlePath stringByAppendingPathComponent:name] error:nil];
+        NSDate *date = attrs.fileModificationDate;
+        if (date && (!latest || [date compare:latest] == NSOrderedDescending)) latest = date;
+    }
+    return latest;
+}
+
+// 桌面图标：LC .31 的 V3 缓存（原图+系统角）直接读；没有就桌面自己
+// 提取原图并落自有缓存（源文件变新才失效）；都取不到返回 nil，
+// 调用方回退 LCAppInfo 的图标。
+static UIImage *LCDIconForBundle(NSString *bundlePath, NSString *rel, BOOL dark) {
+    if (!bundlePath.length) return nil;
+    NSString *v3Name = dark ? @"LCAppIconDarkV3.png" : @"LCAppIconLightV3.png";
+    UIImage *v3 = [UIImage imageWithContentsOfFile:[bundlePath stringByAppendingPathComponent:v3Name]];
+    if (v3) return v3;
+
+    NSString *safeRel = [rel stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    if (!safeRel.length) safeRel = bundlePath.lastPathComponent;
+    NSString *cachePath = [LCDIconCacheDirectory() stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"%@-%@.png", safeRel, dark ? @"dark" : @"light"]];
+    NSDictionary *cacheAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:cachePath error:nil];
+    NSDate *sourceDate = LCDIconSourceModDate(bundlePath);
+    if (cacheAttrs && sourceDate && [cacheAttrs.fileModificationDate compare:sourceDate] != NSOrderedAscending) {
+        UIImage *cached = [UIImage imageWithContentsOfFile:cachePath];
+        if (cached) return cached;
+    }
+
+    UIImage *raw = LCDRawIconArtwork(bundlePath, dark);
+    if (!raw) return nil;
+    UIImage *icon = LCDIconSystemCornerImage(raw);
+    NSData *png = UIImagePNGRepresentation(icon);
+    if (png) [png writeToFile:cachePath atomically:YES];
+    LCDLog(@"icon: raw %@ dark=%d", rel, dark);
+    return icon;
 }
 
 // 扫描客体：全部走 LCAppInfo（名称/图标/隐藏/容器），取不到类则返回空（fail closed）。
@@ -399,10 +839,17 @@ static NSArray<LCDAppItem *> *LCDScanApps(void) {
             item.bundleIdentifier = [bundleIDValue isKindOfClass:[NSString class]] ? bundleIDValue : @"";
             id installationDateValue = [info installationDate];
             item.installationDate = [installationDateValue isKindOfClass:[NSDate class]] ? installationDateValue : nil;
-            id iconLightValue = [info iconIsDarkIcon:NO];
-            id iconDarkValue = [info iconIsDarkIcon:YES];
-            item.iconLight = [iconLightValue isKindOfClass:[UIImage class]] ? iconLightValue : nil;
-            item.iconDark = [iconDarkValue isKindOfClass:[UIImage class]] ? iconDarkValue : nil;
+            // 图标走包内原图（去黑边）；原图取不到才回退 LCAppInfo 的图标。
+            item.iconLight = LCDIconForBundle(item.bundlePath, rel, NO);
+            if (!item.iconLight) {
+                id iconLightValue = [info iconIsDarkIcon:NO];
+                item.iconLight = [iconLightValue isKindOfClass:[UIImage class]] ? iconLightValue : nil;
+            }
+            item.iconDark = LCDIconForBundle(item.bundlePath, rel, YES);
+            if (!item.iconDark) {
+                id iconDarkValue = [info iconIsDarkIcon:YES];
+                item.iconDark = [iconDarkValue isKindOfClass:[UIImage class]] ? iconDarkValue : nil;
+            }
             NSMutableArray<NSString *> *containers = [NSMutableArray array];
             id containerInfoValue = [info containerInfo];
             if ([containerInfoValue isKindOfClass:[NSArray class]]) {
@@ -453,15 +900,58 @@ static NSInteger LCDWallpaperVideoResolution(void) {
     NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:@"LCWallpaperVideoResolution"];
     return (v == 480 || v == 720 || v == 1080) ? v : 720;
 }
-static NSInteger LCDWallpaperVideoFPS(void) {
-    NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:@"LCWallpaperVideoFPS"];
-    if (v == 25) return 30; // 25 已被 30 取代（与 LC 本体一致）
-    return (v == 30 || v == 60 || v == 120) ? v : 60;
-}
 // 当前视频壁纸的源帧率（与 LC 同键 LCWallpaperVideoSourceFPS）；0 = 未知。
 // 有效帧率 = min(源帧率, 所选上限)：转码不补帧，源慢于上限时按源帧率播放。
 static NSInteger LCDWallpaperVideoSourceFPS(void) {
     return [[NSUserDefaults standardUserDefaults] integerForKey:@"LCWallpaperVideoSourceFPS"];
+}
+// 保存的帧率选择；0 = 从未选过（25 已被 30 取代，存量 25 读作已选 30，与 LC 本体一致）。
+static NSInteger LCDWallpaperSavedVideoFPS(void) {
+    NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:@"LCWallpaperVideoFPS"];
+    if (v == 25) return 30;
+    return (v == 30 || v == 60 || v == 120) ? v : 0;
+}
+// 无保存选择时的默认帧率：基准 60Hz，源帧率 <60 自动 30Hz（与 LC 本体一致）。
+// 默认值不写回保存键——换源后按新源重新取默认，用户改选后才落保存值。
+static NSInteger LCDWallpaperDefaultVideoFPS(NSInteger sourceFPS) {
+    return (sourceFPS > 0 && sourceFPS < 60) ? 30 : 60;
+}
+static NSInteger LCDWallpaperVideoFPS(void) {
+    NSInteger saved = LCDWallpaperSavedVideoFPS();
+    if (saved > 0) return saved; // 已有选择原样保留，不被默认覆盖
+    return LCDWallpaperDefaultVideoFPS(LCDWallpaperVideoSourceFPS());
+}
+// 显式选择标记（与 LC 本体 LCWallpaperFile 同键同迁移）：标记键存在以标记为准；
+// 标记缺失（标记引入前的存量）时，保存值存在且不等于默认值（720/60）才算用户
+// 显式选过——存量非默认值只可能来自用户改选。
+static BOOL LCDWallpaperVideoResolutionIsExplicit(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    id flag = [d objectForKey:@"LCWallpaperVideoResolutionExplicit"];
+    if (flag) return [flag boolValue];
+    return [d objectForKey:@"LCWallpaperVideoResolution"] != nil && LCDWallpaperVideoResolution() != 720;
+}
+static BOOL LCDWallpaperVideoFPSIsExplicit(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    id flag = [d objectForKey:@"LCWallpaperVideoFPSExplicit"];
+    if (flag) return [flag boolValue];
+    NSInteger saved = LCDWallpaperSavedVideoFPS();
+    return [d objectForKey:@"LCWallpaperVideoFPS"] != nil && saved > 0 && saved != 60;
+}
+// 新选视频的默认选择（与 LC 本体 applyNewVideoDefaults 一致）：未显式选过时
+// 分辨率 720P、帧率 60Hz（源帧率 <60 时 30Hz，源未知按 60），默认不高于源档位；
+// 显式选择原样保留（落盘时的钳制仍把帧率收进源可用档）。标记键无论如何落盘
+// （写的是应用默认前的显式判定），后续选视频直接读标记。sourceFPS 0 = 未知。
+static void LCDWallpaperApplyNewVideoDefaults(NSInteger sourceFPS) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL resExplicit = LCDWallpaperVideoResolutionIsExplicit();
+    BOOL fpsExplicit = LCDWallpaperVideoFPSIsExplicit();
+    if (!resExplicit) [d setInteger:720 forKey:@"LCWallpaperVideoResolution"];
+    if (!fpsExplicit) [d setInteger:(sourceFPS > 0 && sourceFPS < 60) ? 30 : 60 forKey:@"LCWallpaperVideoFPS"];
+    [d setBool:resExplicit forKey:@"LCWallpaperVideoResolutionExplicit"];
+    [d setBool:fpsExplicit forKey:@"LCWallpaperVideoFPSExplicit"];
+    LCDLog(@"wallpaper: new-video defaults res=%ld explicit=%d fps=%ld explicit=%d sourceFPS=%ld",
+           (long)LCDWallpaperVideoResolution(), resExplicit,
+           (long)LCDWallpaperSavedVideoFPS(), fpsExplicit, (long)sourceFPS);
 }
 // 源帧率稳健读取（与 LC 本体一致）：nominalFrameRate 对插帧/VFR 轨道会低报
 // （120fps 文件可报 30），取 nominal、minFrameDuration 倒数、前两秒采样计数
@@ -472,7 +962,8 @@ static NSInteger LCDSnappedFrameRate(double rate) {
     for (NSUInteger i = 1; i < sizeof(standards) / sizeof(standards[0]); i++) {
         if (fabs(standards[i] - rate) < fabs(nearest - rate)) nearest = standards[i];
     }
-    if (fabs(nearest - rate) / nearest <= 0.06) return (NSInteger)nearest;
+    // ±15%：计数噪声（如 33）吸附回标准帧率（30），徽标/档位禁用/转码上限共用此值
+    if (fabs(nearest - rate) / nearest <= 0.15) return (NSInteger)nearest;
     return MAX(1, (NSInteger)lround(rate));
 }
 static double LCDCountedFrameRate(AVAssetTrack *track, AVAsset *asset) {
@@ -598,6 +1089,8 @@ static NSString *LCDWallpaperMediaStamp(void) {
             vid ? [vid fileModificationDate].timeIntervalSince1970 : 0,
             type];
 }
+// 视频壁纸独立播放：LC 本体与桌面各播各的，仅靠 shown/hidden 通知互斥暂停，
+// 不共享播放位置、不 seek 接续。桌面播放器隐藏时保留并暂停，显示时从自身暂停处继续。
 static CGSize LCDWallpaperVideoPixelSize(NSString *path) {
     if (!path.length) return CGSizeZero;
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
@@ -769,9 +1262,14 @@ static void LCDPrepareWallpaperVideo(NSString *source, NSData *stillData,
             return;
         }
         // 转码参数与 LC 本体一致（LCWallpaperVideo.currentSettings）：按保存的
-        // 分辨率/帧率选择封顶（默认 720p60），videoComposition 缩放+限帧。
+        // 分辨率/帧率选择封顶，videoComposition 缩放+限帧。新选视频的默认选择
+        // 已由调用方在转码前应用并落键（720P/60Hz，源 <60 时 30Hz，显式选择
+        // 保留）；重转码同样只读保存键，不再套默认。
         NSInteger resChoice = LCDWallpaperVideoResolution();
+        NSInteger robustSourceFPS = LCDWallpaperTrackFrameRate(track, asset);
         NSInteger fpsCap = LCDWallpaperVideoFPS();
+        LCDLog(@"wallpaper: prepare res=%ld fpsCap=%ld sourceFPS=%ld",
+               (long)resChoice, (long)fpsCap, (long)robustSourceFPS);
         NSInteger longEdgeCap = resChoice == 480 ? 854 : (resChoice == 1080 ? 1920 : 1280);
         NSString *preset = resChoice == 480 ? AVAssetExportPreset960x540
                          : (resChoice == 1080 ? AVAssetExportPreset1920x1080 : AVAssetExportPreset1280x720);
@@ -805,8 +1303,7 @@ static void LCDPrepareWallpaperVideo(NSString *source, NSData *stillData,
                     comp.instructions = @[ins];
                     comp.renderSize = renderSize;
                     comp.renderScale = 1;
-                    NSInteger robustFPS = LCDWallpaperTrackFrameRate(track, asset);
-                    double sourceFPS = robustFPS > 0 ? (double)robustFPS : fpsCap;
+                    double sourceFPS = robustSourceFPS > 0 ? (double)robustSourceFPS : fpsCap;
                     NSInteger fps = MAX(1, (NSInteger)lround(MIN(sourceFPS, (double)fpsCap)));
                     comp.frameDuration = CMTimeMake(1, (CMTimeScale)fps);
                     session.videoComposition = comp;
@@ -910,6 +1407,9 @@ static BOOL LCDSaveWallpaperVideo(NSString *preparedPath, NSData *posterJPEG, NS
     }
     [[NSUserDefaults standardUserDefaults] setObject:@"video" forKey:@"LCWallpaperMediaType"];
     [[NSUserDefaults standardUserDefaults] setBool:isLivePhoto forKey:@"LCWallpaperSourceIsLivePhoto"];
+    // 换壁纸清旧续播残留（旧版共享状态的一次性清理，新版独立播放不再读写）
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LCWallpaperPlaybackState"];
+    [[NSFileManager defaultManager] removeItemAtPath:[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"LCWallpaperPlaybackState.json"] error:nil];
     NSInteger sourceFPS = LCDWallpaperSourceFrameRate(stagedOriginal ?: dest);
     if (sourceFPS > 0) {
         [[NSUserDefaults standardUserDefaults] setInteger:sourceFPS forKey:@"LCWallpaperVideoSourceFPS"];
@@ -1013,10 +1513,13 @@ typedef NS_ENUM(NSInteger, LCDGlassKind) {
             }
             _effectView.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
         } else if (_kind == LCDGlassDock) {
-            // ZC dock：clear 玻璃，浅色模式 lit 一点（white 0.12），深色不染色
-            glass = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassClass, @selector(effectWithStyle:), 1 /* UIGlassEffectStyleClear */);
+            // iOS 26 主屏幕 Dock 实测（1.0.44）：regular 雾面玻璃（clear 太透、壁纸
+            // 细节直透，与 iOS 的磨砂感不符）；深色带一点黑染色压暗，浅色 white 0.12。
+            glass = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassClass, @selector(effectWithStyle:), 0 /* UIGlassEffectStyleRegular */);
             if ([glass respondsToSelector:@selector(setTintColor:)]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(glass, @selector(setTintColor:), dark ? nil : [[UIColor whiteColor] colorWithAlphaComponent:0.12]);
+                ((void (*)(id, SEL, id))objc_msgSend)(glass, @selector(setTintColor:),
+                    dark ? [[UIColor blackColor] colorWithAlphaComponent:0.12]
+                         : [[UIColor whiteColor] colorWithAlphaComponent:0.12]);
             }
             if ([glass respondsToSelector:@selector(setInteractive:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(glass, @selector(setInteractive:), NO);
@@ -1041,15 +1544,18 @@ typedef NS_ENUM(NSInteger, LCDGlassKind) {
         }
     }
     if (!_usesRealGlass) {
-        // iOS 26 以下回退（照 ZC fallback：ultraThin 材质 + 染色 + 亮 rim）
-        _effectView.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        // iOS 26 以下回退：Dock 用 thin 材质（比 ultraThin 更雾面，贴 iOS Dock 磨砂感，
+        // 1.0.44），其余照 ZC fallback（ultraThin + 染色 + 亮 rim）
+        _effectView.effect = [UIBlurEffect effectWithStyle:
+            _kind == LCDGlassDock ? UIBlurEffectStyleSystemThinMaterial
+                                  : UIBlurEffectStyleSystemUltraThinMaterial];
         _effectView.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
         _fallbackTint.backgroundColor = _kind == LCDGlassFolder
             ? [UIColor clearColor] // ZC 回退：纯 ultraThin 材质，不加染色
             : (_kind == LCDGlassLauncher
             ? [[UIColor whiteColor] colorWithAlphaComponent:dark ? 0.06 : 0.10]
-            : (dark ? [[UIColor blackColor] colorWithAlphaComponent:0.20]
-                    : [[UIColor whiteColor] colorWithAlphaComponent:0.12]));
+            : (dark ? [[UIColor blackColor] colorWithAlphaComponent:0.28]
+                    : [[UIColor whiteColor] colorWithAlphaComponent:0.18]));
     }
     _fallbackTint.hidden = _usesRealGlass;
     if (_kind == LCDGlassLauncher) {
@@ -1115,16 +1621,42 @@ typedef NS_ENUM(NSInteger, LCDGlassKind) {
 }
 @end
 
-// MARK: - 图标视图（ZC 原版管线：圆角 0.26 连续、rim 白 0.035 双描边 plusLighter、标签 12pt medium、按压变暗、无阴影）
+// MARK: - 图标视图（包内原图呈现：客体自己的图标图，只切系统圆角，无裁切/描边/烘投影）
 //
-// 参数照 ZC 原版 HomeDesign/HomeIconRim/HomeJiggle/HomeMinusBadge：
-//   - rim：白 0.035，线宽 1.0 与 0.5 两层，plusLighter 混合（边缘提亮约 18/255）
+// 抖动/卸载角标/文件夹瓷砖参数照 ZC 原版 HomeDesign/HomeJiggle/HomeMinusBadge：
 //   - 抖动：倾斜 0.03 rad + 位移 0.4pt，三路不同周期（0.128/0.134/0.142s），
 //     bezier(0.36,0)-(0.63,1) 缓动，种子相位错开
 //   - 卸载角标：22pt，中心距图标左上角 3pt
 //   - 文件夹瓷砖：玻璃 + 前 9 个小图标 3×3（mini 13pt、gap 3pt，按 iconSize/68 缩放，下限 1）
+// 图标呈现（Jonny 1.0.47 后定：用软件自己的图标，不做处理）：
+//   - 图标图 = 客体包内原图（松散图标文件 / Assets.car 原始图面），
+//     只切系统 squircle 圆角（0.2237 连续角，SpringBoard 同款），
+//     不裁切放大、不描边、不烘投影；图自带圆角 alpha 的原样显示。
+//     IconServices 渲染图把图面内缩、边距烘投影，暗色图标读成一圈
+//     黑边，故不再用它（取图见 LCDIconForBundle）。
+//   - 投影：黑 0.22、半径 2.5、偏移 (0,1)，不设 shadowPath，投影形
+//     由图标图 alpha 决定（随图自带透明边角贴边）；
+//     文件夹玻璃/合并瓷砖是自有玻璃形，投影仍走其 squircle 路径。
+//   - 按压变暗的回退黑罩以图标图 alpha 为蒙版，罩形与图面一致
+//     （文件夹时罩形为瓷砖 squircle）。
 
-static const CGFloat LCDIconCornerFraction = 0.26;
+// 文件夹玻璃/合并瓷砖的圆角比（iOS 主屏幕实测连续圆角名义比 0.2237）。
+// 只用于自有玻璃瓷砖形状，不再用于图标图遮罩。
+static const CGFloat LCDIconCornerFraction = 0.2237;
+
+// 更新角标规格（1.0.41 一比一像素实测：Jonny 的 iOS 主屏幕截图 vs LCD 桌面截图，
+// 均为 1290px@3x、图标 204px=68pt，PIL 剖面法测红斑与图标边，LCD 旧规格作校准）：
+//   iOS 实测（校准后）：直径 26.4pt、顶悬出 11.6pt、右悬出 11.3pt（中心 = 图标
+//   右上角 + (-1.8, +1.6)pt）、数字高 11.7pt → SF 16.3pt、笔画 1.15pt → Regular、
+//   红 #FF383D（255,56,61）；「13」胶囊宽 29.4pt → 横向内边距 6.8。
+//   旧规格差：直径 -2.9pt、悬出 -2.4pt、字号 -2.3pt 且字重过重、红偏亮。
+// 锚点按边：顶边 = 图标顶 - 11.6，右边 = 图标右 + 11.3；多位数右边悬出恒定、向左生长。
+static const CGFloat LCDUpdateBadgeHeight = 26.4;
+static const CGFloat LCDUpdateBadgeMinWidth = 26.4;
+static const CGFloat LCDUpdateBadgeFontSize = 16.3;
+static const CGFloat LCDUpdateBadgeHPadding = 6.8;
+static const CGFloat LCDUpdateBadgeOverhangRight = 11.3;
+static const CGFloat LCDUpdateBadgeOverhangTop = 11.6;
 
 // ZC folderMini：mini 尺寸与间隙（iconSize<68 时不缩小）
 static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) {
@@ -1139,25 +1671,33 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
 @property (nonatomic) BOOL showsLabel;
 @property (nonatomic) BOOL editing;
 @property (nonatomic) BOOL showsBadge; // 文件夹不显示卸载角标（文件夹内 app 的角标在面板里）
+@property (nonatomic) BOOL showsUpdateBadge; // 更新角标（右上角红胶囊）；被拾起的图标不显示
+@property (nonatomic) BOOL jiggleEnabled; // 仅当前页/Dock/文件夹当前页的图标抖动（ZC isOnScreen）
 @property (nonatomic, copy) void (^onBadgeTap)(LCDIconView *);
 - (void)setIconSize:(CGFloat)size;
 - (void)refreshIcon;
 - (void)setPressed:(BOOL)pressed;
 - (void)startJiggle;
 - (void)stopJiggle;
+- (void)stopJiggleImmediately;
+- (void)setLiftScale:(CGFloat)scale; // 拾起/落下缩放，绕图标中心（ZC iconAnchor）
+- (void)setLabelAlpha:(CGFloat)alpha; // 拾起时标签淡出（ZC HomeLiftedIconCopy）
 // 合并高亮（拖动悬停待入文件夹）：app 目标长出玻璃瓷砖（1.25 倍）且图标缩到 0.82；
 // 文件夹目标整体放大 1.12。照 ZC mergeTileScale/mergeIconScale/mergeFolderScale。
 - (void)setMergeHighlight:(BOOL)on;
 @end
 
 @implementation LCDIconView {
+    UIView *_content; // 抖动/拾起缩放的载体，锚点在图标中心（ZC iconAnchor）
     UIImageView *_imageView;
     UIView *_pressOverlay;
-    CAShapeLayer *_rim1;
-    CAShapeLayer *_rim2;
+    CALayer *_pressImageMask; // 按压回退黑罩的图面 alpha 蒙版（app 图标）
+    CAShapeLayer *_pressShapeMask; // 按压回退黑罩的瓷砖形蒙版（文件夹）
     UILabel *_label;
     UIButton *_badge;
+    UILabel *_updateBadge; // 更新角标：红胶囊计数（iOS 主屏幕规格，见 LCDUpdateBadge*）
     CGFloat _iconSize;
+    CGRect _shadowRect; // 已设的投影路径框（未变时不重算路径）
     // 文件夹瓷砖
     LCDGlassView *_folderGlass;
     NSMutableArray<UIImageView *> *_miniViews;
@@ -1170,47 +1710,63 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     if ((self = [super initWithFrame:frame])) {
         _iconSize = 68;
         _showsBadge = YES;
+        _showsUpdateBadge = YES;
+        _jiggleEnabled = YES;
         _jiggleSeed = arc4random_uniform(100000);
+        // 图标视图与内容层永不裁切：更新角标悬出图标顶/右、减号角标悬出
+        // 左上、合并瓷砖 1.25 倍，都越出图标框；Dock/网格/文件夹共用此路径。
+        self.clipsToBounds = NO;
+        _content = [[UIView alloc] init];
+        _content.clipsToBounds = NO;
+        _content.backgroundColor = [UIColor clearColor];
+        // 投影分工：app 图标的投影挂在图标图层上、由图面 alpha 决定形状
+        // （见 _imageView 处）；_content 的投影只服务文件夹玻璃/合并瓷砖
+        // 这类自有玻璃形（squircle shadowPath，布局时按形态开关）。
+        _content.layer.shadowColor = [UIColor blackColor].CGColor;
+        _content.layer.shadowOpacity = 0;
+        _content.layer.shadowRadius = 2.5;
+        _content.layer.shadowOffset = CGSizeMake(0, 1);
+        [self addSubview:_content];
         _mergeTile = [[LCDGlassView alloc] initWithKind:LCDGlassFolder cornerRadius:68 * LCDIconCornerFraction];
         _mergeTile.hidden = YES;
         _mergeTile.alpha = 0;
-        [self addSubview:_mergeTile];
+        [_content addSubview:_mergeTile];
         _folderGlass = [[LCDGlassView alloc] initWithKind:LCDGlassFolder cornerRadius:68 * LCDIconCornerFraction];
         _folderGlass.hidden = YES;
-        [self addSubview:_folderGlass];
+        [_content addSubview:_folderGlass];
         _miniViews = [NSMutableArray array];
         for (int i = 0; i < 9; i++) {
             UIImageView *mv = [[UIImageView alloc] init];
-            mv.contentMode = UIViewContentModeScaleAspectFill;
-            mv.layer.cornerCurve = kCACornerCurveContinuous;
-            mv.layer.masksToBounds = YES;
+            // 原生显示：图原样铺满小框，形状由图自带，不加遮罩/裁切。
+            mv.contentMode = UIViewContentModeScaleToFill;
+            mv.opaque = NO;
+            mv.backgroundColor = [UIColor clearColor];
             mv.hidden = YES;
             [_miniViews addObject:mv];
-            [self addSubview:mv];
+            [_content addSubview:mv];
         }
         _imageView = [[UIImageView alloc] init];
-        _imageView.contentMode = UIViewContentModeScaleAspectFill;
-        _imageView.layer.cornerCurve = kCACornerCurveContinuous;
-        _imageView.layer.masksToBounds = YES;
+        // 包内原图已切系统圆角（透明边角），原样铺满图标框，
+        // 显示层不再加遮罩/裁切。
+        _imageView.contentMode = UIViewContentModeScaleToFill;
+        _imageView.opaque = NO;
+        _imageView.backgroundColor = [UIColor clearColor];
+        // 柔和投影由图面 alpha 决定形状（不设 shadowPath）。
+        _imageView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _imageView.layer.shadowOpacity = 0.22;
+        _imageView.layer.shadowRadius = 2.5;
+        _imageView.layer.shadowOffset = CGSizeMake(0, 1);
         _pressOverlay = [[UIView alloc] init];
         _pressOverlay.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.3];
         _pressOverlay.alpha = 0;
         _pressOverlay.userInteractionEnabled = NO;
-        _pressOverlay.layer.cornerCurve = kCACornerCurveContinuous;
-        _pressOverlay.layer.masksToBounds = YES;
-        _rim1 = [CAShapeLayer layer];
-        _rim1.fillColor = nil;
-        _rim1.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.035].CGColor;
-        _rim1.lineWidth = 1.0;
-        _rim2 = [CAShapeLayer layer];
-        _rim2.fillColor = nil;
-        _rim2.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.035].CGColor;
-        _rim2.lineWidth = 0.5;
-        // ZC rim 用 plusLighter 混合：无论底色都等量提亮边缘
-        @try {
-            _rim1.compositingFilter = (id)@"plusLighter";
-            _rim2.compositingFilter = (id)@"plusLighter";
-        } @catch (NSException *e) {}
+        // 回退黑罩的形状：app 图标走图面 alpha 蒙版，文件夹走瓷砖形蒙版
+        // （布局时按形态切换），不用 squircle 切罩盖图标。
+        _pressImageMask = [CALayer layer];
+        _pressImageMask.contentsGravity = kCAGravityResize;
+        _pressShapeMask = [CAShapeLayer layer];
+        _pressShapeMask.fillColor = [UIColor blackColor].CGColor;
+        _pressOverlay.layer.mask = _pressImageMask;
         _label = [[UILabel alloc] init];
         _label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
         _label.textColor = [UIColor whiteColor];
@@ -1223,21 +1779,56 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
         _label.layer.shadowOffset = CGSizeMake(0, 0.5);
         _badge = [UIButton buttonWithType:UIButtonTypeCustom];
         _badge.hidden = YES;
+        _badge.imageView.contentMode = UIViewContentModeCenter;
         [_badge addTarget:self action:@selector(badgeTapped) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:_imageView];
-        [self addSubview:_pressOverlay];
-        [self.layer addSublayer:_rim1];
-        [self.layer addSublayer:_rim2];
-        [self addSubview:_label];
-        [self addSubview:_badge];
+        [_content addSubview:_imageView];
+        [_content addSubview:_pressOverlay];
+        [_content addSubview:_label];
+        [_content addSubview:_badge];
+        // 更新角标照 iOS 主屏幕：红胶囊、白字 14pt semibold、高 24、
+        // 最小宽 24、横向内边距 6，中心落在图标右上角外偏 (1,-1)。
+        _updateBadge = [[UILabel alloc] init];
+        _updateBadge.font = [UIFont systemFontOfSize:LCDUpdateBadgeFontSize weight:UIFontWeightRegular];
+        _updateBadge.textColor = [UIColor whiteColor];
+        _updateBadge.textAlignment = NSTextAlignmentCenter;
+        // iOS 主屏幕角标红（像素实测 #FF383D），非 systemRed（实测 #FF4246，偏亮）。
+        _updateBadge.backgroundColor = [UIColor colorWithRed:255.0/255.0 green:56.0/255.0 blue:61.0/255.0 alpha:1.0];
+        _updateBadge.layer.cornerRadius = LCDUpdateBadgeHeight / 2;
+        _updateBadge.layer.masksToBounds = YES;
+        _updateBadge.userInteractionEnabled = NO;
+        _updateBadge.hidden = YES;
+        [_content addSubview:_updateBadge];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(updateBadgesChanged)
+                                                     name:LCDUpdateBadgesChangedNotification
+                                                   object:nil];
     }
     return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)updateBadgesChanged {
+    [self refreshUpdateBadge];
+}
+// 更新角标显隐：计数来自 LC 判定（app=1、文件夹=其内可更新数）；
+// 无更新或提醒关闭时不显示。
+- (void)refreshUpdateBadge {
+    NSInteger n = _showsUpdateBadge ? LCDUpdateBadgeCountForEntry(_entry) : 0;
+    _updateBadge.hidden = n <= 0;
+    if (n > 0) _updateBadge.text = n > 99 ? @"99+" : [NSString stringWithFormat:@"%ld", (long)n];
+    [self setNeedsLayout];
+}
+- (void)setShowsUpdateBadge:(BOOL)v {
+    _showsUpdateBadge = v;
+    [self refreshUpdateBadge];
 }
 - (LCDAppItem *)item { return _entry.app; }
 - (void)setEntry:(LCDEntry *)entry {
     _entry = entry;
     _label.text = entry.folder ? entry.folder.name : entry.app.displayName;
     [self refreshIcon];
+    [self refreshUpdateBadge];
     [self setNeedsLayout];
 }
 - (void)setShowsLabel:(BOOL)v { _showsLabel = v; _label.hidden = !v; [self setNeedsLayout]; }
@@ -1245,15 +1836,15 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
 - (UIImage *)iconImageForItem:(LCDAppItem *)item {
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     UIImage *img = dark ? (item.iconDark ?: item.iconLight) : (item.iconLight ?: item.iconDark);
-    return img ?: [self placeholderIconForItem:item];
+    // 原生显示：图原样返回，不裁切、不重切边。
+    if (img) return img;
+    return [self placeholderIconForItem:item];
 }
 - (void)refreshIcon {
     BOOL isFolder = _entry.folder != nil;
     _folderGlass.hidden = !isFolder;
     _imageView.hidden = isFolder;
-    _pressOverlay.hidden = isFolder;
-    _rim1.hidden = isFolder;
-    _rim2.hidden = isFolder;
+    _pressOverlay.hidden = NO; // 按压变暗的回退层，文件夹同样要变暗（ZC 按钮样式作用于整个图标）
     if (isFolder) {
         NSArray<LCDAppItem *> *items = _entry.folder.items;
         for (NSInteger i = 0; i < 9; i++) {
@@ -1272,9 +1863,11 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
 }
 - (UIImage *)placeholderIconForItem:(LCDAppItem *)item {
     CGFloat s = 180;
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), YES, 1);
+    // 占位图自带形状：透明边角 + squircle 图面（与原生图标图同形态，
+    // 显示层不加遮罩时边角也是透明的，不会露方角）。
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 1);
     [[UIColor systemGray3Color] setFill];
-    UIRectFill(CGRectMake(0, 0, s, s));
+    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, s, s) cornerRadius:s * LCDIconCornerFraction] fill];
     NSString *letter = item.displayName.length ? [item.displayName substringToIndex:1] : @"?";
     NSDictionary *attrs = @{NSFontAttributeName: [UIFont systemFontOfSize:84 weight:UIFontWeightSemibold],
                             NSForegroundColorAttributeName: [UIColor whiteColor]};
@@ -1284,16 +1877,82 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     UIGraphicsEndImageContext();
     return img;
 }
-- (void)setPressed:(BOOL)pressed { _pressOverlay.alpha = pressed ? 1 : 0; }
+// 按压变暗照 ZC HomeIconButtonStyle：brightness -0.3（整图变暗，不是黑罩）。
+// 走图层 CIColorControls 滤镜；不可用时回退黑罩。
+- (void)setPressed:(BOOL)pressed {
+    static id pressFilter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = NSClassFromString(@"CAFilter");
+        if (cls) {
+            @try {
+                id f = [cls filterWithName:@"CIColorControls"];
+                [f setValue:@(-0.3) forKey:@"inputBrightness"];
+                pressFilter = f;
+            } @catch (NSException *e) {}
+        }
+    });
+    if (pressFilter) {
+        _content.layer.filters = pressed ? @[pressFilter] : nil;
+        _pressOverlay.alpha = 0;
+    } else {
+        _pressOverlay.alpha = pressed ? 1 : 0;
+    }
+}
+- (void)setShowsBadge:(BOOL)v {
+    _showsBadge = v;
+    [self refreshBadgeAnimated:NO];
+}
+// 角标显隐照 ZC HomeMinusBadge 的 scale+opacity 过渡（modeChange spring 0.3）
+- (void)refreshBadgeAnimated:(BOOL)animated {
+    BOOL show = _editing && _showsBadge && !_entry.folder;
+    if (show == !_badge.hidden && !animated) return;
+    if (show) {
+        _badge.hidden = NO;
+        if (animated) {
+            _badge.transform = CGAffineTransformMakeScale(0.01, 0.01);
+            _badge.alpha = 0;
+            [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                self->_badge.transform = CGAffineTransformIdentity;
+                self->_badge.alpha = 1;
+            } completion:nil];
+        } else {
+            _badge.transform = CGAffineTransformIdentity;
+            _badge.alpha = 1;
+        }
+    } else if (animated && !_badge.hidden) {
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self->_badge.transform = CGAffineTransformMakeScale(0.01, 0.01);
+            self->_badge.alpha = 0;
+        } completion:^(BOOL finished) {
+            self->_badge.hidden = YES;
+            self->_badge.transform = CGAffineTransformIdentity;
+            self->_badge.alpha = 1;
+        }];
+    } else {
+        _badge.hidden = YES;
+    }
+}
 - (void)setEditing:(BOOL)editing {
     _editing = editing;
-    _badge.hidden = !(editing && _showsBadge && !_entry.folder);
-    if (editing) [self startJiggle]; else [self stopJiggle];
+    [self refreshBadgeAnimated:YES];
+    if (editing && _jiggleEnabled) [self startJiggle]; else [self stopJiggle];
+}
+- (void)setJiggleEnabled:(BOOL)enabled {
+    _jiggleEnabled = enabled;
+    if (_editing && enabled) [self startJiggle];
+    else if (!enabled) [self stopJiggleImmediately];
+}
+- (void)setLiftScale:(CGFloat)scale {
+    _content.transform = CGAffineTransformMakeScale(scale, scale);
+}
+- (void)setLabelAlpha:(CGFloat)alpha {
+    _label.alpha = alpha;
 }
 // ZC HomeJiggle：倾斜 0.03 rad（周期 0.128s）+ 横移 0.4pt（0.134s）+ 纵移 0.4pt（0.142s），
 // bezier(0.36,0)-(0.63,1)，种子相位错开（0~0.99s）。
 - (void)startJiggle {
-    if ([self.layer animationForKey:@"jiggleTilt"]) return;
+    if ([_content.layer animationForKey:@"jiggleTilt"]) return;
     CAMediaTimingFunction *curve = [CAMediaTimingFunction functionWithControlPoints:0.36 :0 :0.63 :1];
     CFTimeInterval now = CACurrentMediaTime();
     CABasicAnimation *tilt = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
@@ -1304,7 +1963,7 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     tilt.repeatCount = HUGE_VALF;
     tilt.timingFunction = curve;
     tilt.beginTime = now + ((_jiggleSeed * 2654435761u) % 100) / 100.0;
-    [self.layer addAnimation:tilt forKey:@"jiggleTilt"];
+    [_content.layer addAnimation:tilt forKey:@"jiggleTilt"];
     CABasicAnimation *sx = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
     sx.fromValue = @(-0.4);
     sx.toValue = @(0.4);
@@ -1313,7 +1972,7 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     sx.repeatCount = HUGE_VALF;
     sx.timingFunction = curve;
     sx.beginTime = now + (((_jiggleSeed + 37) * 2246822519u) % 100) / 100.0;
-    [self.layer addAnimation:sx forKey:@"jiggleX"];
+    [_content.layer addAnimation:sx forKey:@"jiggleX"];
     CABasicAnimation *sy = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
     sy.fromValue = @(-0.4);
     sy.toValue = @(0.4);
@@ -1322,25 +1981,58 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     sy.repeatCount = HUGE_VALF;
     sy.timingFunction = curve;
     sy.beginTime = now + (((_jiggleSeed + 71) * 3266489917u) % 100) / 100.0;
-    [self.layer addAnimation:sy forKey:@"jiggleY"];
+    [_content.layer addAnimation:sy forKey:@"jiggleY"];
 }
+- (void)stopJiggleImmediately {
+    [_content.layer removeAnimationForKey:@"jiggleTilt"];
+    [_content.layer removeAnimationForKey:@"jiggleX"];
+    [_content.layer removeAnimationForKey:@"jiggleY"];
+    [_content.layer removeAnimationForKey:@"jiggleSettleTilt"];
+    [_content.layer removeAnimationForKey:@"jiggleSettleX"];
+    [_content.layer removeAnimationForKey:@"jiggleSettleY"];
+}
+// 退出编辑照 ZC jiggleSettle：easeOut 0.3 从当前姿态回正，不瞬间跳回。
 - (void)stopJiggle {
-    [self.layer removeAnimationForKey:@"jiggleTilt"];
-    [self.layer removeAnimationForKey:@"jiggleX"];
-    [self.layer removeAnimationForKey:@"jiggleY"];
+    CALayer *pres = _content.layer.presentationLayer;
+    if (!pres || ![_content.layer animationForKey:@"jiggleTilt"]) {
+        [self stopJiggleImmediately];
+        return;
+    }
+    NSNumber *tiltV = nil, *xV = nil, *yV = nil;
+    @try {
+        tiltV = [pres valueForKeyPath:@"transform.rotation.z"];
+        xV = [pres valueForKeyPath:@"transform.translation.x"];
+        yV = [pres valueForKeyPath:@"transform.translation.y"];
+    } @catch (NSException *e) {}
+    [self stopJiggleImmediately];
+    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    struct { NSString *key; NSNumber *from; } settles[3] = {
+        {@"transform.rotation.z", tiltV}, {@"transform.translation.x", xV}, {@"transform.translation.y", yV}
+    };
+    NSString *keys[3] = {@"jiggleSettleTilt", @"jiggleSettleX", @"jiggleSettleY"};
+    for (int i = 0; i < 3; i++) {
+        if (!settles[i].from) continue;
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:settles[i].key];
+        a.fromValue = settles[i].from;
+        a.toValue = @0;
+        a.duration = 0.3;
+        a.timingFunction = easeOut;
+        [_content.layer addAnimation:a forKey:keys[i]];
+    }
 }
 - (void)setMergeHighlight:(BOOL)on {
     if (_mergeHighlight == on) return;
     _mergeHighlight = on;
+    [self setNeedsLayout]; // 投影路径随合并瓷砖框切换
     BOOL isFolder = _entry.folder != nil;
     if (on && !isFolder) {
         _mergeTile.hidden = NO;
-        [self bringSubviewToFront:_mergeTile];
-        [self sendSubviewToBack:_mergeTile];
+        [_content bringSubviewToFront:_mergeTile];
+        [_content sendSubviewToBack:_mergeTile];
     }
     [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         if (isFolder) {
-            self.transform = on ? CGAffineTransformMakeScale(1.12, 1.12) : CGAffineTransformIdentity;
+            self->_content.transform = on ? CGAffineTransformMakeScale(1.12, 1.12) : CGAffineTransformIdentity;
         } else {
             self->_mergeTile.alpha = on ? 1 : 0;
             CGAffineTransform t = on ? CGAffineTransformMakeScale(0.82, 0.82) : CGAffineTransformIdentity;
@@ -1352,33 +2044,78 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     }];
 }
 - (void)badgeTapped { if (self.onBadgeTap) self.onBadgeTap(self); }
+// 角标照 ZC HomeMinusBadge：22pt 圆、白 0.85 底、系统 minus 符号（11pt bold 黑），
+// 无自绘描边/阴影。触摸区 44pt（minimumTouchSize），中心距图标左上角 3pt。
 - (UIImage *)badgeImage {
-    CGFloat s = 22;
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 0.5), 1.5, [[UIColor blackColor] colorWithAlphaComponent:0.35].CGColor);
-    [[UIColor colorWithRed:0.92 green:0.92 blue:0.94 alpha:1] setFill];
-    CGContextFillEllipseInRect(ctx, CGRectMake(1, 1, s - 2, s - 2));
-    CGContextSetShadowWithColor(ctx, CGSizeZero, 0, nil);
-    [[UIColor darkGrayColor] setFill];
-    CGContextFillRect(ctx, CGRectMake(6, s / 2 - 1.1, s - 12, 2.2));
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return img;
+    static UIImage *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGFloat s = 22;
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 0);
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        [[UIColor colorWithWhite:0.85 alpha:1] setFill];
+        CGContextFillEllipseInRect(ctx, CGRectMake(0, 0, s, s));
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIFontWeightBold];
+        UIImage *minus = [[UIImage systemImageNamed:@"minus" withConfiguration:cfg] imageWithTintColor:[UIColor blackColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
+        CGSize ms = minus.size;
+        [minus drawInRect:CGRectMake((s - ms.width) / 2, (s - ms.height) / 2, ms.width, ms.height)];
+        cached = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+    });
+    return cached;
+}
+// 角标触摸区（44pt）超出图标视图上/左边界，UIKit 默认不投递界外触摸，
+// 这里把角标范围内的点直接路由给角标按钮。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!_badge.hidden) {
+        CGPoint bp = [self convertPoint:point toView:_badge];
+        if ([_badge pointInside:bp withEvent:event]) return _badge;
+    }
+    return [super hitTest:point withEvent:event];
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    // 内容层锚点 = 图标中心（ZC iconAnchor），抖动与拾起缩放都绕图标中心
+    _content.bounds = self.bounds;
+    _content.layer.anchorPoint = CGPointMake(0.5, h > 0 ? (_iconSize / 2) / h : 0.5);
+    _content.layer.position = CGPointMake(w / 2, _iconSize / 2);
     CGFloat iconX = (w - _iconSize) / 2;
     CGRect iconFrame = CGRectMake(iconX, 0, _iconSize, _iconSize);
     _imageView.frame = iconFrame;
-    _imageView.layer.cornerRadius = _iconSize * LCDIconCornerFraction;
     _pressOverlay.frame = iconFrame;
-    _pressOverlay.layer.cornerRadius = _iconSize * LCDIconCornerFraction;
-    CGRect rimRect = CGRectInset(iconFrame, 0.5, 0.5);
-    _rim1.path = [UIBezierPath bezierPathWithRoundedRect:rimRect cornerRadius:_iconSize * LCDIconCornerFraction - 0.5].CGPath;
-    CGRect rimRect2 = CGRectInset(iconFrame, 0.25, 0.25);
-    _rim2.path = [UIBezierPath bezierPathWithRoundedRect:rimRect2 cornerRadius:_iconSize * LCDIconCornerFraction - 0.25].CGPath;
+    // 按压回退黑罩蒙版：文件夹用瓷砖 squircle 形，app 用图标图 alpha
+    // （罩形与图面自带形状一致，边角透明处不罩黑）。
+    BOOL isFolderEntry = _entry.folder != nil;
+    if (isFolderEntry) {
+        _pressShapeMask.frame = _pressOverlay.bounds;
+        _pressShapeMask.path = [UIBezierPath bezierPathWithRoundedRect:_pressOverlay.bounds cornerRadius:_iconSize * LCDIconCornerFraction].CGPath;
+        _pressOverlay.layer.mask = _pressShapeMask;
+    } else {
+        _pressImageMask.frame = _pressOverlay.bounds;
+        _pressImageMask.contents = (id)_imageView.image.CGImage;
+        _pressOverlay.layer.mask = _pressImageMask;
+    }
+    // 投影：app 图标走图面 alpha（_imageView 自有投影，不设 shadowPath，
+    // 投影形随图自带透明边角走，不与图面形状错位）；
+    // 文件夹玻璃走 _content 的 squircle 路径；合并高亮时瓷砖框路径在下方补设。
+    if (_mergeHighlight) {
+        _imageView.layer.shadowOpacity = 0;
+    } else if (isFolderEntry) {
+        _imageView.layer.shadowOpacity = 0;
+        _content.layer.shadowOpacity = 0.22;
+        if (!CGRectEqualToRect(_shadowRect, iconFrame)) {
+            _shadowRect = iconFrame;
+            _content.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:iconFrame cornerRadius:_iconSize * LCDIconCornerFraction].CGPath;
+        }
+    } else {
+        _imageView.layer.shadowOpacity = 0.22;
+        _imageView.layer.shadowPath = nil; // 投影形由图面 alpha 决定
+        _content.layer.shadowOpacity = 0;
+        _content.layer.shadowPath = nil;
+        _shadowRect = CGRectZero;
+    }
     // 文件夹瓷砖：玻璃与图标同框同圆角；mini 3×3 居中（ZC HomeFolderIcon）
     _folderGlass.frame = iconFrame;
     _folderGlass.cornerRadius = _iconSize * LCDIconCornerFraction;
@@ -1390,17 +2127,33 @@ static void LCDFolderMiniMetrics(CGFloat iconSize, CGFloat *mini, CGFloat *gap) 
     for (NSInteger i = 0; i < 9; i++) {
         UIImageView *mv = _miniViews[i];
         mv.frame = CGRectMake(gridX + (i % 3) * (mini + gap), gridY + (i / 3) * (mini + gap), mini, mini);
-        mv.layer.cornerRadius = mini * LCDIconCornerFraction;
     }
     // 合并瓷砖：以图标中心放大 1.25 倍（ZC mergeTileScale）
     CGFloat tileSide = _iconSize * 1.25;
     _mergeTile.frame = CGRectMake(iconX + (_iconSize - tileSide) / 2, (_iconSize - tileSide) / 2, tileSide, tileSide);
     _mergeTile.cornerRadius = tileSide * LCDIconCornerFraction;
+    if (_mergeHighlight) {
+        _content.layer.shadowOpacity = 0.22;
+        if (!CGRectEqualToRect(_shadowRect, _mergeTile.frame)) {
+            _shadowRect = _mergeTile.frame;
+            _content.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_mergeTile.frame cornerRadius:tileSide * LCDIconCornerFraction].CGPath;
+        }
+    }
     // 标签：图标下 5pt，行高 14.3（ZC labelSpacing/labelLineHeight）
     _label.frame = CGRectMake(-6, _iconSize + 5, w + 12, 14.3);
     [_badge setImage:[self badgeImage] forState:UIControlStateNormal];
-    // 角标中心距图标左上角 3pt（ZC minusBadgeInset）
-    _badge.frame = CGRectMake(iconX + 3 - 11, 3 - 11, 22, 22);
+    // 角标中心距图标左上角 3pt（ZC minusBadgeInset），触摸区 44pt（minimumTouchSize）
+    _badge.frame = CGRectMake(iconX + 3 - 22, 3 - 22, 44, 44);
+    // 更新角标：按边锚定（iOS 主屏幕落点）——顶边悬出图标顶 11.6pt、右边悬出
+    // 图标右 11.3pt，角标压住右上角；单字时中心 = 右上角 + (-1.8, +1.6)pt。
+    // 文件夹与 Dock 共用同一规格（同一 LCDIconView 布局路径）。
+    if (!_updateBadge.hidden) {
+        CGSize ts = [_updateBadge.text sizeWithAttributes:@{NSFontAttributeName: _updateBadge.font}];
+        CGFloat bw = MAX(LCDUpdateBadgeMinWidth, ceil(ts.width) + LCDUpdateBadgeHPadding * 2);
+        CGFloat badgeX = iconX + _iconSize + LCDUpdateBadgeOverhangRight - bw;
+        CGFloat badgeY = -LCDUpdateBadgeOverhangTop;
+        _updateBadge.frame = CGRectMake(badgeX, badgeY, bw, LCDUpdateBadgeHeight);
+    }
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)prev {
     [super traitCollectionDidChange:prev];
@@ -2024,6 +2777,7 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
 // 拖动预览：被拖 app 在预览序中占位（其面板视图隐藏，浮动副本在桌面层）
 - (void)beginDragPreviewWithItem:(LCDAppItem *)item atIndex:(NSInteger)index;
 - (void)updateDragPreviewAtCenter:(CGPoint)center; // center 为桌面 VC 坐标（与本视图同坐标系）
+- (void)applyPreviewAtCenter:(CGPoint)center; // 松手定落点：立即应用当前中心对应的预览序
 - (NSArray<LCDAppItem *> *)endDragPreview; // 返回提交后的文件夹内容序
 - (LCDAppItem *)appAtPoint:(CGPoint)p; // 本视图坐标
 - (CGRect)iconFrameForApp:(LCDAppItem *)app; // 本视图坐标（图标框）
@@ -2210,6 +2964,7 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
             c.x += page * self->_panel.size.width;
             v.frame = CGRectMake(c.x - self->_cellWidth / 2, c.y - self->_iconSize / 2, self->_cellWidth, self->_cellHeight);
             v.hidden = (app == self->_previewDragItem);
+            v.jiggleEnabled = (page == self->_page); // ZC：仅当前页图标抖动
         }
     };
     if (animated) {
@@ -2363,8 +3118,13 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
         v.userInteractionEnabled = NO;
         CGPoint miniCenter = CGPointMake(iconFrame.origin.x + inset + mini / 2 + (i % 3) * (mini + gap),
                                          iconFrame.origin.y + inset + mini / 2 + (i / 3) * (mini + gap));
-        v.frame = CGRectMake(miniCenter.x - _cellWidth / 2, miniCenter.y - _iconSize / 2, _cellWidth, _cellHeight);
+        // 缩放绕图标中心（ZC HomeFolderZoom 的 iconAnchor）：视图中心按当前缩放
+        // 补偿图标中心偏移，图标中心全程走直线，不绕圈漂移。
+        CGFloat centerDy = (_cellHeight - _iconSize) / 2 * miniScale;
+        v.frame = CGRectMake(miniCenter.x - _cellWidth / 2, miniCenter.y + centerDy - _cellHeight / 2, _cellWidth, _cellHeight);
         v.transform = CGAffineTransformMakeScale(miniScale, miniScale);
+        [v setLabelAlpha:0];
+        [v stopJiggleImmediately];
         v.alpha = app == _previewDragItem ? 0 : 1;
         [_zoomViews addObject:v];
         [self addSubview:v];
@@ -2389,11 +3149,15 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
             c.y += _panel.origin.y;
             v.center = CGPointMake(c.x, c.y - _iconSize / 2 + _cellHeight / 2);
             v.transform = CGAffineTransformIdentity;
+            [v setLabelAlpha:1];
         } else {
             CGPoint miniCenter = CGPointMake(iconFrame.origin.x + inset + mini / 2 + (i % 3) * (mini + gap),
                                              iconFrame.origin.y + inset + mini / 2 + (i / 3) * (mini + gap));
-            v.center = CGPointMake(miniCenter.x, miniCenter.y - _iconSize / 2 + _cellHeight / 2);
+            // 与 buildZoomViews 同一补偿：缩放 s 下视图中心 = 图标中心 + (cellH-icon)/2*s，
+            // 动画中图标中心直线收回 mini 位，无旋转/绕圈（ZC scaleEffect anchor=iconAnchor）。
+            v.center = CGPointMake(miniCenter.x, miniCenter.y + (_cellHeight - _iconSize) / 2 * miniScale);
             v.transform = CGAffineTransformMakeScale(miniScale, miniScale);
+            [v setLabelAlpha:0];
         }
     }
 }
@@ -2463,13 +3227,28 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
     [self layoutPanelIconsAnimated:YES];
 }
 
-- (void)updateDragPreviewAtCenter:(CGPoint)center {
-    if (!_previewItems) return;
+- (NSInteger)previewIndexAtCenter:(CGPoint)center {
     CGPoint p = CGPointMake(center.x - _panel.origin.x + _scrollView.contentOffset.x, center.y - _panel.origin.y);
     NSInteger page = MAX(0, MIN((NSInteger)(p.x / MAX(1, _panel.size.width)), _folder.pageCount - 1));
     CGPoint local = CGPointMake(p.x - page * _panel.size.width, p.y);
     NSInteger idx = page * 9 + [self indexNearestPanelPoint:local];
-    idx = MAX(0, MIN(idx, (NSInteger)_previewItems.count - 1));
+    return MAX(0, MIN(idx, (NSInteger)_previewItems.count - 1));
+}
+// 松手时立即按当前中心定落点（不等 110ms 悬停），照 ZC dragEnded 重算 target。
+- (void)applyPreviewAtCenter:(CGPoint)center {
+    if (!_previewItems || !_previewDragItem) return;
+    NSInteger idx = [self previewIndexAtCenter:center];
+    [_previewReflowTimer invalidate];
+    _previewReflowTimer = nil;
+    [_previewItems removeObject:_previewDragItem];
+    [_previewItems insertObject:_previewDragItem atIndex:MAX(0, MIN(idx, (NSInteger)_previewItems.count))];
+    _previewIndex = [_previewItems indexOfObject:_previewDragItem];
+    _pendingPreviewIndex = _previewIndex;
+    [self layoutPanelIconsAnimated:NO];
+}
+- (void)updateDragPreviewAtCenter:(CGPoint)center {
+    if (!_previewItems) return;
+    NSInteger idx = [self previewIndexAtCenter:center];
     if (idx == _pendingPreviewIndex) return;
     _pendingPreviewIndex = idx;
     [_previewReflowTimer invalidate];
@@ -2531,6 +3310,7 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
     _page = MAX(0, MIN((NSInteger)llround(sv.contentOffset.x / MAX(1, _panel.size.width)), _folder.pageCount - 1));
     [self layoutDots];
+    [self layoutPanelIconsAnimated:NO]; // 翻页后抖动只留当前页
 }
 @end
 
@@ -2553,7 +3333,17 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
     UIScrollView *_scrollView;
     UIView *_dockView;
     LCDGlassView *_dockGlass;
-    UIPageControl *_pageControl;
+    UIView *_dotsView;       // 页点（ZC HomePageDots：6.33/7.67/其它 0.45，亮壁纸转深色）
+    NSInteger _dotsPage;
+    CGFloat _scrubStartX;
+    NSInteger _scrubStartPage;
+    BOOL _scrubbing;
+    UISelectionFeedbackGenerator *_scrubFeedback;
+    UIImage *_dotsLuminanceImage;
+    BOOL _dotsBrightBackdrop;
+    UIButton *_doneButton;   // 编辑模式 Done 胶囊（ZC HomeEditControls）
+    UIButton *_editButton;   // 编辑模式 Edit 胶囊（菜单：编辑壁纸/软件设置）
+    UILongPressGestureRecognizer *_longPress;
     UIButton *_homePill;
     UILabel *_emptyLabel;
     // 条目模型（照 ZC HomeLayout）：_entries 为桌面顺序，前 _dockCount 个在 Dock
@@ -2617,6 +3407,9 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
     _dimView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.22];
     _dimView.hidden = YES;
     [self.view addSubview:_dimView];
+    // LC 本体改调暗开关时（同进程 defaults 变化）桌面立即现读现刷，不依赖谁设置的壁纸
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(wallpaperDefaultsChanged:)
+                                                 name:NSUserDefaultsDidChangeNotification object:nil];
 
     _scrollView = [[UIScrollView alloc] init];
     _scrollView.pagingEnabled = YES;
@@ -2624,18 +3417,43 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
     _scrollView.showsVerticalScrollIndicator = NO;
     _scrollView.delegate = (id<UIScrollViewDelegate>)self;
     _scrollView.backgroundColor = [UIColor clearColor];
+    // 分页偏移只由页码决定：关掉安全区自动内缩，contentInset 恒为零，
+    // 显示/隐藏与布局重算都不会累积内缩导致整页右偏。
+    if (@available(iOS 11.0, *)) _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _scrollView.contentInset = UIEdgeInsetsZero;
     [self.view addSubview:_scrollView];
 
     _dockView = [[UIView alloc] init];
+    // Dock 容器永不裁切：角标悬出图标顶/右、编辑减号角标悬出左上、抖动与
+    // 拾起缩放都会越出图标与 Dock 边界，裁切链任何一环关上都会切角标。
+    // 玻璃自身的圆角裁切只作用于玻璃层（_dockGlass 内部 masksToBounds），
+    // 图标是 _dockView 的子视图、不在玻璃层内，不受影响。
+    _dockView.clipsToBounds = NO;
     _dockGlass = [[LCDGlassView alloc] initWithKind:LCDGlassDock cornerRadius:30];
     [_dockView addSubview:_dockGlass];
     [self.view addSubview:_dockView];
 
-    _pageControl = [[UIPageControl alloc] init];
-    _pageControl.hidesForSinglePage = YES;
-    _pageControl.pageIndicatorTintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.35];
-    _pageControl.currentPageIndicatorTintColor = [UIColor whiteColor];
-    [self.view addSubview:_pageControl];
+    _dotsView = [[UIView alloc] init];
+    _dotsView.backgroundColor = [UIColor clearColor];
+    UIPanGestureRecognizer *scrub = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDotsScrub:)];
+    [_dotsView addGestureRecognizer:scrub];
+    [self.view addSubview:_dotsView];
+    _scrubFeedback = [[UISelectionFeedbackGenerator alloc] init];
+
+    // 编辑模式胶囊（ZC HomeEditControls：66×28 玻璃胶囊、白字 15 semibold、触摸区 ≥44）
+    _editButton = [self makeEditCapsuleWithTitle:@"编辑"];
+    _editButton.hidden = YES;
+    _editButton.showsMenuAsPrimaryAction = YES;
+    __weak typeof(self) weakCapsule = self;
+    _editButton.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"编辑壁纸" image:[UIImage systemImageNamed:@"camera.macro"] identifier:nil handler:^(__kindof UIAction *a) { [weakCapsule.manager presentSettings]; }],
+        [UIAction actionWithTitle:@"软件设置" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(__kindof UIAction *a) { [weakCapsule.manager presentSettings]; }],
+    ]];
+    [self.view addSubview:_editButton];
+    _doneButton = [self makeEditCapsuleWithTitle:@"完成"];
+    _doneButton.hidden = YES;
+    [_doneButton addTarget:self action:@selector(doneButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_doneButton];
 
     // 退出热区：屏幕底部整宽不可见热区（1.0.4 起移除小白条视觉，只留点按热区；
     // 主力退出是全屏上滑，见 handleSwipeUp）。
@@ -2672,9 +3490,9 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
     [self.view addGestureRecognizer:tap];
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
-    lp.minimumPressDuration = 0.35;
-    [self.view addGestureRecognizer:lp];
+    _longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+    _longPress.minimumPressDuration = 0.35; // 非编辑态长按进编辑；编辑态拾起 0.15（ZC pickUpDelay，setEditing 切换）
+    [self.view addGestureRecognizer:_longPress];
     UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEdgePan:)];
     edge.edges = UIRectEdgeBottom;
     [self.view addGestureRecognizer:edge];
@@ -2688,10 +3506,20 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
 }
 
 - (void)appDidBackground {
-    LCDRunOnMain(@"desktop appDidBackground", ^{ [self->_player pause]; });
+    LCDRunOnMain(@"desktop appDidBackground", ^{
+        // 切后台只暂停（含待就绪预滚），播放器保留，回前台从自身位置继续
+        [self->_player pause];
+        [self->_pendingPlayer pause];
+    });
 }
 - (void)appWillForeground {
-    LCDRunOnMain(@"desktop appWillForeground", ^{ if (!self.view.hidden) [self->_player play]; });
+    LCDRunOnMain(@"desktop appWillForeground", ^{
+        if (self.view.hidden) return;
+        // 回前台从播放器自身暂停处继续，不 seek、不接续共享位置
+        self->_playerLayer.hidden = NO;
+        [self->_player play];
+        [self->_pendingPlayer play];
+    });
 }
 // 统一出口：编辑模式下第一次先退编辑，第二次退桌面；任何状态下都必须能出去。
 - (void)requestExit {
@@ -2724,23 +3552,41 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
         [self.manager exitDesktop];
         return;
     }
+    [self applyWallpaperDim]; // 每次进桌面现读 LC 调暗键（含 LC 本体刚改的壁纸/开关）
+    [self snapScrollViewToNearestPage:@"show"]; // 进桌面先把分页偏移吸附到页边界，图标不带残差
+    // 通知 LC 暂停其视频壁纸；桌面从自身播放器暂停处继续（独立播放，不 seek、不共享位置）
+    LCDPostDesktopDarwin(YES); // 通知 LC 本体暂停被桌面盖住的视频壁纸
+    _playerLayer.hidden = NO;
     [_player play];
     [_pendingPlayer play]; // 待就绪视频继续预滚首帧
-    LCDPostDesktopDarwin(YES); // 通知 LC 本体暂停被桌面盖住的视频壁纸
+    LCDLog(@"wallpaper: desktop show, resume own player");
 }
 - (void)desktopDidHide {
     if (![NSThread isMainThread]) { LCDRunOnMain(@"desktop desktopDidHide", ^{ [self desktopDidHide]; }); return; }
+    [self snapScrollViewToNearestPage:@"hide"]; // 隐藏前冻结在页边界，回弹/减速残差不带进下次显示
+    // 只暂停、不写状态：播放器对象保留，下次显示从自身位置继续
     [_player pause];
     [_pendingPlayer pause];
     [self closeFolderAnimated:NO];
     [self setEditing:NO];
     LCDPostDesktopDarwin(NO); // 通知 LC 本体重读壁纸文件（桌面期间改的壁纸在此同步到本体）
+    LCDLog(@"wallpaper: desktop hide, pause own player");
 }
 
 // 调暗层显隐：随深浅色外观与 LC 的调暗开关走，纯显隐切换、零解码。
+// 层序铁律：调暗层必须在壁纸图与视频层之上（视频层插入/换层后在此重申，防视频盖住调暗）。
 - (void)applyWallpaperDim {
+    if (_playerLayer) [self.view.layer insertSublayer:_playerLayer below:_dimView.layer];
+    if (_pendingPlayerLayer) [self.view.layer insertSublayer:_pendingPlayerLayer below:_dimView.layer];
+    // 每次调用都现读 LC 的调暗键（不缓存）：谁设置的壁纸都按当前键值生效
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    _dimView.hidden = !(_wallpaperView.image && dark && LCDWallpaperDimsInDark());
+    BOOL dims = LCDWallpaperDimsInDark();
+    BOOL hasWallpaper = _wallpaperView.image != nil || _playerLayer != nil || _pendingPlayerLayer != nil;
+    _dimView.hidden = !(hasWallpaper && dark && dims);
+    LCDLog(@"wallpaper: dim apply dark=%d key=%d has=%d hidden=%d", dark, dims, hasWallpaper, _dimView.hidden);
+}
+- (void)wallpaperDefaultsChanged:(NSNotification *)note {
+    LCDRunOnMain(@"desktop defaults changed", ^{ [self applyWallpaperDim]; });
 }
 
 static void *LCDPendingItemContext = &LCDPendingItemContext;
@@ -2773,13 +3619,17 @@ static void *LCDPendingItemContext = &LCDPendingItemContext;
             self->_looper = self->_pendingLooper;
             self->_currentVideoPath = [self->_pendingPlayer.currentItem.asset isKindOfClass:[AVURLAsset class]]
                 ? ((AVURLAsset *)self->_pendingPlayer.currentItem.asset).URL.path : self->_currentVideoPath;
-            self->_pendingPlayerLayer.hidden = NO;
             self->_pendingPlayerLayer.frame = self.view.bounds;
             @try { [item removeObserver:self forKeyPath:@"status" context:LCDPendingItemContext]; } @catch (NSException *e) {}
+            AVQueuePlayer *swappedPlayer = self->_pendingPlayer;
+            AVPlayerLayer *swappedLayer = self->_pendingPlayerLayer;
             self->_pendingPlayer = nil; self->_pendingPlayerLayer = nil; self->_pendingLooper = nil; self->_pendingItem = nil;
             self->_pendingGeneration = 0;
             LCDLog(@"wallpaper: video swapped in (first frame ready)");
-            if (!self.view.hidden) [self->_player play];
+            [self applyWallpaperDim]; // 换层后重申调暗层序与显隐
+            // 新播放器首帧就绪即露面：桌面可见才开播，隐藏时保持暂停待显示时从自身位置继续（不 seek）
+            swappedLayer.hidden = NO;
+            if (!self.view.hidden) [swappedPlayer play]; else [swappedPlayer pause];
         } else if (item.status == AVPlayerItemStatusFailed) {
             LCDLog(@"wallpaper: pending video failed (%@), poster stays", item.error.localizedDescription);
             [self teardownPendingPlayer];
@@ -2847,8 +3697,8 @@ static void *LCDPendingItemContext = &LCDPendingItemContext;
                 self->_pendingPlayerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
                 self->_pendingPlayerLayer.frame = self.view.bounds;
                 self->_pendingPlayerLayer.hidden = YES;
-                [self.view.layer insertSublayer:self->_pendingPlayerLayer above:self->_wallpaperView.layer];
-                [self.view insertSubview:self->_dimView aboveSubview:self->_wallpaperView];
+                [self.view.layer insertSublayer:self->_pendingPlayerLayer below:self->_dimView.layer]; // 视频层在调暗层之下，调暗对视频同样生效
+                [self applyWallpaperDim];
                 [pi addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial context:LCDPendingItemContext];
                 [self->_pendingPlayer play]; // 预滚首帧（层隐藏中，就绪后才露面）
                 if (self.view.hidden) [self->_pendingPlayer pause];
@@ -2878,6 +3728,7 @@ static void *LCDPendingItemContext = &LCDPendingItemContext;
 
 - (void)reloadData {
     if (![NSThread isMainThread]) { LCDRunOnMain(@"desktop reloadData", ^{ [self reloadData]; }); return; }
+    LCDRefreshUpdateBadges(); // 客体刷新时同步 LC 的更新判定（文件戳未变即跳过）
     [self reloadWallpaper:@"enter-desktop"];
     BOOL hadLayoutFile = [[NSFileManager defaultManager] fileExistsAtPath:LCDLayoutPath()];
     NSArray<LCDAppItem *> *scanned = LCDScanApps();
@@ -3032,7 +3883,7 @@ static void *LCDPendingItemContext = &LCDPendingItemContext;
     _dockCount = 0;
     [self saveLayout];
     [_scrollView setContentOffset:CGPointZero animated:NO];
-    _pageControl.currentPage = 0;
+    _dotsPage = 0;
     [self reloadData];
     LCDLog(@"desktop: home layout reset (%lu entries, dock empty, name sorted)", (unsigned long)_entries.count);
 }
@@ -3050,20 +3901,21 @@ static void *LCDPendingItemContext = &LCDPendingItemContext;
 typedef struct {
     CGFloat width, height, iconSize, sideInset, firstRowTop, rowPitch;
     CGFloat dockInset, dockHeight, dockPitch, pillAboveDock, cornerAdj, displayCorner;
+    CGFloat dockBottomInset; // Dock 底边距（iOS 实测与侧边距不同，430 档 33.7）
 } LCDZCPhoneLayout;
 
 static LCDZCPhoneLayout LCDZCLayoutForSize(CGSize size) {
     static const LCDZCPhoneLayout table[] = {
-        {375, 667, 60, 28,    30, 86,    0,  92,    86,    14,    0,  0},     // SE（Home 键）
-        {375, 812, 64, 24.67, 67, 95,    10, 93.33, 87,    27.5,  0,  39},    // 11 Pro / 12 mini / 13 mini
-        {390, 844, 64, 28,    67, 98,    12, 96,    90,    32.83, 0,  47.33}, // 12/13/14/16e/17e
-        {393, 852, 64, 28.17, 80, 98.67, 12, 109.33, 86.33, 33,    -2, 55},    // 14 Pro/15/15 Pro/16
-        {402, 874, 64, 30.17, 90, 100.33, 17, 103.33, 88,   35,    -6, 62},    // 16 Pro/17/17 Pro
-        {414, 896, 64, 33,    70, 102.5, 12, 106,   94.5,  33.75, 0,  41.5},   // 11/11 Pro Max
-        {420, 912, 68, 30.67, 96, 104.67, 17, 108.67, 92.33, 35,   -6, 62},    // Air
-        {428, 926, 68, 32.17, 72, 106.33, 14, 104.67, 98.33, 40.17, 0,  53.33}, // 12 Pro Max/13 Pro Max/14 Plus
-        {430, 932, 68, 33,    84, 106.67, 14, 106,   98.67, 40.17, 0,  55},    // 14 Pro Max/15 Plus/15 Pro Max/16 Plus
-        {440, 956, 68, 35,    94, 108.67, 17, 117.33, 96,    43,   -6, 62},    // 16 Pro Max/17 Pro Max
+        {375, 667, 60, 28,    30, 86,    0,  92,    86,    14,    0,  0,     0},     // SE（Home 键）
+        {375, 812, 64, 24.67, 67, 95,    10, 93.33, 87,    27.5,  0,  39,    10},    // 11 Pro / 12 mini / 13 mini
+        {390, 844, 64, 28,    67, 98,    12, 96,    90,    32.83, 0,  47.33, 12},    // 12/13/14/16e/17e
+        {393, 852, 64, 28.17, 80, 98.67, 12, 109.33, 86.33, 33,    -2, 55,    12},    // 14 Pro/15/15 Pro/16
+        {402, 874, 64, 30.17, 90, 100.33, 17, 103.33, 88,   35,    -6, 62,    17},    // 16 Pro/17/17 Pro
+        {414, 896, 64, 33,    70, 102.5, 12, 106,   94.5,  33.75, 0,  41.5,  12},    // 11/11 Pro Max
+        {420, 912, 68, 30.67, 96, 104.67, 17, 108.67, 92.33, 35,   -6, 62,    17},    // Air
+        {428, 926, 68, 32.17, 72, 106.33, 14, 104.67, 98.33, 40.17, 0,  53.33, 14},    // 12 Pro Max/13 Pro Max/14 Plus
+        {430, 932, 68, 33,    84, 106.67, 14, 106,   98.67, 40.17, -11, 55,   14},    // 14 Pro Max/15 Plus/15 Pro Max/16 Plus（Dock 高 105.7/底边距 14 为 iOS 像素实测，见下）
+        {440, 956, 68, 35,    94, 108.67, 17, 117.33, 96,    43,   -6, 62,    17},    // 16 Pro Max/17 Pro Max
     };
     CGFloat w = MIN(size.width, size.height), h = MAX(size.width, size.height);
     const LCDZCPhoneLayout *best = &table[0];
@@ -3083,23 +3935,18 @@ static LCDZCPhoneLayout LCDZCLayoutForSize(CGSize size) {
     out.dockHeight = best->dockHeight * MIN(across, down);
     out.dockPitch = best->dockPitch * across;
     out.pillAboveDock = best->pillAboveDock * down;
+    out.dockBottomInset = best->dockBottomInset * down;
     return out;
 }
 
-// ZC 的 Dock 圆角公式：与图标同心（icon*0.26 + sideInset - dockInset）或与屏幕圆角同心
-// （displayCorner - dockInset）取大者 + 修正量，按像素取整；dockInset=0（贴边）为 0。
+// Dock 圆角（1.0.44 按 iOS 26 主屏幕像素实测）：胶囊形，连续圆角半径 = Dock 高/2。
+// Jonny 截屏（1290px@3x）描边拟合：顶边 y=2436、底边 y=2753（高 105.7pt）、左右边距
+// 42px=14pt、底边距 14pt；左上转角描边点 (80,2470)(110,2449)(140,2441)(170,2437)
+// 与「半径=高/2 的连续圆角」吻合（连续曲线比同半径圆弧更贴角），旧 ZC 公式给的
+// 30pt 明显太方。dockInset=0（贴边 SE）仍为 0。
 static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     if (layout.dockInset <= 0) return 0;
-    CGFloat displayCorner = layout.displayCorner;
-    UIScreen *screen = [UIScreen mainScreen];
-    SEL sel = NSSelectorFromString(@"_displayCornerRadius");
-    if ([screen respondsToSelector:sel]) {
-        CGFloat v = ((CGFloat (*)(id, SEL))objc_msgSend)(screen, sel);
-        if (isfinite(v) && v >= 0 && v <= 200) displayCorner = v;
-    }
-    CGFloat aroundIcons = layout.iconSize * 0.26 + layout.sideInset - layout.dockInset;
-    CGFloat aroundScreen = displayCorner - layout.dockInset;
-    CGFloat radius = MAX(aroundIcons, aroundScreen) + layout.cornerAdj;
+    CGFloat radius = layout.dockHeight / 2;
     return scale > 0 ? round(radius * scale) / scale : radius;
 }
 
@@ -3124,7 +3971,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         _dockPitch = layout.dockPitch;
         _pillAboveDock = layout.pillAboveDock;
         _dockCornerRadius = LCDZCDockCornerRadius(layout, [UIScreen mainScreen].scale);
-        _dockTopY = size.height - _dockInset - _dockHeight;
+        _dockTopY = size.height - layout.dockBottomInset - _dockHeight;
     } else if (!pad && landscape) {
         // ZC 横屏公式：6×4，scale = min(高/428, 1.2)
         CGFloat scale = MIN(size.height / 428.0, 1.2);
@@ -3134,7 +3981,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         _dockHeight = 105 * scale;
         _dockPitch = 0;
         _pillAboveDock = 40.2 * scale;
-        _dockCornerRadius = 30;
+        _dockCornerRadius = _dockHeight / 2; // iOS 胶囊 Dock（1.0.44）
         _dockTopY = size.height - MAX(safe.bottom, 8) - 6 - _dockHeight;
         CGFloat left = MAX(safe.left, 16 * scale) + 8 * scale;
         CGFloat right = size.width - MAX(safe.right, 16 * scale) - 8 * scale;
@@ -3153,7 +4000,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         _dockHeight = _iconSize + 28;
         _dockPitch = 0;
         _pillAboveDock = 40.2;
-        _dockCornerRadius = 30;
+        _dockCornerRadius = _dockHeight / 2; // iOS 胶囊 Dock（1.0.44）
         _dockTopY = size.height - MAX(safe.bottom, 8) - 6 - _dockHeight;
         _pitchX = (size.width - 40) / _cols;
         _pitchY = _iconSize + labelBlock + 20;
@@ -3191,6 +4038,10 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
             CGFloat startSlot = (capacity - _dockCount) / 2.0;
             centerX = dock.origin.x + slotW * (startSlot + index) + slotW / 2;
         }
+        // iOS 像素实测（Jonny 主屏幕 1290px@3x）：Dock 顶边 y=2436、底边 y=2753
+        // （高 317px=105.7pt），图标 y=2493–2697（68pt），上留白 19pt、下留白
+        // 18.7pt——图标在 Dock 内垂直居中。1.0.40 误测 Dock 高 95.3/底边距 33.7
+        // 并把图标底边贴齐 Dock 底边，导致图标下角溢出玻璃圆角外（1.0.42 修正）。
         return CGPointMake(centerX, CGRectGetMidY(dock));
     }
     NSInteger g = index - _dockCount;
@@ -3212,6 +4063,37 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     return CGRectMake(center.x - _cellW / 2, center.y - _iconSize / 2, _cellW, _cellH);
 }
 
+// 分页吸附：把 contentOffset 精确落到 page × 页宽，取消在途减速/动画残留。
+// 退出桌面时若正处回弹或减速中途，偏移会被冻结在非页边界（图标整页右偏）；
+// 显示、隐藏、布局重算与滚动结束时统一吸附，保证进出桌面幂等、无累积偏移。
+- (void)snapScrollViewToPage:(NSInteger)page reason:(NSString *)reason {
+    CGFloat w = _scrollView.bounds.size.width > 0 ? _scrollView.bounds.size.width : self.view.bounds.size.width;
+    if (w <= 0 || _pageCount < 1) return;
+    page = MAX(0, MIN(page, _pageCount - 1));
+    CGPoint target = CGPointMake(page * w, 0);
+    CGPoint before = _scrollView.contentOffset;
+    [_scrollView.layer removeAllAnimations];
+    _scrollView.contentInset = UIEdgeInsetsZero;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [_scrollView setContentOffset:target animated:NO];
+    [CATransaction commit];
+    if (fabs(before.x - target.x) > 0.5 || fabs(before.y) > 0.5) {
+        LCDLog(@"desktop: scroll snap (%@) page=%ld offset %.1f,%.1f -> %.1f,0", reason ?: @"?", (long)page, before.x, before.y, target.x);
+    }
+    if (_dotsPage != page) {
+        _dotsPage = page;
+        [self updateDots];
+    }
+}
+// 按当前偏移就近取页吸附（显示/隐藏/滚动结束时用：保留用户所在页，只抹掉残差）。
+- (void)snapScrollViewToNearestPage:(NSString *)reason {
+    CGFloat w = _scrollView.bounds.size.width > 0 ? _scrollView.bounds.size.width : self.view.bounds.size.width;
+    if (w <= 0) return;
+    NSInteger page = (NSInteger)llround(_scrollView.contentOffset.x / w);
+    [self snapScrollViewToPage:page reason:reason];
+}
+
 - (void)layoutDesktopAnimated:(BOOL)animated {
     [self computeMetrics];
     CGSize size = self.view.bounds.size;
@@ -3221,13 +4103,41 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     _pendingPlayerLayer.frame = self.view.bounds;
     _scrollView.frame = self.view.bounds;
     _scrollView.contentSize = CGSizeMake(size.width * _pageCount, size.height);
+    // 布局从零重算后把偏移吸附回当前页边界（页宽可能已变，如旋转/尺寸变化）；
+    // 拖动、页点 scrub 与用户滚动进行中不吸附，避免与手势抢偏移。
+    if (!_dragging && !_scrubbing && !_scrollView.isTracking && !_scrollView.isDragging && !_scrollView.isDecelerating) {
+        [self snapScrollViewToPage:_dotsPage reason:@"layout"];
+    }
     CGRect dock = [self dockFrame];
     _dockView.frame = dock;
+    _dockView.clipsToBounds = NO; // 角标/减号角标越界绘制，容器永不裁切（见 _dockView 初始化处）
     _dockGlass.frame = _dockView.bounds;
     _dockGlass.cornerRadius = _dockCornerRadius;
-    // 页点中心在 Dock 上方 pillAboveDock 处（ZC pillCenter）
-    _pageControl.frame = CGRectMake(0, _dockTopY - _pillAboveDock - 10, size.width, 20);
-    _pageControl.numberOfPages = _pageCount;
+    // iOS Dock 的柔和投影（1.0.44）：胶囊形 shadowPath，随 Dock 几何更新
+    _dockView.layer.shadowColor = [UIColor blackColor].CGColor;
+    _dockView.layer.shadowOpacity = 0.18;
+    _dockView.layer.shadowRadius = 10;
+    _dockView.layer.shadowOffset = CGSizeMake(0, 3);
+    _dockView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_dockView.bounds
+                                                            cornerRadius:_dockCornerRadius].CGPath;
+    {
+        // Dock 几何变化时记一行（真机核对：430 档应为 h=106、图标上下留白各 19）
+        static CGRect lastDockLogged;
+        if (!CGRectEqualToRect(lastDockLogged, dock)) {
+            lastDockLogged = dock;
+            CGFloat pad = (dock.size.height - _iconSize) / 2;
+            LCDLog(@"dock: frame %@ icon=%.1f vpad=%.1f clips=%d", NSStringFromCGRect(dock), _iconSize, pad, (int)_dockView.clipsToBounds);
+        }
+    }
+    // 页点中心在 Dock 上方 pillAboveDock 处（ZC pillCenter），触摸区 44 高
+    _dotsView.frame = CGRectMake(0, _dockTopY - _pillAboveDock - 22, size.width, 44);
+    [self updateDots];
+    // 编辑胶囊：状态栏位置（中心 = safeTop*0.53，ZC editControlsCenterFraction），
+    // 左右内缩 = 宽*39/402（下限 16），胶囊 66×28、触摸区 44 高。
+    CGFloat capsuleY = MAX(self.view.safeAreaInsets.top * 0.53, 18);
+    CGFloat capsuleInset = MAX(size.width * (39.0 / 402.0), 16);
+    _editButton.frame = CGRectMake(capsuleInset, capsuleY - 22, 66, 44);
+    _doneButton.frame = CGRectMake(size.width - capsuleInset - 66, capsuleY - 22, 66, 44);
     // 退出热区：屏幕底部整宽，高度 = 安全区 + 40（至少 52），不可见
     CGFloat exitH = MAX(self.view.safeAreaInsets.bottom, 12) + 40;
     _homePill.frame = CGRectMake(0, size.height - exitH, size.width, exitH);
@@ -3238,6 +4148,9 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     // 退出热区永远在最上层（空桌面/图标异常时也点得到）；文件夹打开时覆盖层在热区之上承接手势
     [self.view bringSubviewToFront:_homePill];
     if (_openFolder) [self.view bringSubviewToFront:_folderOverlay];
+    [self.view bringSubviewToFront:_dotsView];
+    [self.view bringSubviewToFront:_editButton];
+    [self.view bringSubviewToFront:_doneButton];
 
     NSArray<LCDEntry *> *order = _dragOrder ?: _entries;
     void (^place)(void) = ^{
@@ -3249,6 +4162,9 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
             v.showsLabel = !inDock;
             [v setIconSize:self->_iconSize];
             if (v == self->_dragView) continue;
+            [v setLabelAlpha:1];
+            NSInteger perPage = MAX(1, self->_cols * self->_rows);
+            v.jiggleEnabled = inDock || (i - self->_dockCount) / perPage == [self currentPage];
             CGRect f = [self frameForEntryAtIndex:i];
             if (inDock) {
                 if (v.superview != self->_dockView) [self->_dockView addSubview:v];
@@ -3294,9 +4210,17 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 
 // 某条目图标的中心（self.view 坐标）。网格条目需减去当前页偏移。
 - (CGPoint)iconCenterInViewForEntryAtIndex:(NSInteger)index {
+    return [self iconCenterInViewForEntryAtIndex:index contentOffsetX:_scrollView.contentOffset.x];
+}
+- (CGPoint)iconCenterInViewForEntryAtIndex:(NSInteger)index contentOffsetX:(CGFloat)offsetX {
     CGPoint c = [self iconCenterForEntryAtIndex:index];
-    if (index >= _dockCount) c.x -= _scrollView.contentOffset.x;
+    if (index >= _dockCount) c.x -= offsetX;
     return c;
+}
+// 被拖图标的图标中心（ZC liftedIconCenter）：网格视图含标签高、Dock/文件夹视图
+// 只有图标高，偏移按被拖视图实际高度算，判定一律用图标中心。
+- (CGPoint)dragIconCenter {
+    return CGPointMake(_dragView.center.x, _dragView.center.y + (_iconSize - _dragView.bounds.size.height) / 2);
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)tap {
@@ -3327,12 +4251,154 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 
 - (void)setEditing:(BOOL)editing {
     _editing = editing;
+    _longPress.minimumPressDuration = editing ? 0.15 : 0.35; // ZC pickUpDelay
     for (LCDIconView *v in _iconViews.allValues) v.editing = editing;
+    [self refreshJiggleVisibility];
     if (_openFolder) {
         [_folderOverlay setEditing:editing];
         if (!editing) [_folderOverlay finishRenaming];
     }
+    // 编辑胶囊随 modeChange（spring 0.3）显隐
+    if (editing) {
+        _editButton.hidden = NO;
+        _doneButton.hidden = NO;
+        _editButton.alpha = 0; _doneButton.alpha = 0;
+        _editButton.transform = CGAffineTransformMakeScale(0.8, 0.8);
+        _doneButton.transform = CGAffineTransformMakeScale(0.8, 0.8);
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self->_editButton.alpha = 1; self->_doneButton.alpha = 1;
+            self->_editButton.transform = CGAffineTransformIdentity;
+            self->_doneButton.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self->_editButton.alpha = 0; self->_doneButton.alpha = 0;
+            self->_editButton.transform = CGAffineTransformMakeScale(0.8, 0.8);
+            self->_doneButton.transform = CGAffineTransformMakeScale(0.8, 0.8);
+        } completion:^(BOOL finished) {
+            self->_editButton.hidden = YES;
+            self->_doneButton.hidden = YES;
+        }];
+    }
     LCDLog(@"desktop: editing=%d", editing);
+}
+
+// ZC：只有当前页与 Dock 的图标抖动，屏外页零开销。
+- (void)refreshJiggleVisibility {
+    NSInteger page = [self currentPage];
+    NSInteger perPage = MAX(1, _cols * _rows);
+    NSArray<LCDEntry *> *order = _dragOrder ?: _entries;
+    for (NSInteger i = 0; i < (NSInteger)order.count; i++) {
+        LCDIconView *v = _iconViews[order[i].entryID];
+        if (!v) continue;
+        BOOL onScreen = i < _dockCount || (i - _dockCount) / perPage == page;
+        v.jiggleEnabled = onScreen;
+    }
+}
+
+- (UIButton *)makeEditCapsuleWithTitle:(NSString *)title {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCDGlassView *glass = [[LCDGlassView alloc] initWithKind:LCDGlassDock cornerRadius:14];
+    glass.frame = CGRectMake(0, 7, 66, 28);
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [b addSubview:glass];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 7, 66, 28)];
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    label.textColor = [UIColor whiteColor];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [b addSubview:label];
+    b.accessibilityLabel = title;
+    return b;
+}
+- (void)doneButtonTapped { [self setEditing:NO]; }
+
+// 页点（ZC HomePageDots + HomePillRow scrub）：当前点全色、其它 0.45；
+// 亮壁纸时转黑 0.55（pillDarkTextColor，阈值 brightBackdrop 0.55）；
+// 沿页点行拖动按 20pt/页 scrub（pageScrubStep），带选择触感。
+- (UIColor *)dotsColor {
+    return _dotsBrightBackdrop ? [[UIColor blackColor] colorWithAlphaComponent:0.55] : [UIColor whiteColor];
+}
+- (void)updateDotsBrightBackdrop {
+    UIImage *img = _wallpaperView.image;
+    if (img == _dotsLuminanceImage) return;
+    _dotsLuminanceImage = img;
+    _dotsBrightBackdrop = NO;
+    if (!img || !img.CGImage) return;
+    CGImageRef cg = img.CGImage;
+    size_t w = 16, h = 16;
+    unsigned char *px = calloc(w * h * 4, 1);
+    if (!px) return;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(px); return; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    double sum = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        double r = px[i * 4] / 255.0, g = px[i * 4 + 1] / 255.0, b = px[i * 4 + 2] / 255.0;
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    free(px);
+    _dotsBrightBackdrop = (sum / (w * h)) > 0.55;
+}
+- (void)updateDots {
+    [self updateDotsBrightBackdrop];
+    for (UIView *v in _dotsView.subviews.copy) [v removeFromSuperview];
+    if (_pageCount <= 1) { _dotsView.hidden = YES; return; }
+    _dotsView.hidden = NO;
+    CGFloat dot = _zcDockLayout ? 6.33 : 7.5;
+    CGFloat spacing = _zcDockLayout ? 7.67 : 10.5;
+    CGFloat totalW = _pageCount * dot + (_pageCount - 1) * spacing;
+    CGFloat x0 = (_dotsView.bounds.size.width - totalW) / 2;
+    UIColor *color = [self dotsColor];
+    for (NSInteger i = 0; i < _pageCount; i++) {
+        UIView *d = [[UIView alloc] initWithFrame:CGRectMake(x0 + i * (dot + spacing), (_dotsView.bounds.size.height - dot) / 2, dot, dot)];
+        d.backgroundColor = i == _dotsPage ? color : [color colorWithAlphaComponent:CGColorGetAlpha(color.CGColor) * 0.45];
+        d.layer.cornerRadius = dot / 2;
+        [_dotsView addSubview:d];
+    }
+}
+- (void)setDotsPage:(NSInteger)page {
+    page = MAX(0, MIN(page, _pageCount - 1));
+    if (page == _dotsPage && _dotsView.subviews.count) return;
+    _dotsPage = page;
+    [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        [self updateDots];
+    } completion:nil];
+}
+- (void)handleDotsScrub:(UIPanGestureRecognizer *)pan {
+    if (_pageCount <= 1) return;
+    CGPoint p = [pan locationInView:self.view];
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        _scrubbing = YES;
+        _scrubStartX = p.x;
+        _scrubStartPage = _dotsPage;
+        [_scrubFeedback prepare];
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat step = 20; // ZC pageScrubStep
+        CGFloat firstDot = self.view.bounds.size.width / 2 - (_pageCount - 1) / 2.0 * step;
+        NSInteger target = MAX(0, MIN((NSInteger)llround((p.x - firstDot) / step), _pageCount - 1));
+        if (target != _dotsPage) {
+            [self setDotsPage:target];
+            [_scrubFeedback selectionChanged];
+            CGFloat w = self.view.bounds.size.width;
+            [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                [self->_scrollView setContentOffset:CGPointMake(target * w, 0) animated:NO];
+            } completion:nil];
+            [self refreshJiggleVisibility];
+        }
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        _scrubbing = NO;
+        [self snapScrollViewToPage:_dotsPage reason:@"scrub-ended"]; // scrub 动画残差在此收口
+        [self refreshJiggleVisibility];
+    }
 }
 
 - (void)handleLongPress:(UILongPressGestureRecognizer *)lp {
@@ -3393,23 +4459,29 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     _dragging = YES;
     _scrollView.panGestureRecognizer.enabled = NO;
     [_editTimer invalidate]; _editTimer = nil;
+    // 拾起即进编辑态（ZC：拖动在编辑模式内进行，落下后仍保持编辑直到点空白退出）。
+    // 此前快速移动时 _editTimer 被作废、拖动全程不在编辑态——本次修复。
+    if (!_editing) [self setEditing:YES];
     _dragView = view;
-    [_dragView stopJiggle];
+    [_dragView stopJiggleImmediately];
+    _dragView.showsBadge = NO; // ZC：被拾起的图标不显示减号角标
+    _dragView.showsUpdateBadge = NO; // 拾起时更新角标同样收起（落下恢复）
     CGRect f = [_dragView.superview convertRect:_dragView.frame toView:self.view];
     [_dragView removeFromSuperview];
     [self.view addSubview:_dragView];
     _dragView.frame = f;
     _dragView.showsLabel = YES;
-    _dragView.layer.shadowColor = [UIColor blackColor].CGColor;
-    _dragView.layer.shadowOpacity = 0.4;  // ZC liftedShadow
-    _dragView.layer.shadowRadius = 12;
-    _dragView.layer.shadowOffset = CGSizeMake(0, 6);
+    // 拾起无阴影（Jonny 真机对照 ZC：拖动时图标背后无阴影），放大 1.12 绕图标中心，
+    // 标签随拾起淡出（ZC HomeLiftedIconCopy：rise 时 name fades）。
     [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        self->_dragView.transform = CGAffineTransformMakeScale(1.12, 1.12); // ZC liftedScale
+        [self->_dragView setLiftScale:1.12]; // ZC liftedScale
+        [self->_dragView setLabelAlpha:0];
     } completion:nil];
     [self.view bringSubviewToFront:_dragView];
     if (_openFolder) [self.view bringSubviewToFront:_folderOverlay];
     [self.view bringSubviewToFront:_dragView];
+    [self.view bringSubviewToFront:_editButton];
+    [self.view bringSubviewToFront:_doneButton];
 }
 
 // 当前页下标
@@ -3440,6 +4512,9 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 
 // 落点下标：最近图标的左/右半决定插在其前/后（ZC slot(beside:)）。
 - (NSInteger)insertionIndexAtCenter:(CGPoint)center {
+    return [self insertionIndexAtCenter:center contentOffsetX:_scrollView.contentOffset.x];
+}
+- (NSInteger)insertionIndexAtCenter:(CGPoint)center contentOffsetX:(CGFloat)offsetX {
     NSArray<LCDEntry *> *order = _dragOrder ?: _entries;
     NSInteger count = order.count;
     if (!count) return 0;
@@ -3448,16 +4523,26 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     CGFloat best = CGFLOAT_MAX;
     for (NSInteger i = 0; i < count; i++) {
         if (order[i] == _dragEntry) continue;
-        CGPoint c = [self iconCenterInViewForEntryAtIndex:i];
+        CGPoint c = [self iconCenterInViewForEntryAtIndex:i contentOffsetX:offsetX];
         CGFloat d = hypot(center.x - c.x, center.y - c.y);
         if (d < best) { best = d; nearest = i; }
     }
     if (nearest < 0) return _dragTargetIndex;
-    CGPoint c = [self iconCenterInViewForEntryAtIndex:nearest];
+    CGPoint c = [self iconCenterInViewForEntryAtIndex:nearest contentOffsetX:offsetX];
     NSInteger idx = center.x < c.x ? nearest : nearest + 1;
     // 换算到「移除被拖条目后」的下标系
     NSInteger cur = [order indexOfObject:_dragEntry];
     if (cur != NSNotFound && idx > cur) idx -= 1;
+    // ZC slot(beside:) 稳定规则：压在已相邻图标的中部时保持当前落点，
+    // 手指微晃不左右反复换位。
+    if (cur != NSNotFound) {
+        NSInteger before = nearest > cur ? nearest - 1 : nearest;
+        CGFloat reach = _iconSize * 0.4;
+        if (fabs(center.x - c.x) <= reach && fabs(center.y - c.y) <= reach &&
+            (_dragTargetIndex == before || _dragTargetIndex == before + 1)) {
+            idx = _dragTargetIndex;
+        }
+    }
     // 按落点区域钳制：中心在 Dock 内则落点进 Dock（空 Dock 也可落入；
     // Dock 满时插到末位之前、末位被顶回网格），中心在网格则不进 Dock。
     NSInteger capacity = [self dockCapacityValue];
@@ -3540,7 +4625,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 
 - (void)updateDragAtPoint:(CGPoint)p {
     _dragView.center = CGPointMake(p.x + _dragOffset.x, p.y + _dragOffset.y);
-    CGPoint center = _dragView.center;
+    CGPoint center = [self dragIconCenter]; // 判定用图标中心（ZC liftedIconCenter）
     _dragCenterInDock = CGRectContainsPoint([self dockFrame], center);
     if (_openFolder && !_folderLetOut) {
         [self followInFolderAtCenter:center];
@@ -3554,11 +4639,14 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         [self cancelMerge];
         [self scheduleReflowToIndex:[self insertionIndexAtCenter:center]];
     }
-    // 边缘翻页（28pt / 550ms）
+    // 边缘翻页（28pt / 550ms，ZC updatePageTurn）：手指在 Dock 上不翻页；
+    // 停在边缘持续翻页，翻页动画与落点重算同帧（reflow spring）。
     CGSize size = self.view.bounds.size;
     NSInteger dir = 0;
-    if (p.x < 28) dir = -1;
-    else if (p.x > size.width - 28) dir = 1;
+    if (!CGRectContainsPoint([self dockFrame], p)) {
+        if (p.x < 28) dir = -1;
+        else if (p.x > size.width - 28) dir = 1;
+    }
     if (dir != 0 && dir != _pageSwitchDir) {
         _pageSwitchDir = dir;
         [_pageSwitchTimer invalidate];
@@ -3569,9 +4657,14 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
             NSInteger page = [self currentPage];
             NSInteger target = MAX(0, MIN(page + dir, self->_pageCount - 1));
             if (target != page) {
-                [self->_scrollView setContentOffset:CGPointMake(target * size.width, 0) animated:YES];
-                self->_pageControl.currentPage = target;
-                [self scheduleReflowToIndex:[self insertionIndexAtCenter:self->_dragView.center]];
+                CGFloat targetOffset = target * size.width;
+                [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                    [self->_scrollView setContentOffset:CGPointMake(targetOffset, 0) animated:NO];
+                } completion:^(BOOL finished) {
+                    [self refreshJiggleVisibility];
+                }];
+                [self setDotsPage:target];
+                [self scheduleReflowToIndex:[self insertionIndexAtCenter:[self dragIconCenter] contentOffsetX:targetOffset]];
             }
         }];
     } else if (dir == 0) {
@@ -3597,14 +4690,15 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     LCDEntry *mergeTarget = _mergeTarget;
     [self cancelMerge];
     if (mergeTarget) {
-        // 缩进目标图标后提交合并（ZC intoFolderScale 0.3）
+        // 缩进目标图标后提交合并（ZC intoFolderScale 0.3，绕图标中心收缩）
         _isDroppingIntoFolder = YES;
         NSInteger ti = [_dragOrder indexOfObject:mergeTarget];
         CGPoint dest = [self iconCenterInViewForEntryAtIndex:ti];
+        dest.y += (_dragView.bounds.size.height - _iconSize) / 2 * 0.3; // 视图中心 = 图标中心 + 偏移*缩放
         __weak typeof(self) weak = self;
         [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
             self->_dragView.center = dest;
-            self->_dragView.transform = CGAffineTransformMakeScale(0.3, 0.3);
+            [self->_dragView setLiftScale:0.3];
             self->_dragView.alpha = 0.6;
         } completion:^(BOOL finished) {
             [weak commitMergeInto:mergeTarget];
@@ -3612,8 +4706,8 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         return;
     }
     // 普通落下：先把落点对齐到手指当前位置再提交
-    _dragCenterInDock = CGRectContainsPoint([self dockFrame], _dragView.center);
-    NSInteger target = [self insertionIndexAtCenter:_dragView.center];
+    _dragCenterInDock = CGRectContainsPoint([self dockFrame], [self dragIconCenter]);
+    NSInteger target = [self insertionIndexAtCenter:[self dragIconCenter]];
     // 无条件 move：下标相同但落点区域（Dock/网格）变化时也要更新 Dock 条目数
     [self moveDragToIndex:target];
     _entries = [_dragOrder mutableCopy];
@@ -3705,18 +4799,22 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     _dragView = nil;
     NSInteger idx = [_entries indexOfObject:_dragEntry];
     CGPoint dest = idx == NSNotFound ? dv.center : [self iconCenterInViewForEntryAtIndex:idx];
+    if (idx != NSNotFound) dest.y += (dv.bounds.size.height - _iconSize) / 2; // 视图中心 = 图标中心 + 标签偏移
     __weak typeof(self) weak = self;
+    BOOL landsInDock = idx != NSNotFound && idx < _dockCount;
     [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         dv.center = dest;
-        dv.transform = CGAffineTransformIdentity;
+        [dv setLiftScale:1];
+        [dv setLabelAlpha:landsInDock ? 0 : 1]; // ZC：落 Dock 标签不回来，落网格淡回
         dv.alpha = 1;
     } completion:^(BOOL finished) {
-        dv.layer.shadowOpacity = 0;
         [dv removeFromSuperview];
+        dv.showsBadge = YES;
+        dv.showsUpdateBadge = YES;
         typeof(self) strong = weak;
         if (!strong) return;
         [strong layoutDesktopAnimated:NO];
-        if (strong->_editing) [dv startJiggle];
+        if (strong->_editing && dv.jiggleEnabled) [dv startJiggle];
     }];
     _dragEntry = nil;
     LCDLog(@"desktop: layout saved (%lu entries)", (unsigned long)_entries.count);
@@ -3734,9 +4832,24 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     }
 }
 
-- (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (sv != _scrollView) return;
     CGFloat w = MAX(1, sv.bounds.size.width);
-    _pageControl.currentPage = (NSInteger)round(sv.contentOffset.x / w);
+    [self setDotsPage:(NSInteger)round(sv.contentOffset.x / w)];
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
+    if (sv != _scrollView) return;
+    [self snapScrollViewToNearestPage:@"decelerated"]; // 翻页落点精确贴齐页边界
+    [self refreshJiggleVisibility];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)sv willDecelerate:(BOOL)decelerate {
+    if (sv != _scrollView || decelerate) return;
+    [self snapScrollViewToNearestPage:@"drag-ended"];
+    [self refreshJiggleVisibility];
+}
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)sv {
+    if (sv != _scrollView) return;
+    [self snapScrollViewToNearestPage:@"scroll-animated"];
 }
 
 // MARK: 文件夹打开/关闭与文件夹内拖动
@@ -3864,6 +4977,28 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 - (void)endDragInFolder {
     _dragging = NO;
     _scrollView.panGestureRecognizer.enabled = YES;
+    // 照 ZC dragEnded：先按松手位置定落点，图标飞回槽位（drop spring）再提交。
+    LCDIconView *flyView = _dragView;
+    [_folderOverlay applyPreviewAtCenter:[self dragIconCenter]];
+    CGRect slot = [_folderOverlay iconFrameForApp:_dragEntry.app];
+    if (flyView && !CGRectIsEmpty(slot)) {
+        CGPoint dest = CGPointMake(CGRectGetMidX(slot), CGRectGetMidY(slot) + (flyView.bounds.size.height - _iconSize) / 2);
+        _dragView = nil;
+        __weak typeof(self) weak = self;
+        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            flyView.center = dest;
+            [flyView setLiftScale:1];
+            [flyView setLabelAlpha:1];
+            flyView.alpha = 1;
+        } completion:^(BOOL finished) {
+            [flyView removeFromSuperview];
+            [weak commitDropInFolder];
+        }];
+        return;
+    }
+    [self commitDropInFolder];
+}
+- (void)commitDropInFolder {
     NSArray<LCDAppItem *> *preview = [_folderOverlay endDragPreview];
     LCDFolder *folder = _openFolder;
     if (folder && preview) {
@@ -4034,6 +5169,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     BOOL _didAutoCheckThisOpen;   // 本次打开设置只自动检查一次（弹窗也只弹一次）
     UISwitch *_defaultSwitch;
     UISwitch *_swipeUpSwitch;
+    UISwitch *_updateReminderSwitch;
     UIImageView *_wallpaperThumb;
     UIView *_wallpaperThumbDim;       // 预览调暗层（深色+调暗开时压黑 0.22，与 LC 本体预览一致）
     UIView *_wallpaperBadge;          // 视频壁纸的播放徽标（与 LC 本体预览一致，可点按播放/暂停）
@@ -4042,6 +5178,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     UIView *_wallpaperSelResBadge;    // 预览左下角：所选分辨率徽标（如 720P，仅普通视频）
     UIView *_wallpaperSelFPSBadge;    // 预览右下角：所选帧率徽标（如 60fps，仅普通视频）
     AVPlayer *_previewPlayer;         // 预览播放器（静音循环，离开设置页暂停）
+    NSString *_previewFingerprint;    // 预览播放器对应的壁纸指纹（变了就重建）
     AVPlayerLayer *_previewLayer;
     AVPlayerLooper *_previewLooper;
     BOOL _previewPlaying;
@@ -4136,7 +5273,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     switch (s) {
         case 0: return 4; // 检查面板（LCHome 样式）：版本状态 + 检查按钮 + 自动检查开关 + 回退
-        case 1: return 3; // 默认进入桌面模式 / 全屏上滑返回 / 重置主屏幕布局
+        case 1: return 4; // 默认进入桌面模式 / 全屏上滑返回 / 软件更新提醒 / 重置主屏幕布局
         case 2: return LCDWallpaperHasCustom() ? 3 : 2; // 壁纸：预览/选择新壁纸[/调暗开关]
         case 3: return [self showsVideoOptions] ? 2 : 1; // 视频选项（分辨率/帧率）或使用默认壁纸
         case 4: return 1; // 使用默认壁纸（有视频选项节时）
@@ -4152,7 +5289,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         return @"打开软件设置或回到 LC 主界面时自动检查更新，发现新版本会直接弹出更新提示（同一版本本次运行只提示一次）。";
     }
     if (s == 1) {
-        return @"重置后桌面按名称排序恢复默认排列：文件夹解散、Dock 清空、自定义位置移除。只影响桌面布局，不动应用与数据。";
+        return @"软件更新提醒与 LC 本体同步：开启后，有更新的应用在桌面图标右上角显示红色角标（文件夹显示其内可更新数量）。重置后桌面按名称排序恢复默认排列：文件夹解散、Dock 清空、自定义位置移除。只影响桌面布局，不动应用与数据。";
     }
     if (s == 2) {
         // 与 LC 本体一致：有壁纸时脚注讲调暗，没壁纸时脚注讲可选媒体
@@ -4365,6 +5502,13 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
             _swipeUpSwitch.on = [LCDSettings shared].swipeUpExit;
             [_swipeUpSwitch addTarget:self action:@selector(swipeUpSwitchChanged:) forControlEvents:UIControlEventValueChanged];
             c.accessoryView = _swipeUpSwitch;
+        } else if (ip.row == 2) {
+            // 软件更新提醒：与 LC 本体同开关（defaults 键 + LCUpdateBadges.json 双写互读）
+            c.textLabel.text = @"软件更新提醒";
+            _updateReminderSwitch = [[UISwitch alloc] init];
+            _updateReminderSwitch.on = LCDUpdateReminderEnabled();
+            [_updateReminderSwitch addTarget:self action:@selector(updateReminderSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            c.accessoryView = _updateReminderSwitch;
         } else {
             // 重置主屏幕布局（红色破坏性样式，与 iOS 一致）
             c.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -4397,6 +5541,9 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
                 [seg setEnabled:vals[i].integerValue <= maxFPS forSegmentAtIndex:i];
             }
         }
+        // 与 LC 本体胶囊分段同规格：高 32、字号 15；两行同一控件同一样式
+        [seg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15]} forState:UIControlStateNormal];
+        [seg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15]} forState:UIControlStateSelected];
         seg.translatesAutoresizingMaskIntoConstraints = NO;
         [seg addTarget:self action:isRes ? @selector(videoResolutionChanged:) : @selector(videoFPSChanged:)
             forControlEvents:UIControlEventValueChanged];
@@ -4406,6 +5553,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
             [lab.topAnchor constraintEqualToAnchor:c.contentView.topAnchor constant:10],
             [seg.leadingAnchor constraintEqualToAnchor:c.contentView.leadingAnchor constant:16],
             [seg.trailingAnchor constraintEqualToAnchor:c.contentView.trailingAnchor constant:-16],
+            [seg.heightAnchor constraintEqualToConstant:32],
             [seg.topAnchor constraintEqualToAnchor:lab.bottomAnchor constant:8],
             [seg.bottomAnchor constraintEqualToAnchor:c.contentView.bottomAnchor constant:-10],
         ]];
@@ -4426,9 +5574,13 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         c.selectionStyle = UITableViewCellSelectionStyleNone;
         CGSize screen = [UIScreen mainScreen].bounds.size;
-        CGFloat ratio = screen.height > 0 ? screen.width / screen.height : 0.5;
+        // 预览框跟随媒体自身比例（源视频像素尺寸），不用屏幕比例——
+        // 否则 9:16 视频在手机比例框里被 aspectFill 裁成特写
+        CGSize mediaSize = LCDWallpaperSourceResolution();
+        CGFloat ratio = mediaSize.height > 0 ? mediaSize.width / mediaSize.height
+                                              : (screen.height > 0 ? screen.width / screen.height : 0.5);
         CGFloat previewH = 190;
-        CGFloat previewW = previewH * ratio;
+        CGFloat previewW = MIN(previewH * ratio, screen.width * 0.5);
         CGFloat corner = previewH * ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad ? 0.025 : 0.058);
         _wallpaperThumb = [[UIImageView alloc] init];
         _wallpaperThumb.contentMode = UIViewContentModeScaleAspectFill;
@@ -4622,7 +5774,7 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         [self presentViewController:a animated:YES completion:nil];
         return;
     }
-    if (ip.section == 1 && ip.row == 2) {
+    if (ip.section == 1 && ip.row == 3) {
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"重置主屏幕布局"
                                                                      message:@"桌面将按名称排序恢复默认排列：所有文件夹解散、Dock 清空、自定义位置移除。应用与数据不受影响。"
                                                               preferredStyle:UIAlertControllerStyleAlert];
@@ -4668,6 +5820,9 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     [[LCDSettings shared] applySwipeUpExit:sw.on];
     LCDLog(@"settings: swipeUpExit=%d", sw.on);
 }
+- (void)updateReminderSwitchChanged:(UISwitch *)sw {
+    LCDSetUpdateReminderEnabled(sw.on); // 与 LC 本体同步（双写），桌面角标立即显隐
+}
 - (void)wallpaperDimSwitchChanged:(UISwitch *)sw {
     // 写 LC 本体同键（LCWallpaperDimmed），桌面与预览立即按新值回读
     LCDWallpaperSetDimsInDark(sw.on);
@@ -4677,9 +5832,14 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
 }
 - (void)videoResolutionChanged:(UISegmentedControl *)seg {
     NSInteger v = ((NSNumber *)@[@480, @720, @1080][MAX(0, seg.selectedSegmentIndex)]).integerValue;
-    if (v == LCDWallpaperVideoResolution()) return;
-    [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"LCWallpaperVideoResolution"];
-    LCDLog(@"wallpaper: videoResolution=%ld", (long)v);
+    NSInteger prev = LCDWallpaperVideoResolution();
+    // 用户在设置里选的即显式选择：标记与值都落盘（点中当前显示值也算显式，
+    // 与 LC 本体 setVideoResolution(userInitiated:) 一致），新选视频不再套默认。
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:YES forKey:@"LCWallpaperVideoResolutionExplicit"];
+    [d setInteger:v forKey:@"LCWallpaperVideoResolution"];
+    if (v == prev) return;
+    LCDLog(@"wallpaper: videoResolution=%ld (explicit)", (long)v);
     [self retranscodeVideoIfPossible];
 }
 - (void)videoFPSChanged:(UISegmentedControl *)seg {
@@ -4688,11 +5848,16 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
         v = LCDWallpaperMaxSelectableFPS();
         seg.selectedSegmentIndex = (NSInteger)[@[@30, @60, @120] indexOfObject:@(v)];
     }
-    if (v == LCDWallpaperVideoFPS()) return;
+    NSInteger prev = LCDWallpaperVideoFPS();
     NSInteger sourceFPS = LCDWallpaperVideoSourceFPS();
-    NSInteger oldEffective = sourceFPS > 0 ? MIN(sourceFPS, LCDWallpaperVideoFPS()) : 0;
-    [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"LCWallpaperVideoFPS"];
-    LCDLog(@"wallpaper: videoFPS=%ld", (long)v);
+    NSInteger oldEffective = sourceFPS > 0 ? MIN(sourceFPS, prev) : 0;
+    // 用户选的即显式选择：标记与值都落盘（点中当前显示值也算显式，
+    // 与 LC 本体 setVideoFPS(userInitiated:) 一致），新选视频不再套默认。
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:YES forKey:@"LCWallpaperVideoFPSExplicit"];
+    [d setInteger:v forKey:@"LCWallpaperVideoFPS"];
+    if (v == prev) return;
+    LCDLog(@"wallpaper: videoFPS=%ld (explicit)", (long)v);
     // 源帧率慢于新旧两个上限：有效帧率没变，重转码只是重写同样的帧（与 LC 本体一致）
     if (oldEffective > 0 && oldEffective == MIN(sourceFPS, v)) {
         [self.tableView reloadData];
@@ -4756,6 +5921,13 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     if (_previewPlaying) {
         NSString *videoPath = LCDWallpaperVideoPath();
         if (!videoPath) { _previewPlaying = NO; return; }
+        // 视频文件路径跨选择不变：指纹变了就拆掉旧播放器重建，
+        // 否则预览一直播上一条视频
+        NSString *fingerprint = LCDWallpaperFingerprint();
+        if (_previewPlayer && ![fingerprint isEqualToString:_previewFingerprint]) {
+            [self teardownPreviewPlayer];
+        }
+        _previewFingerprint = fingerprint;
         if (!_previewPlayer) {
             AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:videoPath]];
             item.preferredMaximumResolution = [UIScreen mainScreen].nativeBounds.size;
@@ -4784,11 +5956,20 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     }
     [self.tableView reloadData];
 }
+- (void)teardownPreviewPlayer {
+    [_previewPlayer pause];
+    [(AVQueuePlayer *)_previewPlayer removeAllItems];
+    _previewLooper = nil;
+    _previewPlayer = nil;
+    [_previewLayer removeFromSuperlayer];
+    _previewLayer = nil;
+    _previewFingerprint = nil;
+}
 - (void)stopPreviewPlayback {
     if (!_previewPlaying && !_previewPlayer) return;
     _previewPlaying = NO;
-    [_previewPlayer pause];
-    _previewLayer.hidden = YES;
+    // 停播即拆播放器：下次播放按当前壁纸文件重建，不残留旧视频帧
+    [self teardownPreviewPlayer];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -4864,10 +6045,32 @@ static CGFloat LCDZCDockCornerRadius(LCDZCPhoneLayout layout, CGFloat scale) {
     });
 }
 
-// 视频/实况照片壁纸：转码（带进度）→ 主线程落盘 → 桌面立即播放；source 临时副本用后删除
+// 视频/实况照片壁纸：先按源帧率应用新选默认（转码前落键，与 LC 本体一致）→
+// 转码（带进度）→ 主线程落盘 → 桌面立即播放；source 临时副本用后删除
 - (void)setWallpaperVideo:(NSString *)source stillData:(NSData *)stillData isLivePhoto:(BOOL)isLivePhoto {
     [self wallpaperBeginPreparing:YES];
     NSInteger generation = _wallpaperGeneration;
+    __weak typeof(self) weak = self;
+    // 源帧率后台稳健读取（吸附值，与徽标/转码同读法），回主线程过 generation
+    // 守卫后应用默认选择——被后选取代的旧选择不写键、不转码。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSInteger sourceFPS = LCDWallpaperSourceFrameRate(source);
+        LCDRunOnMain(@"settings wallpaper defaults", ^{
+            typeof(self) self = weak;
+            if (!self) {
+                [[NSFileManager defaultManager] removeItemAtPath:source error:nil];
+                return;
+            }
+            if (generation != self->_wallpaperGeneration) {
+                [[NSFileManager defaultManager] removeItemAtPath:source error:nil];
+                return; // 后选的赢，旧选择静默丢弃
+            }
+            LCDWallpaperApplyNewVideoDefaults(sourceFPS);
+            [self prepareWallpaperVideo:source stillData:stillData isLivePhoto:isLivePhoto generation:generation];
+        });
+    });
+}
+- (void)prepareWallpaperVideo:(NSString *)source stillData:(NSData *)stillData isLivePhoto:(BOOL)isLivePhoto generation:(NSInteger)generation {
     __weak typeof(self) weak = self;
     LCDPrepareWallpaperVideo(source, stillData, ^(double p) {
         LCDRunOnMain(@"settings wallpaper progress", ^{
@@ -5080,6 +6283,7 @@ static const CGFloat LCDLauncherSize = 48;
 // 直到客体窗口真正到前台才撤，LC 本体界面全程不露面。
 - (void)showLaunchCoverForItem:(LCDAppItem *)item;
 - (void)hideLaunchCover;
+- (void)showToast:(NSString *)text; // 桌面底部短暂提示（启动失败等），自动消失
 @property (nonatomic, readonly) BOOL launchCoverVisible;
 @end
 
@@ -5089,6 +6293,8 @@ static const CGFloat LCDLauncherSize = 48;
     LCDDesktopViewController *_desktop;
     BOOL _desktopVisible;
     UIView *_launchCover;
+    UIView *_toastView;
+    UILabel *_toastLabel;
     UIImageView *_launchCoverIcon;
     UILabel *_launchCoverName;
     UIActivityIndicatorView *_launchCoverSpinner;
@@ -5133,10 +6339,14 @@ static const CGFloat LCDLauncherSize = 48;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [_launchCover addSubview:blur];
         _launchCoverIcon = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 88, 88)];
-        _launchCoverIcon.contentMode = UIViewContentModeScaleAspectFill;
-        _launchCoverIcon.layer.cornerRadius = 88 * 0.2237;
-        _launchCoverIcon.layer.cornerCurve = kCACornerCurveContinuous;
-        _launchCoverIcon.layer.masksToBounds = YES;
+        // 包内原图已切系统圆角，原样铺满；投影由图面 alpha 决定形状。
+        _launchCoverIcon.contentMode = UIViewContentModeScaleToFill;
+        _launchCoverIcon.opaque = NO;
+        _launchCoverIcon.backgroundColor = [UIColor clearColor];
+        _launchCoverIcon.layer.shadowColor = [UIColor blackColor].CGColor;
+        _launchCoverIcon.layer.shadowOpacity = 0.22;
+        _launchCoverIcon.layer.shadowRadius = 2.5;
+        _launchCoverIcon.layer.shadowOffset = CGSizeMake(0, 1);
         [_launchCover addSubview:_launchCoverIcon];
         _launchCoverName = [[UILabel alloc] init];
         _launchCoverName.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
@@ -5200,6 +6410,43 @@ static const CGFloat LCDLauncherSize = 48;
 - (void)launchCoverSwipedUp:(UISwipeGestureRecognizer *)gesture {
     LCDLog(@"launch: cover cancelled by swipe up");
     [self.manager cancelLaunchCover];
+}
+
+// 桌面 toast：深色胶囊居中靠下（Dock 上方），2.5s 自动淡出；
+// 新 toast 顶掉旧的（取消在途动画从零落位，不累积）。
+- (void)showToast:(NSString *)text {
+    if (![NSThread isMainThread]) { LCDRunOnMain(@"root showToast", ^{ [self showToast:text]; }); return; }
+    if (!_toastView) {
+        _toastView = [[UIView alloc] init];
+        _toastView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
+        _toastView.layer.cornerRadius = 18;
+        _toastView.layer.cornerCurve = kCACornerCurveContinuous;
+        _toastView.userInteractionEnabled = NO;
+        _toastLabel = [[UILabel alloc] init];
+        _toastLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        _toastLabel.textColor = [UIColor whiteColor];
+        _toastLabel.textAlignment = NSTextAlignmentCenter;
+        [_toastView addSubview:_toastLabel];
+        [self.view addSubview:_toastView];
+    }
+    [_toastView.layer removeAllAnimations];
+    _toastLabel.text = text;
+    CGSize ts = [text sizeWithAttributes:@{NSFontAttributeName: _toastLabel.font}];
+    CGFloat w = MIN(self.view.bounds.size.width - 48, ceil(ts.width) + 36);
+    CGFloat h = 36;
+    CGFloat bottom = MAX(self.view.safeAreaInsets.bottom, 12);
+    _toastView.frame = CGRectMake((self.view.bounds.size.width - w) / 2, self.view.bounds.size.height - bottom - 150, w, h);
+    _toastLabel.frame = _toastView.bounds;
+    _toastView.hidden = NO;
+    _toastView.alpha = 0;
+    [self.view bringSubviewToFront:_toastView];
+    [UIView animateWithDuration:0.25 animations:^{ self->_toastView.alpha = 1; } completion:^(BOOL f) {
+        if (!f) return;
+        [UIView animateWithDuration:0.3 delay:2.2 options:0 animations:^{ self->_toastView.alpha = 0; } completion:^(BOOL f2) {
+            if (f2) self->_toastView.hidden = YES;
+        }];
+    }];
+    LCDLog(@"toast: %@", text);
 }
 
 - (void)viewDidLoad {
@@ -5341,7 +6588,10 @@ static const CGFloat LCDLauncherSize = 48;
         f = CGRectMake((size.width - LCDLauncherSize) / 2, tabTop - LCDLauncherSize - 10, LCDLauncherSize, LCDLauncherSize);
     }
     _launcher.frame = f;
-    _desktop.view.frame = self.view.bounds;
+    // 桌面视图用 bounds+center 落位而非 frame：显示/隐藏动画期间 transform 非
+    // identity，此时写 frame 会让 center/bounds 漂移并逐次累积（图标整页偏移）。
+    _desktop.view.bounds = self.view.bounds;
+    _desktop.view.center = CGPointMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds));
     if (!CGRectEqualToRect(f, _lastLauncherFrame)) {
         _lastLauncherFrame = f;
         LCDLog(@"launcher: frame %@ (tabBarKnown=%d tabTop=%.1f bounds %@ custom=%d)", NSStringFromCGRect(f), tabBarKnown, tabTop, NSStringFromCGSize(size), _hasCustomPosition);
@@ -5357,6 +6607,12 @@ static const CGFloat LCDLauncherSize = 48;
     if (![NSThread isMainThread]) { LCDRunOnMain(@"root setDesktopVisible", ^{ [self setDesktopVisible:visible animated:animated]; }); return; }
     if (_desktopVisible == visible) return;
     _desktopVisible = visible;
+    // 进出桌面幂等：先清掉在途动画与 transform 残留，桌面视图按当前根视图
+    // bounds 从零落位（bounds+center），再进入各自的转场动画。
+    [_desktop.view.layer removeAllAnimations];
+    _desktop.view.transform = CGAffineTransformIdentity;
+    _desktop.view.bounds = self.view.bounds;
+    _desktop.view.center = CGPointMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds));
     if (visible) {
         // 桌面模式内启动钮必须隐藏：进桌面当帧立即隐藏，不依赖动画完成回调
         _launcher.hidden = YES;
@@ -5379,6 +6635,9 @@ static const CGFloat LCDLauncherSize = 48;
             self->_desktop.view.alpha = 1;
             self->_desktop.view.transform = CGAffineTransformIdentity;
         } completion:^(BOOL f) {
+            if (!self->_desktopVisible) return; // 转场已被反向打断，残留由反向分支收口
+            self->_desktop.view.alpha = 1;
+            self->_desktop.view.transform = CGAffineTransformIdentity;
             [self->_desktop desktopDidShow];
         }];
     } else {
@@ -5390,8 +6649,10 @@ static const CGFloat LCDLauncherSize = 48;
             self->_desktop.view.alpha = 0;
             self->_desktop.view.transform = CGAffineTransformMakeScale(0.96, 0.96);
         } completion:^(BOOL f) {
+            if (self->_desktopVisible) return; // 转场已被反向打断，残留由反向分支收口
             self->_desktop.view.hidden = YES;
             self->_desktop.view.transform = CGAffineTransformIdentity;
+            self->_desktop.view.alpha = 1;
             // 第二拍：桌面完全隐藏后再发一次 hidden，LC 的重读与
             // 重绘在 App 页真正露出来之后再落一次，不跟退出动画抢帧。
             LCDPostDesktopDarwin(NO);
@@ -5613,9 +6874,16 @@ static void LCDRelaunchLC(void) {
     BOOL _updateDialogPresented;    // 更新弹窗已弹出（防手动+自动双弹）
     BOOL _restartDialogPresented; // 重启弹窗已弹出（防重复通知双弹）
     NSInteger _attachRetries;
-    BOOL _launchCoverActive;        // 启动遮罩在场：桌面点图标到客体到前台之间盖住窗口，LC 本体不露面
-    CFAbsoluteTime _launchCoverSince; // 遮罩亮起时刻（超时撤罩用）
-    CFAbsoluteTime _launchCoverModalSince; // 遮罩期间 LC 模态持续出现的起始时刻（签名报错等需露面时撤罩）
+    BOOL _launchCoverActive;        // 启动流程进行中：点图标到客体稳定可见/失败收尾
+    CFAbsoluteTime _launchCoverSince; // 启动开始时刻（超时判定用）
+    CFAbsoluteTime _launchCoverModalSince; // LC 模态持续出现的起始时刻
+    BOOL _launchYielded;            // 桌面窗口已完全让位（窗口隐藏、LC 主窗口拿 key），客体呈现不被 LCD 窗口压住
+    CFAbsoluteTime _launchCoveringSince; // 强覆盖信号持续起始（客体稳定可见判定）
+    CFAbsoluteTime _launchIdleSince;     // LC 回到空闲本体界面的持续起始（启动静默失败判定）
+    BOOL _launchModalSeen;          // 启动期间 LC 模态出现过（签名提示/报错；窗口已让位故不被困）
+    BOOL _launchSigningLogged;      // 本次启动已记录签名阶段
+    BOOL _launchWeakCoveringLogged; // 本次启动已记录弱覆盖信号
+    NSString *_launchItemName;      // 本次启动的 app 名（日志/失败提示用）
 }
 
 + (instancetype)shared {
@@ -5827,6 +7095,22 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
     return w && [NSStringFromClass([w class]) containsString:@"FloatingHomeButtonWindow"];
 }
 
+// 系统窗口（键盘/状态栏/截图/画中画等）：不是客体，全窗口扫描与 key 判定都跳过。
+// 客体自建的高层级窗口是普通 UIWindow 类，不在此列，照常按客体处理。
+static BOOL LCDIsSystemWindow(UIWindow *w) {
+    if (!w) return YES;
+    NSString *cls = NSStringFromClass([w class]);
+    static NSArray<NSString *> *marks = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        marks = @[@"Keyboard", @"TextEffects", @"PeripheralHost", @"InputWindow",
+                  @"StatusBar", @"HomeIndicator", @"Screenshot", @"Passcode",
+                  @"Biometric", @"Siri", @"PictureInPicture", @"AirPlay", @"Alert"];
+    });
+    for (NSString *m in marks) if ([cls containsString:m]) return YES;
+    return NO;
+}
+
 - (void)windowBecameKey:(NSNotification *)note {
     if (![NSThread isMainThread]) { LCDRunOnMain(@"manager windowBecameKey", ^{ [self windowBecameKey:note]; }); return; }
     UIWindow *w = note.object;
@@ -5845,14 +7129,14 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
         BOOL wasGuestActive = _guestActive;
         _guestActive = NO;
         [self refreshVisibility];
-        if (_restoreDesktop && wasGuestActive) {
+        if (_restoreDesktop && wasGuestActive && !_launchCoverActive) {
             _restoreDesktop = NO;
             [self showDesktop:@"guest window returned key"];
         } else if (_restoreDesktop) {
             LCDLog(@"visibility: main window key without guest takeover, restore flag kept for covering transition");
         }
-    } else if (w.windowLevel < UIWindowLevelAlert) {
-        // 非 LC 主窗口成为 key：客体窗口接管（多任务或单任务），LCD 让开
+    } else if (!LCDIsSystemWindow(w)) {
+        // 非 LC 主窗口成为 key：客体窗口接管（多任务或单任务，含高层级自建窗），LCD 让开
         _guestActive = YES;
         [self refreshVisibility];
         LCDLog(@"visibility: guest window key (%@), LCD hidden", NSStringFromClass(w.class));
@@ -5903,6 +7187,13 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
     return NO;
 }
 
+// 启动成功判定只认强信号（客体窗口/key/场景真在前台）；multitasking* 弱信号
+// 只是「不确定偏向隐藏」，不能证明客体已呈现，不许据此撤罩收尾。
+static BOOL LCDLaunchSignalIsStrong(NSString *signal) {
+    if (!signal.length) return NO;
+    return ![signal hasPrefix:@"multitasking"];
+}
+
 // 客体是否正覆盖 LC 界面（多信号并行，任一命中即覆盖；不确定时偏向覆盖=隐藏）：
 // 1. key 窗口：非 LC 主窗口成为 key（通知标记 + 每 tick 现场复核，防通知漏发）；
 // 2. LC 地面真值 frontmostVisibleWindow（虚拟窗口浮动/最大化）；
@@ -5910,7 +7201,10 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
 //    不以 hosting.window 为门——LC 自己的判定也不设此门）；
 // 4. 主场景 VC 树里的可见 AppSceneViewController（经典全屏呈现）；
 // 5. 原生窗口独立场景（场景 key / nativeWindowViewController / AppSceneVC）；
-// 6. MultitaskManager.isMultitasking 为真但前台判定不确定
+// 6. 全窗口扫描：非 LC 本体/系统窗的可见窗口带任一「在前台」特征（key / 高层级 /
+//    压在主窗口之上占屏≥25% / 活跃非主场景占屏≥25% / 含 AppSceneVC）即覆盖——
+//    客体自建窗口（非 key、高层级、独立场景根 VC 非 AppSceneVC）是前五条的盲区；
+// 7. MultitaskManager.isMultitasking 为真但前台判定不确定
 //    （主窗口非 key / 前台接口不可用 / 标签 UI 不可见）→ 按覆盖处理。
 // 最小化客体：frontmost=nil、主窗口 key、标签可见 → 不覆盖，按钮回来。
 - (BOOL)guestWindowCoveringSignal:(NSString **)signalOut {
@@ -5924,7 +7218,8 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
         for (UIWindow *w in _lcMainWindow.windowScene.windows) {
             if (w == _lcMainWindow || [w isKindOfClass:[LCDWindow class]]) continue;
             if (LCDIsLCFloatWindow(w)) continue; // LC 本体悬浮窗不是客体
-            if (w.isKeyWindow && w.windowLevel < UIWindowLevelAlert) {
+            if (LCDIsSystemWindow(w)) continue;
+            if (w.isKeyWindow) {
                 covering = YES; signal = @"keyWindowScan"; break;
             }
         }
@@ -5992,7 +7287,7 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
                 covering = YES; signal = @"nativeWindowVC"; break;
             }
             for (UIWindow *w in ws.windows) {
-                if ([w isKindOfClass:[LCDWindow class]] || w.windowLevel >= UIWindowLevelAlert) continue;
+                if ([w isKindOfClass:[LCDWindow class]] || LCDIsSystemWindow(w)) continue;
                 if (w.isKeyWindow) { covering = YES; signal = @"nativeSceneKey"; break; }
                 if (appSceneClass && w.rootViewController &&
                     LCDVCTreeHasVisibleAppSceneVC(w.rootViewController, appSceneClass, 0)) {
@@ -6003,7 +7298,44 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
         }
     }
 
-    // 6) 有客体在跑但前台不确定 → 偏向隐藏（最小化的确定情形除外）
+    // 6) 全窗口扫描：客体自建窗口（非 key / 高层级 / 独立场景根 VC 非 AppSceneVC）
+    //    是前五条的盲区（真机：CarPlay 壁纸客体内启动钮仍显示）。扫全部场景的
+    //    全部窗口，非 LC 本体（主窗口/悬浮窗/LCD 窗）与系统窗的可见窗口只要带
+    //    任一「在前台」特征即按覆盖处理；不确定偏向隐藏。
+    if (!covering) {
+        UIWindowScene *mainScene2 = _window.windowScene ?: _lcMainWindow.windowScene;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)s;
+            CGRect screenBounds = ws.screen.bounds;
+            CGFloat screenArea = screenBounds.size.width * screenBounds.size.height;
+            NSArray<UIWindow *> *wins = ws.windows; // 后 → 前
+            NSInteger mainIdx = (ws == mainScene2 && _lcMainWindow) ? (NSInteger)[wins indexOfObject:_lcMainWindow] : -1;
+            for (NSInteger wi = 0; wi < (NSInteger)wins.count && !covering; wi++) {
+                UIWindow *w = wins[wi];
+                if (w == _lcMainWindow || [w isKindOfClass:[LCDWindow class]]) continue;
+                if (LCDIsLCFloatWindow(w) || LCDIsSystemWindow(w)) continue;
+                if (w.hidden || w.alpha <= 0.05) continue;
+                CGRect inter = CGRectIntersection(w.frame, screenBounds);
+                CGFloat areaFrac = screenArea > 0 ? (inter.size.width * inter.size.height) / screenArea : 0;
+                if (areaFrac < 0.02) continue; // 屏外/极小残留窗不算在场
+                BOOL aboveMain = (mainIdx >= 0 && wi > mainIdx);
+                if (w.isKeyWindow) { covering = YES; signal = @"windowSweepKey"; }
+                else if (w.windowLevel > UIWindowLevelNormal && areaFrac >= 0.10) { covering = YES; signal = @"windowSweepLevel"; }
+                else if (aboveMain && areaFrac >= 0.25) { covering = YES; signal = @"windowSweepAboveMain"; }
+                else if (ws != mainScene2 && ws.activationState == UISceneActivationStateForegroundActive && areaFrac >= 0.25) { covering = YES; signal = @"windowSweepScene"; }
+                else if (appSceneClass && w.rootViewController && LCDVCTreeHasVisibleAppSceneVC(w.rootViewController, appSceneClass, 0)) { covering = YES; signal = @"windowSweepAppSceneVC"; }
+                if (covering) {
+                    LCDLog(@"visibility: window sweep hit %@ level=%.0f key=%d area=%.2f scene=%@ signal=%@",
+                           NSStringFromClass(w.class), w.windowLevel, w.isKeyWindow, areaFrac,
+                           ws == mainScene2 ? @"main" : (ws.session.role ?: @"other"), signal);
+                }
+            }
+            if (covering) break;
+        }
+    }
+
+    // 7) 有客体在跑但前台不确定 → 偏向隐藏（最小化的确定情形除外）
     if (!covering) {
         Class mmClass = NSClassFromString(@"MultitaskManager");
         BOOL multitasking = NO;
@@ -6121,7 +7453,7 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
     // 在此消费恢复标记回桌面，标记不残留到后续无关的 key 变化。
     // 例外：多个客体窗口同一 tick 全部消失 = LC 悬浮按钮 goHome 的最小化全部签名
     // （点按监听是主判定，此为兜底，如辅助功能触发 goHome）→ 让路回 LC 本体，不回桌面。
-    if (wasCovering && !covering && _restoreDesktop && !_root.desktopVisible) {
+    if (wasCovering && !covering && _restoreDesktop && !_root.desktopVisible && !_launchCoverActive) {
         if (guestCountBefore >= 2) {
             _restoreDesktop = NO;
             LCDLog(@"desktop: exit via minimize-all signature (guests %ld -> 0), LC home wins", (long)guestCountBefore);
@@ -6208,30 +7540,9 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
         }
     }
     BOOL mainKey = _lcMainWindow && !_lcMainWindow.hidden && (_lcMainWindow.isKeyWindow || floatKey);
-    // 启动遮罩收尾判定：客体覆盖成立即撤罩露客体；
-    // LC 模态持续在场（签名报错等需用户看见）或超时
-    // 则撤罩回本体。遮罩期间桌面状态保持可见，窗口
-    // 由 desktop 分支保持在场，LC 本体不露面。
-    if (_launchCoverActive) {
-        if (covering) {
-            [self finishLaunchCoverGuestArrived:YES reason:signal ?: @"guestCovering"];
-            return;
-        }
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (modal) {
-            if (_launchCoverModalSince == 0) _launchCoverModalSince = now;
-            if (now - _launchCoverModalSince > 1.5) {
-                [self finishLaunchCoverGuestArrived:NO reason:@"lc modal during launch"];
-                return;
-            }
-        } else {
-            _launchCoverModalSince = 0;
-        }
-        if (now - _launchCoverSince > 25) {
-            [self finishLaunchCoverGuestArrived:NO reason:@"launch timeout"];
-            return;
-        }
-    }
+    // 启动不走阶段机（1.0.40 起）：launchApp 同步让位后下一帧派发 URL，
+    // 之后完全交给常规可见性判定——客体覆盖则窗口收起、LC 弹窗则桌面保持
+    // 隐藏让用户处理、客体关闭后按恢复标记回桌面。无超时回桌面干预。
     // 客体已到前台而桌面还亮着（遮罩被取消后客体才
     // 启动完，或桌面期间客体被唤回）：桌面让位隐藏，
     // 窗口随覆盖判定收起，客体露面；关闭后按恢复
@@ -6242,13 +7553,17 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
         desktop = NO;
         desktopGone = _root.desktopFullyHidden;
     }
-    BOOL launcherShow = !desktop && desktopGone && appTab && !covering && !modal && mainKey;
+    // 主场景必须真在前台活跃：客体场景接管前台时主场景降为 inactive，
+    // 此时哪怕覆盖信号全漏，启动钮也不许显示（不确定偏向隐藏）。
+    BOOL mainSceneActive = _lcMainWindow.windowScene.activationState == UISceneActivationStateForegroundActive;
+    BOOL launcherShow = !desktop && desktopGone && appTab && !covering && !modal && mainKey && mainSceneActive;
     BOOL windowShow = desktop || launcherShow;
     NSString *verdict = launcherShow ? @"show"
         : desktop ? @"desktopMode"
         : covering ? (signal ?: @"guestCovering")
         : modal ? @"lcModal"
         : !appTab ? @"notAppTab"
+        : !mainSceneActive ? @"mainSceneInactive"
         : !mainKey ? @"mainNotKey"
         : @"hidden";
     if (![verdict isEqualToString:_lastVisibilityVerdict ?: @""]) {
@@ -6310,6 +7625,9 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
     _restoreDesktop = NO; // 用户手动回 LC 界面：清掉恢复标记，之后不再自动弹桌面
     if (_launchCoverActive) {
         _launchCoverActive = NO;
+        _launchYielded = NO;
+        _launchCoveringSince = 0;
+        _launchIdleSince = 0;
         _launchCoverModalSince = 0;
         [_root hideLaunchCover];
         LCDLog(@"launch: cover dropped by exitDesktop");
@@ -6572,64 +7890,47 @@ static BOOL LCDIsLCFloatWindow(UIWindow *w) {
     if (![NSThread isMainThread]) { LCDRunOnMain(@"manager launchApp", ^{ [self launchApp:item]; }); return; }
     if (!item.relativeBundlePath.length) return;
     _restoreDesktop = _root.desktopVisible;
-    // 启动遮罩：桌面不先退场，遮罩盖满窗口直到客体窗口
-    // 真正到前台——签名/启动期间 LC 本体界面不露面，
-    // 消除「点图标→闪一下本体→进客体」的断层。桌面状态
-    // 保持可见，窗口因此保持在场；客体覆盖一成立就撤罩
-    // 并隐藏桌面，客体直接露面。
-    _launchCoverActive = YES;
+    _launchItemName = item.displayName ?: item.relativeBundlePath;
     _launchCoverSince = CFAbsoluteTimeGetCurrent();
-    _launchCoverModalSince = 0;
-    [_root showLaunchCoverForItem:item];
-    [self refreshVisibility];
     NSString *encoded = [item.relativeBundlePath stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
     NSString *urlStr = [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded];
-    LCDLog(@"launch: %@", urlStr);
-    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:urlStr] options:@{} completionHandler:^(BOOL ok) {
-        LCDLog(@"launch: openURL ok=%d", ok);
-        if (!ok) {
-            LCDRunOnMain(@"manager launchCover openURL failed", ^{ [self finishLaunchCoverGuestArrived:NO reason:@"openURL failed"]; });
-        }
-    }];
-    // 客体窗口稍后才出现，补几次即时判定（轮询之外再压一层）
-    for (NSNumber *delay in @[@0.3, @0.8, @1.5]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self visibilityTick];
-        });
-    }
-}
-
-// 撤罩收尾。客体到了：撤罩+隐藏桌面，窗口随覆盖判定
-// 收起，客体直接露面，恢复标记留给客体关闭时回桌面。
-// 客体没到（超时/报错弹窗/打开失败）：撤罩并退回 LC
-// 本体让用户看到结果，恢复标记清掉，不再自动弹桌面。
-- (void)finishLaunchCoverGuestArrived:(BOOL)arrived reason:(NSString *)reason {
-    if (![NSThread isMainThread]) { LCDRunOnMain(@"manager finishLaunchCover", ^{ [self finishLaunchCoverGuestArrived:arrived reason:reason]; }); return; }
-    if (!_launchCoverActive) return;
-    _launchCoverActive = NO;
-    _launchCoverModalSince = 0;
-    LCDLog(@"launch: cover finished arrived=%d reason=%@ after %.2fs", arrived, reason ?: @"?", CFAbsoluteTimeGetCurrent() - _launchCoverSince);
+    LCDLog(@"launch: stage=tap app=%@ url=%@", _launchItemName, urlStr);
+    // 简单序列（早期版本验证过）：遮罩只作短暂视觉 → 立即让位（桌面窗口
+    // 隐藏、LC 主窗口拿 key）→ 下一帧派发启动 URL。LC 在未被覆盖、主窗口
+    // key 的状态下收到启动请求，不再被覆盖时丢弃。派发后不做任何状态机
+    // 干预：客体呈现、LC 签名/报错弹窗都由常规可见性判定接管，桌面保持
+    // 隐藏；客体关闭后按恢复标记回桌面。
+    [_root showLaunchCoverForItem:item];
     [_root hideLaunchCover];
-    if (arrived) {
-        [_root setDesktopVisible:NO animated:NO];
-    } else {
-        _restoreDesktop = NO;
-        [_root setDesktopVisible:NO animated:YES];
+    [_root setDesktopVisible:NO animated:NO];
+    _window.hidden = YES;
+    [_root setLauncherVisible:NO];
+    if (_lcMainWindow && !_lcMainWindow.isKeyWindow && ![self guestWindowCovering]) {
+        [_lcMainWindow makeKeyWindow];
     }
-    [self refreshVisibility];
+    LCDLog(@"launch: stage=yield app=%@ mainKey=%d appTab=%d covering=%d modal=%d",
+           _launchItemName, _lcMainWindow.isKeyWindow, [self isAppTabSelected],
+           [self guestWindowCovering], [self lcModalPresented]);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:urlStr] options:@{} completionHandler:^(BOOL ok) {
+            LCDLog(@"launch: stage=url ok=%d app=%@ elapsed=%.2fs", ok, self->_launchItemName ?: @"?",
+                   CFAbsoluteTimeGetCurrent() - self->_launchCoverSince);
+        }];
+    });
+    // 仅诊断日志（不干预 UI）：12s 后记录 LC 是否有启动活动
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCDLog(@"launch: stage=post-dispatch app=%@ covering=%d modal=%d signing=%d appTab=%d mainKey=%d",
+               self->_launchItemName ?: @"?", [self guestWindowCovering], [self lcModalPresented],
+               [NSUserDefaults.standardUserDefaults boolForKey:@"SigningInProgress"],
+               [self isAppTabSelected], self->_lcMainWindow.isKeyWindow);
+    });
 }
 
+// 遮罩上滑取消：遮罩只是视觉，取消只撤罩；启动已派发则由覆盖判定接管。
 - (void)cancelLaunchCover {
     if (![NSThread isMainThread]) { LCDRunOnMain(@"manager cancelLaunchCover", ^{ [self cancelLaunchCover]; }); return; }
-    if (!_launchCoverActive) return;
-    _launchCoverActive = NO;
-    _launchCoverModalSince = 0;
-    LCDLog(@"launch: cover cancelled, back to desktop");
     [_root hideLaunchCover];
-    // 桌面保持可见（遮罩期间从未退场）；客体若已在后台
-    // 启动，覆盖判定成立时窗口照常收起，关闭后按恢复
-    // 标记回桌面。
-    [self refreshVisibility];
+    LCDLog(@"launch: cover cancelled by swipe");
 }
 @end
 
