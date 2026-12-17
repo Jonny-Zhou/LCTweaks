@@ -1,0 +1,8 @@
+{
+  "date": "2026-12-17 14:59",
+  "dylib": "SideStoreTranslator.dylib",
+  "notes": "新增：SideStore 简体中文翻译模块，覆盖内嵌 SideStore 全部界面文案；支持在线更新，外部 zh-Hans.json 可自行修订。",
+  "sha256": "e4926a2129b41e1b7da9f174ff5ed64ec609f639f553cf0183637045364ff1fd",
+  "size": 176552,
+  "version": "1.0.0"
+}
