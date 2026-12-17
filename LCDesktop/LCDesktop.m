@@ -1,4 +1,4 @@
-// LCDesktop 1.0.0 — LiveContainer 桌面模式模块（2026-12-17 从零重建）
+// LCDesktop 1.0.1 — LiveContainer 桌面模式模块（2026-12-17 从零重建）
 //
 // 目标线：LCDesktop 模块（只属于 LC 本体），注入 LC 进程运行。
 // 宿主接口全部按 LC 3.8.15.x 源码核实（lc-restart-src）：
@@ -39,7 +39,7 @@
 - (UIImage *)iconIsDarkIcon:(BOOL)isDarkIcon;
 @end
 
-static NSString *const LCDVersion = @"1.0.0";
+static NSString *const LCDVersion = @"1.0.1";
 
 // MARK: - 日志
 
@@ -654,7 +654,10 @@ typedef NS_ENUM(NSInteger, LCDUpdateState) {
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
         NSDictionary *info = nil;
         if (data && http.statusCode == 200) info = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![info isKindOfClass:[NSDictionary class]] || ![info[@"version"] isKindOfClass:[NSString class]]) {
+        // 字段不全的 version.json（旧缓存/坏源）直接跳过，换下一个源
+        if (![info isKindOfClass:[NSDictionary class]] || ![info[@"version"] isKindOfClass:[NSString class]] ||
+            ![info[@"sha256"] isKindOfClass:[NSString class]] || ![info[@"sha256"] length] ||
+            ![info[@"size"] isKindOfClass:[NSNumber class]]) {
             LCDLog(@"update: version.json bad from %@ (status %ld, err %@)", base, (long)http.statusCode, err.localizedDescription);
             self->_baseIndex++;
             [self fetchVersionInfo];
