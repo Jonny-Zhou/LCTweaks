@@ -1674,7 +1674,7 @@
   "Found matching signing certificate '%@' with private key in SideStore.\n\nWould you like to link and save this profile?": "在 SideStore 中找到带私钥的匹配签名证书“%@”。\n\n要关联并保存此描述文件吗？",
   "Found matching signing certificate '%d' with private key in SideStore.\n\nWould you like to link and save this profile?": "在 SideStore 中找到带私钥的匹配签名证书“%d”。\n\n要关联并保存此描述文件吗？",
   "Found matching signing certificate '%lld' with private key in SideStore.\n\nWould you like to link and save this profile?": "在 SideStore 中找到带私钥的匹配签名证书“%lld”。\n\n要关联并保存此描述文件吗？",
-  "Free": "免费",
+  "Free": "获取",
   "Free Account": "免费账户",
   "Free Developer Account": "免费开发者账户",
   "Free Developer Profile": "免费开发者描述文件",
@@ -3701,6 +3701,10 @@
   "••••••••": "••••••••",
   "••••••••••••••••••••••••••••": "••••••••••••••••••••••••••••",
   "⚠️": "⚠️",
-  "✓ Ready": "✓ 就绪"
+  "✓ Ready": "✓ 就绪",
+  "The Anisette server is ready to sign apps.": "Anisette 服务器已就绪，可以签名应用。",
+  "Not Connected": "未连接",
+  "Pick a server below to fetch anisette data.": "在下方选择一个服务器以获取 Anisette 数据。",
+  "Turn on Wi-Fi and LocalDevVPN to connect.": "打开 Wi-Fi 和 LocalDevVPN 以连接。"
  }
 }

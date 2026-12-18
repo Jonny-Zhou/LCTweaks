@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-18 16:31",
+  "date": "2026-12-18 16:41",
   "dylib": "SideStoreTranslator.dylib",
-  "notes": "修复：ZC 内置 SideStore 汉化不生效——恢复经典启动预加载激活链，钩子在 SS 界面构建前就位。",
-  "sha256": "ba2b72c4c69407599e83d87999fdabea90211ec23ec03dba92a6891c0dc00a45",
+  "notes": "更新：下载按钮「Free」改为「获取」；补齐 Anisette 状态说明文案翻译（已就绪/未连接等）。",
+  "sha256": "48948a127370e7f9b174fa74fd5af7af01623561928b11c6842d69cd6d1f139c",
   "size": 193096,
-  "version": "1.1.3"
+  "version": "1.1.4"
 }
