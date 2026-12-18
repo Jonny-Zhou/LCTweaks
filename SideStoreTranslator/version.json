@@ -1,8 +1,1 @@
-{
-  "date": "2026-12-18 17:06",
-  "dylib": "SideStoreTranslator.dylib",
-  "notes": "修复：按原版激活链重建，解决后台恢复卡死与刷新异常；更新：下载按钮「Free」改为「获取」，补齐 Anisette 状态文案。",
-  "sha256": "e70bf1e6bdb0e1e54b46e088b11dd4b1d367dc63136902fc5e78c8333a604e62",
-  "size": 397376,
-  "version": "1.1.5"
-}
+{"date":"2026-12-18 17:28","dylib":"SideStoreTranslator.dylib","notes":"更新时间：2026-12-18 17:28\n修复：收敛 CFBundle 本地化范围并移除冗余重绑，降低模块对 SideStore 刷新/续签的影响。\n优化：降低查表与界面遍历开销，延后在线更新检查并隔离网络会话。","sha256":"e01a96b121592fbaecf379852f989f87c2e660278180ae5df73b29a6676e1e86","size":414416,"version":"1.1.6"}
