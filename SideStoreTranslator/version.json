@@ -1,1 +1,1 @@
-{"date":"2026-12-18 17:41","dylib":"SideStoreTranslator.dylib","notes":"更新时间：2026-12-18 17:41\n修复：设置页导航闪退（钩子异常兜底、视图遍历延后、更新弹窗避开转场）。","sha256":"265a932f9932f73674b9528f557808ba09aeb93056820c469acbf39cbf0a55aa","size":414720,"version":"1.1.9"}
+{"date": "2026-12-18 17:57", "dylib": "SideStoreTranslator.dylib", "notes": "更新时间：2026-12-18 17:57\n修复：立即重启后 SideStore 变英文（重启前同步完成签名并重新排队预载；签名失败时不重启并提示）。", "sha256": "b70a8e8701f2697b624cde49d69597dc0f2042df8765cd4cfd1d59186ee329e7", "size": 415344, "version": "1.1.10"}
