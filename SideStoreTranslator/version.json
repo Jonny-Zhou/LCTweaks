@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-18 12:52",
+  "date": "2026-12-18 16:31",
   "dylib": "SideStoreTranslator.dylib",
-  "notes": "更新：翻译表对齐 ZC 2.0.0.3 内置 SideStore 0.7.0-20261206.542（3697 条）；新增 Anisette 服务器连接状态文案；补齐界面与错误提示翻译。",
-  "sha256": "08a39045809920d566331cdbf1beaced1bb3ffd3a36b99ac70e85daf01efa88f",
-  "size": 192952,
-  "version": "1.1.2"
+  "notes": "修复：ZC 内置 SideStore 汉化不生效——恢复经典启动预加载激活链，钩子在 SS 界面构建前就位。",
+  "sha256": "ba2b72c4c69407599e83d87999fdabea90211ec23ec03dba92a6891c0dc00a45",
+  "size": 193096,
+  "version": "1.1.3"
 }
