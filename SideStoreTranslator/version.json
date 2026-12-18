@@ -1,1 +1,1 @@
-{"date": "2026-12-18 18:11", "dylib": "SideStoreTranslator.dylib", "notes": "更新时间：2026-12-18 18:11\n修复：设置页闪退定位版——钩子环形日志落盘、分组开关二分定位；遍历跳过 SwiftUI 与弹窗层级并改到转场完成后补译，SwiftUI 绑定去重。", "sha256": "19cda90e5108a1a334df92d26520db4064eda4ae64368237c80aad851c682370", "size": 432656, "version": "1.1.12"}
+{"date": "2026-12-18 18:16", "dylib": "SideStoreTranslator.dylib", "notes": "更新时间：2026-12-18 18:16\n修复：设置子页闪退——视图遍历只在根页面执行并改到转场完成后，子页靠构造期翻译；遍历加窗口校验与快照保护。", "sha256": "7363b297e5e76359e7ca8e3ad631a2818cc89caa556effee15bfa3bf5a1470a4", "size": 432672, "version": "1.1.13"}
