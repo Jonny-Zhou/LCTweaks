@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-18 16:41",
+  "date": "2026-12-18 17:06",
   "dylib": "SideStoreTranslator.dylib",
-  "notes": "更新：下载按钮「Free」改为「获取」；补齐 Anisette 状态说明文案翻译（已就绪/未连接等）。",
-  "sha256": "48948a127370e7f9b174fa74fd5af7af01623561928b11c6842d69cd6d1f139c",
-  "size": 193096,
-  "version": "1.1.4"
+  "notes": "修复：按原版激活链重建，解决后台恢复卡死与刷新异常；更新：下载按钮「Free」改为「获取」，补齐 Anisette 状态文案。",
+  "sha256": "e70bf1e6bdb0e1e54b46e088b11dd4b1d367dc63136902fc5e78c8333a604e62",
+  "size": 397376,
+  "version": "1.1.5"
 }
