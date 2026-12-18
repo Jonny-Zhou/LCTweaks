@@ -1,8 +1,1 @@
-{
-  "date": "2026-12-18 17:35",
-  "dylib": "SideStoreTranslator.dylib",
-  "notes": "更新时间：2026-12-18 17:35\n更新：测试版，验证在线更新与立即重启弹窗。",
-  "sha256": "7b77f9bb3812a19f425491146371e485477ca8ee00b0f1d9b1bbec1bb69198c4",
-  "size": 414464,
-  "version": "1.1.8"
-}
+{"date":"2026-12-18 17:41","dylib":"SideStoreTranslator.dylib","notes":"更新时间：2026-12-18 17:41\n修复：设置页导航闪退（钩子异常兜底、视图遍历延后、更新弹窗避开转场）。","sha256":"265a932f9932f73674b9528f557808ba09aeb93056820c469acbf39cbf0a55aa","size":414720,"version":"1.1.9"}
