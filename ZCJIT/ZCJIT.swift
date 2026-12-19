@@ -246,20 +246,20 @@ private func zcRunPayload(appInfo: [String: Any]) -> Int32 {
     }
 
     guard #available(iOS 17.4, *) else {
-        return fail("内置 JIT 需要 iOS 17.4 或更高版本。", stage: "unsupported_ios")
+        return fail("StikJIT 需要 iOS 17.4 或更高版本。", stage: "unsupported_ios")
     }
 
     let prepareOnly = (appInfo["prepareOnly"] as? NSNumber)?.boolValue ?? false
     let targetPID = Int32((appInfo["targetPID"] as? NSNumber)?.intValue ?? 0)
     guard prepareOnly || targetPID > 0 else {
-        return fail("内置 JIT 目标 PID 无效。", stage: "bad_pid")
+        return fail("StikJIT 目标 PID 无效。", stage: "bad_pid")
     }
     guard let pairingPath = appInfo["pairingPath"] as? String, !pairingPath.isEmpty,
           FileManager.default.fileExists(atPath: pairingPath) else {
         return fail("未找到配对文件。请先在 SideStore 里完成配对，或在 JIT 设置页导入配对文件。", stage: "pairing_missing")
     }
     guard let ddiDir = appInfo["ddiDir"] as? String, !ddiDir.isEmpty else {
-        return fail("内置 JIT DDI 目录缺失。", stage: "ddi_dir_missing")
+        return fail("StikJIT DDI 目录缺失。", stage: "ddi_dir_missing")
     }
     let ddiURL = URL(fileURLWithPath: ddiDir, isDirectory: true)
     try? FileManager.default.createDirectory(at: ddiURL, withIntermediateDirectories: true)
@@ -320,7 +320,7 @@ private func zcRunPayload(appInfo: [String: Any]) -> Int32 {
         case .unreachable(let reason), .preparationFailed(let reason):
             return fail(reason, stage: lastStage)
         @unknown default:
-            return fail("内置 JIT 准备状态未知。", stage: lastStage)
+            return fail("StikJIT 准备状态未知。", stage: lastStage)
         }
     }
 
@@ -335,7 +335,7 @@ private func zcRunPayload(appInfo: [String: Any]) -> Int32 {
         case .preparationFailed(let reason):
             return fail(reason, stage: lastStage)
         @unknown default:
-            return fail("内置 JIT 准备状态未知。", stage: lastStage)
+            return fail("StikJIT 准备状态未知。", stage: lastStage)
         }
     }
 
