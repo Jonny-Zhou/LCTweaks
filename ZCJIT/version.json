@@ -1,0 +1,9 @@
+{
+  "date": "2026-12-20 23:40",
+  "engine": "StikJIT 2.0.1",
+  "sha256": "aa47b95546e57986455fc592ffff5fd1394ce53f38b2d63f94c7c50b5ebd24ca",
+  "size": 1799180,
+  "url": "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/ZCJIT/ZCJIT.framework.zip",
+  "version": "1.0.2",
+  "notes": "StikJIT 载荷 1.0.2（StikJIT 2.0.1）。\n- 载荷在线更新通道建立：打开 zContainer 时自动检查并更新，更新后下次附着生效。\n- 附着流程与上一版一致：DDI 预下载、配对校验、附着状态上报。"
+}

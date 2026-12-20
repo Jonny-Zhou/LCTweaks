@@ -1,0 +1,9 @@
+{
+  "version": "1.0.2",
+  "sha256": "143bee491dfe29155f6ec5a0546dbca150cf8e0c2ac236c201b0b08b9ac07d24",
+  "size": 318704,
+  "date": "2026-12-20 01:09",
+  "count": 3972,
+  "url": "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/SideStoreTranslatorTable/zh-Hans.json",
+  "notes": "汉化词表 1.0.2（3972 条）。\n- 补齐错误提示类文案翻译（含 Anisette 502 等）。\n- 打开 zContainer 时自动更新，下次打开 SideStore 生效，旧词表自动备份。"
+}
