@@ -64,3 +64,7 @@ id DockGoSafePerform(id obj, SEL sel) {
 #pragma clang diagnostic pop
     } @catch (__unused NSException *e) { return nil; }
 }
+
+void DockGoSafeSetValue(id obj, id value, NSString *key) {
+    @try { [obj setValue:value forKey:key]; } @catch (__unused NSException *e) {}
+}
