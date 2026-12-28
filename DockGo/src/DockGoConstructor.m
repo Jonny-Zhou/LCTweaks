@@ -47,7 +47,10 @@ static void DockGoConstructor(void) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             DockGoLog(@"starting DockGo UI");
-            DockGoStart();
+            @try { DockGoStart(); }
+            @catch (NSException *e) {
+                DockGoLog([NSString stringWithFormat:@"DockGoStart exception %@ %@", e.name, e.reason]);
+            }
         });
     }
 }
@@ -67,4 +70,11 @@ id DockGoSafePerform(id obj, SEL sel) {
 
 void DockGoSafeSetValue(id obj, id value, NSString *key) {
     @try { [obj setValue:value forKey:key]; } @catch (__unused NSException *e) {}
+}
+
+// Run a Swift closure under @try/@catch. Returns exception name or nil.
+// Swift code cannot @try; every host-touching step goes through here.
+NSString *DockGoRunSafely(void (^block)(void)) {
+    @try { block(); return nil; }
+    @catch (NSException *e) { return [NSString stringWithFormat:@"%@ %@", e.name, e.reason]; }
 }
