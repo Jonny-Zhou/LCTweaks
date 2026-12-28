@@ -1,6 +1,6 @@
 # DockGo（停靠走起）
 
-LiveContainer 多任务换皮插件（UIAddOn，宿主进程）。版本 1.1.0
+LiveContainer 多任务换皮插件（UIAddOn，宿主进程）。版本 1.1.1（保命版：修 swizzle 毒化 UIViewController、启动延迟隔离、隐藏默认关）
 （按 LCSwitcher 路子重写：Passthrough overlay、通知+hook 维护
 Decorated VC 注册表不用轮询、宿主 API 启动/切换、把手比例+吸附边
 长按 0.5 秒拖、hook 校验降级、重复加载自停）。

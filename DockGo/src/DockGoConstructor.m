@@ -59,8 +59,12 @@ static void DockGoConstructor(void) {
             DockGoLog(@"not LiveContainer host, skip");
             return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            DockGoLog(@"starting DockGo UI");
+        // Constructor only logs + schedules; UI start delayed 2s so
+        // LC first frame is fully up before any hook/overlay work.
+        DockGoLog(@"constructor done, start scheduled +2.0s");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            DockGoLog(@"starting DockGo UI (delayed)");
             @try { DockGoStart(); }
             @catch (NSException *e) {
                 DockGoLog([NSString stringWithFormat:@"DockGoStart exception %@ %@", e.name, e.reason]);

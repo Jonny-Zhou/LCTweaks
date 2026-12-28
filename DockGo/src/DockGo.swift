@@ -2,7 +2,7 @@ import UIKit
 import Foundation
 import ObjectiveC
 
-// DockGo 1.1.0 — LC multitask reskin plugin (UIAddOn, host process).
+// DockGo 1.1.1 — LC multitask reskin plugin (UIAddOn, host process).
 // Rewrite following LCSwitcher 1.3.3 (studied 2026-12-29):
 // - Independent overlay window, passthrough hitTest: only the
 //   handle / expanded bar eat touches, everything else falls
@@ -20,7 +20,7 @@ import ObjectiveC
 //   load self-stops in the constructor.
 // G+F spec, glass base, double-tap unassigned (future cards).
 
-private let dgVersion = "1.1.0"
+private let dgVersion = "1.1.1"
 
 private let dgLogLock = NSLock()
 private var dgLogWrites = 0
@@ -58,8 +58,19 @@ final class DockGoSettings {
                          set { d.set(newValue, forKey: "dockgo.expandUp") } }
     var showCount: Bool { get { d.object(forKey: "dockgo.showCount") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.showCount") } }
-    var hideOfficial: Bool { get { d.object(forKey: "dockgo.hideOfficial") as? Bool ?? true }
+    // 1.1.1 lifeline: hideOfficial defaults OFF and is force-reset
+    // once (gate below) so upgrading escapes the 1.1.0 crash loop.
+    var hideOfficial: Bool { get { d.object(forKey: "dockgo.hideOfficial") as? Bool ?? false }
                              set { d.set(newValue, forKey: "dockgo.hideOfficial") } }
+    // Per-hook kill switches (isolation): registry hooks on,
+    // updateVerticalConstraints off until manually enabled.
+    var hookViewDidAppear: Bool { get { d.object(forKey: "dockgo.hook.viewDidAppear") as? Bool ?? true }
+                                  set { d.set(newValue, forKey: "dockgo.hook.viewDidAppear") } }
+    var hookViewDidDisappear: Bool { get { d.object(forKey: "dockgo.hook.viewDidDisappear") as? Bool ?? true }
+                                     set { d.set(newValue, forKey: "dockgo.hook.viewDidDisappear") } }
+    var hookUpdateVerticalConstraints: Bool {
+        get { d.object(forKey: "dockgo.hook.updateVerticalConstraints") as? Bool ?? false }
+        set { d.set(newValue, forKey: "dockgo.hook.updateVerticalConstraints") } }
     var shakeHide: Bool { get { d.object(forKey: "dockgo.shakeHide") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.shakeHide") } }
     // Center-Y ratio (Switcher beadCenterYRatio), not absolute pt.
@@ -334,14 +345,35 @@ private func installHook(on cls: AnyClass, selectorName: String,
     guard origEnc == newEnc else {
         dgLog("hook \(key) skipped: encoding \(origEnc) != \(newEnc)"); return false
     }
-    // Add replacement to host class first, exchange within class.
-    class_addMethod(cls, newSel, method_getImplementation(replacement),
-                    method_getTypeEncoding(replacement))
-    guard let added = class_getInstanceMethod(cls, newSel),
-          cls.instancesRespond(to: newSel) else {
-        dgLog("hook \(key) skipped: addMethod failed"); return false
+    // 1.1.0 crash root: viewDidAppear:/viewDidDisappear: are NOT
+    // overridden by Decorated, so class_getInstanceMethod returned
+    // UIViewController's own method and exchanging it poisoned
+    // EVERY view controller (dockgo_ selector missing -> crash on
+    // LC root appear, LC would not open). Safe swizzle: first try
+    // adding the replacement IMP as cls's OWN origSel. If that
+    // succeeds the original was inherited: park the inherited IMP
+    // under newSel on cls only, never touch the superclass. Only
+    // when cls already owns origSel may we exchange, and then both
+    // methods are cls-owned.
+    let origIMP = method_getImplementation(original)
+    let newIMP = method_getImplementation(replacement)
+    let enc = method_getTypeEncoding(original)
+    if class_addMethod(cls, origSel, newIMP, enc) {
+        if !class_addMethod(cls, newSel, origIMP, enc) {
+            class_replaceMethod(cls, newSel, origIMP, enc)
+        }
+        dgLog("hook \(key) inherited-original path (superclass untouched)")
+    } else {
+        class_addMethod(cls, newSel, newIMP, enc)
+        guard let added = class_getInstanceMethod(cls, newSel) else {
+            dgLog("hook \(key) skipped: addMethod failed"); return false
+        }
+        method_exchangeImplementations(original, added)
+        dgLog("hook \(key) own-method exchange path")
     }
-    method_exchangeImplementations(original, added)
+    guard cls.instancesRespond(to: origSel), cls.instancesRespond(to: newSel) else {
+        dgLog("hook \(key) skipped: post-check failed"); return false
+    }
     installedHooks.insert(key)
     dgLog("hook \(key) installed enc=\(origEnc)")
     return true
@@ -349,7 +381,11 @@ private func installHook(on cls: AnyClass, selectorName: String,
 
 final class DockGoHooks: NSObject {
     @objc func dockgo_viewDidAppear(_ animated: Bool) {
-        safely("hook viewDidAppear orig") { self.dockgo_viewDidAppear(animated) }
+        safely("hook viewDidAppear orig") {
+            if self.responds(to: Selector("dockgo_viewDidAppear:")) {
+                self.dockgo_viewDidAppear(animated)
+            } else { dgLog("hook viewDidAppear: original missing, skipped") }
+        }
         safely("hook viewDidAppear registry") {
             let vc = unsafeBitCast(self, to: UIViewController.self)
             DockGoRegistry.shared.register(vc, source: "viewDidAppear")
@@ -359,14 +395,22 @@ final class DockGoHooks: NSObject {
         }
     }
     @objc func dockgo_viewDidDisappear(_ animated: Bool) {
-        safely("hook viewDidDisappear orig") { self.dockgo_viewDidDisappear(animated) }
+        safely("hook viewDidDisappear orig") {
+            if self.responds(to: Selector("dockgo_viewDidDisappear:")) {
+                self.dockgo_viewDidDisappear(animated)
+            } else { dgLog("hook viewDidDisappear: original missing, skipped") }
+        }
         safely("hook viewDidDisappear registry") {
             let vc = unsafeBitCast(self, to: UIViewController.self)
             DockGoRegistry.shared.unregister(vc, source: "viewDidDisappear")
         }
     }
     @objc func dockgo_updateVerticalConstraints() {
-        safely("hook updateVerticalConstraints orig") { self.dockgo_updateVerticalConstraints() }
+        safely("hook updateVerticalConstraints orig") {
+            if self.responds(to: Selector("dockgo_updateVerticalConstraints")) {
+                self.dockgo_updateVerticalConstraints()
+            } else { dgLog("hook updateVerticalConstraints: original missing, skipped") }
+        }
         safely("hook updateVerticalConstraints hide") {
             guard DockGoSettings.shared.hideOfficial else { return }
             let vc = unsafeBitCast(self, to: UIViewController.self)
@@ -385,11 +429,17 @@ private func installAllHooks() {
                  "minimizeWindow", "maximizeWindow", "closeWindow"] {
         dgLog("verify Decorated.\(name) = \(cls.instancesRespond(to: Selector(name)))")
     }
-    installHook(on: cls, selectorName: "viewDidAppear:",
-                replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidAppear:")
-    installHook(on: cls, selectorName: "viewDidDisappear:",
-                replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidDisappear:")
-    if DockGoSettings.shared.hideOfficial {
+    let st = DockGoSettings.shared
+    dgLog("hook switches appear=\(st.hookViewDidAppear) disappear=\(st.hookViewDidDisappear) uvc=\(st.hookUpdateVerticalConstraints)")
+    if st.hookViewDidAppear {
+        installHook(on: cls, selectorName: "viewDidAppear:",
+                    replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidAppear:")
+    } else { dgLog("hook viewDidAppear: disabled by switch") }
+    if st.hookViewDidDisappear {
+        installHook(on: cls, selectorName: "viewDidDisappear:",
+                    replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidDisappear:")
+    } else { dgLog("hook viewDidDisappear: disabled by switch") }
+    if st.hideOfficial && st.hookUpdateVerticalConstraints {
         installHook(on: cls, selectorName: "updateVerticalConstraints",
                     replacementClass: DockGoHooks.self,
                     replacementName: "dockgo_updateVerticalConstraints")
@@ -619,11 +669,19 @@ final class DockGoController: NSObject {
     private var expanded = false
     private var allHidden = false
     private var started = false
+    private var booted = false
+    private var setupRetries = 0
     private let settings = DockGoSettings.shared
 
     func start() {
         guard !started else { dgLog("start ignored: already started"); return }
         started = true
+        // One-time gate: escape any persisted 1.1.0 hideOfficial=true.
+        if !UserDefaults.standard.bool(forKey: "dockgo.gate111") {
+            UserDefaults.standard.set(true, forKey: "dockgo.gate111")
+            settings.hideOfficial = false
+            dgLog("gate111: hideOfficial force-reset to false")
+        }
         dgLog("DockGo \(dgVersion) start hideOfficial=\(settings.hideOfficial)")
         safely("install hooks") { installAllHooks() }
         if settings.hideOfficial {
@@ -637,8 +695,12 @@ final class DockGoController: NSObject {
                        name: UIScene.didActivateNotification, object: nil)
         nc.addObserver(self, selector: #selector(windowBecameVisible),
                        name: UIWindow.didBecomeVisibleNotification, object: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        // Overlay delayed well past LC first frame; scan only after
+        // overlay exists. Startup path stays inert until booted.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             safely("setupWindow") { self.setupWindow() }
+            self.booted = true
+            dgLog("booted (overlay path armed)")
             DockGoRegistry.shared.scanOnce(source: "start")
             self.refreshBadge()
         }
@@ -646,20 +708,26 @@ final class DockGoController: NSObject {
     }
 
     @objc private func sceneActivated() {
+        guard booted else { dgLog("sceneActivate ignored: not booted"); return }
         DockGoRegistry.shared.scanOnce(source: "sceneActivate")
         refreshBadge()
         if settings.hideOfficial { enforceOfficialHiddenAll() }
     }
     @objc private func windowBecameVisible(_ note: Notification) {
+        guard booted else { return }
         guard let win = note.object as? UIWindow, !(win is DockGoWindow) else { return }
         DockGoRegistry.shared.scanOnce(source: "windowVisible")
         refreshBadge()
     }
 
     private func setupWindow() {
-        guard window == nil,
-              let scene = UIApplication.shared.connectedScenes
+        guard window == nil else { return }
+        guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).first else {
+            setupRetries += 1
+            guard setupRetries <= 10 else {
+                dgLog("setupWindow gave up after 10 retries (no scene)"); return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.setupWindow() }
             return
         }
