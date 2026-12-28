@@ -2,20 +2,25 @@ import UIKit
 import Foundation
 import ObjectiveC
 
-// DockGo 1.0.4 — LC multitask reskin plugin (UIAddOn, host process).
-// G+F: edge handle -> expanded glass bar of running apps.
-// 1.0.4: 1.0.3 still crashed in running-app enumeration with
-// hideOfficial=false (poll enforce done, crash before running=,
-// after a few successful polls). Root cause: @_silgen_name helpers
-// returning AnyObject are treated by Swift as +1 owned, but the
-// ObjC side returns +0, so every poll over-released host objects
-// (KVC values, apps() array) until a wild pointer crashed LC;
-// @try cannot catch EXC_BAD_ACCESS. Helpers now return Unmanaged
-// and takeUnretainedValue. Enumeration logs every step, each step
-// @try-wrapped, model/icon info cached, RunningApp holds vc weakly.
-// Hide-official defaults ON again: LCHideCollapsedDock config +
-// maximized + selector-verified swizzle/direct navBar hide.
-// Double-tap intentionally unassigned (future background cards).
+// DockGo 1.1.0 — LC multitask reskin plugin (UIAddOn, host process).
+// Rewrite following LCSwitcher 1.3.3 (studied 2026-12-29):
+// - Independent overlay window, passthrough hitTest: only the
+//   handle / expanded bar eat touches, everything else falls
+//   through to the guest.
+// - Decorated VC registry maintained by swizzled
+//   viewDidAppear:/viewDidDisappear: + scene/window notifications.
+//   NO periodic polling, NO view-tree walking (1.0.x crash root).
+// - Switch/launch through host APIs: maximizeWindow /
+//   minimizeAllWindowsWithExcept: / launchMultitaskGuestApp:
+//   completionHandler: (LCUtils/LCSharedUtils) with callback.
+// - Handle position = center-Y ratio + snapped edge, long-press
+//   0.5s to drag (tap expands, gear in bar opens settings).
+// - Every hook verified (selector + type encoding) before
+//   install, degrade to no-hook on mismatch; duplicate dylib
+//   load self-stops in the constructor.
+// G+F spec, glass base, double-tap unassigned (future cards).
+
+private let dgVersion = "1.1.0"
 
 private let dgLogLock = NSLock()
 private var dgLogWrites = 0
@@ -30,7 +35,7 @@ private func dgLog(_ message: String) {
     if dgLogWrites % 200 == 0,
        let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
        size.intValue > 1_000_000 {
-        try? Data().write(to: url)  // cap log growth from step logging
+        try? Data().write(to: url)
     }
     let line = "\(Date()) \(message)\n"
     if let h = try? FileHandle(forWritingTo: url) {
@@ -53,33 +58,18 @@ final class DockGoSettings {
                          set { d.set(newValue, forKey: "dockgo.expandUp") } }
     var showCount: Bool { get { d.object(forKey: "dockgo.showCount") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.showCount") } }
-    // 1.0.4: default ON (config + maximized + selector-verified
-    // hook). Gate bump forces it on once for installs that 1.0.3
-    // forced off; after that the settings toggle persists.
-    var hideOfficial: Bool {
-        get {
-            if d.integer(forKey: "dockgo.hideOfficialGate") < 4 {
-                d.set(4, forKey: "dockgo.hideOfficialGate")
-                d.set(true, forKey: "dockgo.hideOfficial")
-                return true
-            }
-            return d.object(forKey: "dockgo.hideOfficial") as? Bool ?? true
-        }
-        set { d.set(newValue, forKey: "dockgo.hideOfficial") }
-    }
+    var hideOfficial: Bool { get { d.object(forKey: "dockgo.hideOfficial") as? Bool ?? true }
+                             set { d.set(newValue, forKey: "dockgo.hideOfficial") } }
     var shakeHide: Bool { get { d.object(forKey: "dockgo.shakeHide") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.shakeHide") } }
-    var handleY: Double { get { let v = d.double(forKey: "dockgo.handleY"); return v > 0 ? v : 0.5 }
-                          set { d.set(newValue, forKey: "dockgo.handleY") } }
+    // Center-Y ratio (Switcher beadCenterYRatio), not absolute pt.
+    var handleYRatio: Double { get { let v = d.double(forKey: "dockgo.handleYRatio")
+                                     return (v > 0.05 && v < 0.95) ? v : 0.5 }
+                               set { d.set(min(0.95, max(0.05, newValue)), forKey: "dockgo.handleYRatio") } }
 }
 
-// MARK: - Host reflection helpers (never linked, all gated)
+// MARK: - Host reflection (Unmanaged pairing, see 1.0.4 note)
 
-// Ownership: the ObjC helpers return +0 (ARC autoreleased). Declaring
-// them as returning AnyObject makes Swift treat the result as +1 and
-// over-release host objects every poll -> wild-pointer crash after a
-// few polls (1.0.3). Unmanaged + takeUnretainedValue pairs correctly:
-// Swift retains only when it stores the value.
 @_silgen_name("DockGoSafeValueForKey")
 private func _dockGoSafeValueForKey(_ obj: AnyObject, _ key: NSString) -> Unmanaged<AnyObject>?
 private func dockGoSafeValueForKey(_ obj: AnyObject, _ key: NSString) -> AnyObject? {
@@ -95,7 +85,6 @@ private func dockGoSafePerform(_ obj: AnyObject, _ sel: Selector) -> AnyObject? 
 @_silgen_name("DockGoRunSafely")
 private func _dockGoRunSafely(_ block: @escaping @convention(block) () -> Void) -> Unmanaged<NSString>?
 
-/// Run a host-touching step under ObjC @try; log exception, never crash.
 @discardableResult
 private func safely(_ label: String, _ body: @escaping () -> Void) -> Bool {
     if let err = _dockGoRunSafely(body)?.takeUnretainedValue() {
@@ -105,16 +94,15 @@ private func safely(_ label: String, _ body: @escaping () -> Void) -> Bool {
     return true
 }
 
+private func kvc(_ obj: AnyObject, _ key: String) -> Any? {
+    guard obj is NSObject, obj.responds(to: Selector(key)) else { return nil }
+    return dockGoSafeValueForKey(obj, key as NSString)
+}
 private func kvcBool(_ obj: AnyObject, _ key: String) -> Bool? {
     let v = kvc(obj, key)
     if let b = v as? Bool { return b }
     if let n = v as? NSNumber { return n.boolValue }
     return nil
-}
-
-private func kvc(_ obj: AnyObject, _ key: String) -> Any? {
-    guard obj is NSObject, obj.responds(to: Selector(key)) else { return nil }
-    return dockGoSafeValueForKey(obj, key as NSString)
 }
 private func kvcString(_ obj: AnyObject, _ keyPath: String) -> String? {
     var cur: AnyObject = obj
@@ -125,7 +113,6 @@ private func kvcString(_ obj: AnyObject, _ keyPath: String) -> String? {
     guard let s = cur as? String, !s.isEmpty else { return nil }
     return s
 }
-/// Call only a selector verified to exist on this object.
 @discardableResult
 private func call(_ obj: AnyObject, _ selectorName: String) -> Bool {
     let sel = Selector(selectorName)
@@ -136,10 +123,35 @@ private func call(_ obj: AnyObject, _ selectorName: String) -> Bool {
     _ = dockGoSafePerform(obj, sel)
     return true
 }
+private func hostClass(_ names: [String]) -> AnyClass? {
+    for name in names {
+        if let cls = NSClassFromString(name) {
+            dgLog("host class \(name) found")
+            return cls
+        }
+    }
+    dgLog("host class missing: \(names.joined(separator: "/"))")
+    return nil
+}
+private var decoratedClass: AnyClass? {
+    hostClass(["DecoratedAppSceneViewController",
+               "LiveContainerSwiftUI.DecoratedAppSceneViewController"])
+}
+private var dockManagerClass: NSObject.Type? {
+    hostClass(["MultitaskDockManager",
+               "LiveContainerSwiftUI.MultitaskDockManager"]) as? NSObject.Type
+}
+private func dockManager() -> AnyObject? {
+    guard let cls = dockManagerClass, cls.responds(to: Selector("shared")) else { return nil }
+    var m: AnyObject?
+    safely("dockManager shared") { m = dockGoSafePerform(cls, Selector("shared")) }
+    return m
+}
+
+// MARK: - Running app registry (notification/hook driven, no poll)
 
 struct RunningApp {
-    // Weak: never retain a guest scene VC past its window closing.
-    weak var vc: UIViewController?    // DecoratedAppSceneViewController
+    weak var vc: UIViewController?
     let bundleId: String
     let name: String
     let icon: UIImage?
@@ -149,93 +161,30 @@ struct RunningApp {
     }
 }
 
-private func hostWindows() -> [UIWindow] {
-    var windows: [UIWindow] = []
-    safely("hostWindows") {
-        windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .filter { !($0 is DockGoWindow) }
-    }
-    return windows
-}
-
-private func decoratedVCs(logPrefix: String = "enum") -> [UIViewController] {
-    // VC hierarchy only, iterative with seen-set. Never walk guest
-    // view trees (remote views -> crash when an app opens). Every
-    // extraction step is @try-wrapped and logged (1.0.4).
-    var found: [UIViewController] = []
-    var seen = Set<ObjectIdentifier>()
-    var stack: [(UIViewController, Int)] = []
-    let windows = hostWindows()
-    dgLog("\(logPrefix) windows=\(windows.count)")
-    for (i, win) in windows.enumerated() {
-        var root: UIViewController?
-        safely("\(logPrefix) window[\(i)] root") { root = win.rootViewController }
-        dgLog("\(logPrefix) window[\(i)] root=\(root.map { String(describing: type(of: $0)) } ?? "nil")")
-        if let root { stack.append((root, 0)) }
-    }
-    var steps = 0
-    while let (vc, depth) = stack.popLast() {
-        steps += 1
-        if steps > 500 { dgLog("\(logPrefix) walk cap 500, stop"); break }
-        guard depth < 50, !seen.contains(ObjectIdentifier(vc)) else { continue }
-        seen.insert(ObjectIdentifier(vc))
-        let clsName = String(describing: type(of: vc))
-        if clsName == "DecoratedAppSceneViewController" {
-            found.append(vc)
-            dgLog("\(logPrefix) found decorated #\(found.count) depth=\(depth)")
-        }
-        var children: [UIViewController] = []
-        var presented: UIViewController?
-        safely("\(logPrefix) children of \(clsName)") { children = vc.children }
-        safely("\(logPrefix) presented of \(clsName)") { presented = vc.presentedViewController }
-        for child in children { stack.append((child, depth + 1)) }
-        if let presented { stack.append((presented, depth + 1)) }
-    }
-    dgLog("\(logPrefix) walk steps=\(steps) decorated=\(found.count)")
-    return found
-}
-
 private var modelsCache: [AnyObject] = []
 private var modelsCacheAt = Date.distantPast
-private func hostModels(logPrefix: String = "enum") -> [AnyObject] {
-    let age = Date().timeIntervalSince(modelsCacheAt)
-    if age < 30, !modelsCache.isEmpty {
-        dgLog("\(logPrefix) models cache hit count=\(modelsCache.count)")
+private func hostModels() -> [AnyObject] {
+    if Date().timeIntervalSince(modelsCacheAt) < 30, !modelsCache.isEmpty {
         return modelsCache
     }
-    if age < 5, modelsCache.isEmpty, modelsCacheAt != .distantPast {
-        dgLog("\(logPrefix) models cache empty, retry later")
-        return modelsCache
-    }
-    guard let cls = NSClassFromString("LCUITweakHelper") as? NSObject.Type else {
-        dgLog("\(logPrefix) LCUITweakHelper class missing")
-        modelsCache = []; modelsCacheAt = Date()
-        return []
+    guard let cls = hostClass(["LCUITweakHelper",
+                               "LiveContainerSwiftUI.LCUITweakHelper"]) as? NSObject.Type else {
+        modelsCache = []; modelsCacheAt = Date(); return []
     }
     var models: [AnyObject] = []
     for name in ["apps", "hiddenApps"] {
         let sel = Selector(name)
         guard cls.responds(to: sel) else {
-            dgLog("\(logPrefix) LCUITweakHelper.\(name) selector missing, skip")
-            continue
+            dgLog("models: LCUITweakHelper.\(name) missing"); continue
         }
         var value: AnyObject?
-        safely("\(logPrefix) LCUITweakHelper.\(name)") {
-            value = dockGoSafePerform(cls, sel)
-        }
-        dgLog("\(logPrefix) \(name) -> \(value.map { String(describing: type(of: $0)) } ?? "nil")")
+        safely("models \(name)") { value = dockGoSafePerform(cls, sel) }
         if let array = value as? [AnyObject] {
-            let valid = array.filter { $0 is NSObject }
-            dgLog("\(logPrefix) \(name) count=\(array.count) valid=\(valid.count)")
-            models += valid.prefix(500)
-        } else if value != nil {
-            dgLog("\(logPrefix) \(name) not an array, skip")
+            models += array.filter { $0 is NSObject }.prefix(500)
+            dgLog("models \(name) count=\(array.count)")
         }
     }
     modelsCache = models; modelsCacheAt = Date()
-    dgLog("\(logPrefix) models total=\(models.count)")
     return models
 }
 
@@ -244,7 +193,6 @@ private func iconForBundlePath(_ path: String?) -> UIImage? {
     let fm = FileManager.default
     var isDir: ObjCBool = false
     guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
-    // Prefer largest AppIcon png in bundle root.
     if let files = try? fm.contentsOfDirectory(atPath: path) {
         let icons = files.filter { $0.lowercased().hasPrefix("appicon") && $0.hasSuffix(".png") }
             .sorted { $0.count > $1.count }
@@ -258,151 +206,209 @@ private func iconForBundlePath(_ path: String?) -> UIImage? {
 }
 
 private var infoCache: [String: (name: String, icon: UIImage?)] = [:]
-private func modelInfo(bundleId: String, logPrefix: String) -> (name: String, icon: UIImage?)? {
-    if let cached = infoCache[bundleId] {
-        dgLog("\(logPrefix) modelInfo cache hit \(bundleId)")
-        return cached
-    }
-    for (i, model) in hostModels(logPrefix: logPrefix).enumerated() {
-        var bid: String?
-        safely("\(logPrefix) model[\(i)] bundleId") {
-            bid = kvcString(model, "appInfo.bundleIdentifier") ?? kvcString(model, "bundleIdentifier")
-        }
+private func modelInfo(bundleId: String) -> (name: String, icon: UIImage?)? {
+    if let cached = infoCache[bundleId] { return cached }
+    for model in hostModels() {
+        let bid = kvcString(model, "appInfo.bundleIdentifier") ?? kvcString(model, "bundleIdentifier")
         guard bid == bundleId else { continue }
-        var name: String?
-        var path: String?
-        safely("\(logPrefix) model[\(i)] name/path") {
-            name = kvcString(model, "appInfo.displayName")
-            path = kvcString(model, "appInfo.bundlePath")
-        }
+        let name = kvcString(model, "appInfo.displayName") ?? kvcString(model, "displayName")
         var icon: UIImage?
-        safely("\(logPrefix) model[\(i)] icon") { icon = iconForBundlePath(path) }
+        safely("modelInfo icon \(bundleId)") {
+            icon = iconForBundlePath(kvcString(model, "appInfo.bundlePath") ?? kvcString(model, "bundlePath"))
+        }
         let info = (name: name ?? bundleId, icon: icon)
         infoCache[bundleId] = info
-        dgLog("\(logPrefix) modelInfo \(bundleId) name=\(info.name) icon=\(icon != nil)")
+        dgLog("modelInfo \(bundleId) name=\(info.name) icon=\(icon != nil)")
         return info
     }
-    dgLog("\(logPrefix) modelInfo no match \(bundleId)")
+    dgLog("modelInfo no match \(bundleId)")
     return nil
 }
 
-private func runningApps(logPrefix: String = "enum") -> [RunningApp] {
-    dgLog("\(logPrefix) runningApps begin")
-    let vcs = decoratedVCs(logPrefix: logPrefix)
-    var apps: [RunningApp] = []
-    for (i, vc) in vcs.enumerated() {
-        var sceneVC: AnyObject?
-        safely("\(logPrefix) vc[\(i)] appSceneVC") {
-            sceneVC = kvc(vc, "appSceneVC") as AnyObject?
+/// Weak registry of decorated VCs, fed by hooks/notifications.
+final class DockGoRegistry {
+    static let shared = DockGoRegistry()
+    private var entries: [ObjectIdentifier: WeakVC] = [:]
+    var onChange: (() -> Void)?
+    private final class WeakVC { weak var vc: UIViewController?; init(_ vc: UIViewController) { self.vc = vc } }
+
+    func register(_ vc: UIViewController, source: String) {
+        let key = ObjectIdentifier(vc)
+        let isNew = entries[key]?.vc == nil
+        entries[key] = WeakVC(vc)
+        prune()
+        if isNew {
+            dgLog("registry + \(bundleId(of: vc) ?? "?") via \(source), total=\(entries.count)")
+            onChange?()
         }
-        dgLog("\(logPrefix) vc[\(i)] appSceneVC=\(sceneVC.map { String(describing: type(of: $0)) } ?? "nil")")
-        guard let sceneVC, sceneVC is NSObject else { continue }
+    }
+    func unregister(_ vc: UIViewController, source: String) {
+        // viewDidDisappear fires on minimize too; keep entry, only
+        // prune dead VCs. Visibility is read live from the view.
+        prune()
+        dgLog("registry disappear \(bundleId(of: vc) ?? "?") via \(source), total=\(entries.count)")
+        onChange?()
+    }
+    private func prune() {
+        entries = entries.filter { $0.value.vc != nil }
+    }
+    func bundleId(of vc: UIViewController) -> String? {
         var bid: String?
-        safely("\(logPrefix) vc[\(i)] bundleId") {
-            bid = kvcString(sceneVC, "bundleId")
+        safely("registry bundleId") {
+            if let sceneVC = kvc(vc, "appSceneVC") as AnyObject? {
+                bid = kvcString(sceneVC, "bundleId")
+            }
+            if bid == nil { bid = kvcString(vc, "bundleId") }
         }
-        dgLog("\(logPrefix) vc[\(i)] bundleId=\(bid ?? "nil")")
-        guard let bid else { continue }
-        let info = modelInfo(bundleId: bid, logPrefix: logPrefix)
-        apps.append(RunningApp(vc: vc, bundleId: bid,
-                               name: info?.name ?? bid, icon: info?.icon))
-        dgLog("\(logPrefix) vc[\(i)] appended total=\(apps.count)")
+        return bid
     }
-    dgLog("\(logPrefix) runningApps end count=\(apps.count)")
-    return apps
+    func runningApps() -> [RunningApp] {
+        prune()
+        var apps: [RunningApp] = []
+        for entry in entries.values {
+            guard let vc = entry.vc, let bid = bundleId(of: vc) else { continue }
+            let info = modelInfo(bundleId: bid)
+            apps.append(RunningApp(vc: vc, bundleId: bid,
+                                   name: info?.name ?? bid, icon: info?.icon))
+        }
+        return apps.sorted { $0.name < $1.name }
+    }
+    var decoratedVCs: [UIViewController] {
+        prune()
+        return entries.values.compactMap { $0.vc }
+    }
+    /// One-shot catch-up for windows opened before we loaded.
+    /// VC children only, capped; runs on scene activation, never
+    /// on a timer.
+    func scanOnce(source: String) {
+        guard let cls = decoratedClass else { return }
+        var found = 0
+        safely("scanOnce \(source)") {
+            var stack: [UIViewController] = []
+            var seen = Set<ObjectIdentifier>()
+            for scene in UIApplication.shared.connectedScenes {
+                guard let ws = scene as? UIWindowScene else { continue }
+                for win in ws.windows where !(win is DockGoWindow) {
+                    if let root = win.rootViewController { stack.append(root) }
+                }
+            }
+            var steps = 0
+            while let vc = stack.popLast() {
+                steps += 1
+                if steps > 300 { break }
+                guard !seen.contains(ObjectIdentifier(vc)) else { continue }
+                seen.insert(ObjectIdentifier(vc))
+                if vc.isKind(of: cls) {
+                    self.register(vc, source: "scan:\(source)")
+                    found += 1
+                }
+                stack.append(contentsOf: vc.children)
+                if let presented = vc.presentedViewController { stack.append(presented) }
+            }
+            dgLog("scanOnce \(source) steps=\(steps) decorated=\(found)")
+        }
+    }
 }
 
-// MARK: - Official bar/dock hiding (config + maximized + verified hook)
+// MARK: - Hooks (verified, same-class exchange, degrade)
 
-private var hostSelectorsVerified = false
-/// Log which host selectors really exist before anything hooks or
-/// calls them (1.0.4). Instance selectors checked on the class, so
-/// no singleton is instantiated just to probe.
-private func verifyHostSelectorsOnce() {
-    guard !hostSelectorsVerified else { return }
-    hostSelectorsVerified = true
-    if let cls = NSClassFromString("DecoratedAppSceneViewController") {
-        for name in ["updateVerticalConstraints", "navigationBar", "isMaximized",
-                     "setIsMaximized:", "appSceneVC", "minimizeWindow", "closeWindow"] {
-            dgLog("verify Decorated.\(name) = \(cls.instancesRespond(to: Selector(name)))")
-        }
-    } else {
-        dgLog("verify DecoratedAppSceneViewController class missing")
+private var installedHooks = Set<String>()
+@discardableResult
+private func installHook(on cls: AnyClass, selectorName: String,
+                         replacementClass: AnyClass, replacementName: String) -> Bool {
+    let key = "\(cls).\(selectorName)"
+    guard !installedHooks.contains(key) else {
+        dgLog("hook \(key) already installed"); return true
     }
-    if let cls = NSClassFromString("MultitaskDockManager") as? NSObject.Type {
-        dgLog("verify DockManager.shared = \(cls.responds(to: Selector("shared")))")
-        for name in ["isCollapsed", "setIsCollapsed:", "hostingController",
-                     "notifyDockCollapseChanged"] {
-            dgLog("verify DockManager.\(name) = \(cls.instancesRespond(to: Selector(name)))")
-        }
-    } else {
-        dgLog("verify MultitaskDockManager class missing")
-    }
-    if let cls = NSClassFromString("LCUITweakHelper") as? NSObject.Type {
-        for name in ["apps", "hiddenApps"] {
-            dgLog("verify LCUITweakHelper.\(name) = \(cls.responds(to: Selector(name)))")
-        }
-    } else {
-        dgLog("verify LCUITweakHelper class missing")
-    }
-}
-
-private var swizzled = false
-private func installSwizzle() {
-    verifyHostSelectorsOnce()
-    guard !swizzled else { dgLog("swizzle already installed"); return }
-    // Validate every piece before touching the host class. The
-    // replacement method MUST be added to the host class first and
-    // exchanged within that class: exchanging IMPs across classes
-    // (1.0.0-1.0.2) left host instances without the dockgo_ selector,
-    // so the recursive original call crashed LC.
-    guard let cls = NSClassFromString("DecoratedAppSceneViewController") else {
-        dgLog("swizzle skipped: host class missing"); return
-    }
-    let origSel = Selector("updateVerticalConstraints")
-    let newSel = Selector("dockgo_updateVerticalConstraints")
+    let origSel = Selector(selectorName)
+    let newSel = Selector(replacementName)
     guard cls.instancesRespond(to: origSel),
           let original = class_getInstanceMethod(cls, origSel) else {
-        dgLog("swizzle skipped: updateVerticalConstraints missing"); return
+        dgLog("hook \(key) skipped: selector missing"); return false
     }
-    guard let replacement = class_getInstanceMethod(DockGoSwizzle.self, newSel) else {
-        dgLog("swizzle skipped: replacement method missing"); return
+    guard let replacement = class_getInstanceMethod(replacementClass, newSel) else {
+        dgLog("hook \(key) skipped: replacement missing"); return false
     }
     let origEnc = method_getTypeEncoding(original).map { String(cString: $0) } ?? "?"
     let newEnc = method_getTypeEncoding(replacement).map { String(cString: $0) } ?? "?"
-    dgLog("swizzle encodings orig=\(origEnc) new=\(newEnc)")
     guard origEnc == newEnc else {
-        dgLog("swizzle skipped: type encoding mismatch"); return
+        dgLog("hook \(key) skipped: encoding \(origEnc) != \(newEnc)"); return false
     }
-    let added = class_addMethod(cls, newSel,
-                                method_getImplementation(replacement),
-                                method_getTypeEncoding(replacement))
-    dgLog("swizzle class_addMethod dockgo_ -> \(added)")
-    guard let addedMethod = class_getInstanceMethod(cls, newSel) else {
-        dgLog("swizzle skipped: dockgo_ not on host class after add"); return
+    // Add replacement to host class first, exchange within class.
+    class_addMethod(cls, newSel, method_getImplementation(replacement),
+                    method_getTypeEncoding(replacement))
+    guard let added = class_getInstanceMethod(cls, newSel),
+          cls.instancesRespond(to: newSel) else {
+        dgLog("hook \(key) skipped: addMethod failed"); return false
     }
-    guard cls.instancesRespond(to: newSel), cls.instancesRespond(to: origSel) else {
-        dgLog("swizzle skipped: host instances do not respond to both selectors"); return
-    }
-    method_exchangeImplementations(original, addedMethod)
-    guard class_getInstanceMethod(cls, origSel) != nil,
-          class_getInstanceMethod(cls, newSel) != nil else {
-        dgLog("swizzle post-check failed"); return
-    }
-    swizzled = true
-    dgLog("swizzle installed on updateVerticalConstraints (same-class exchange)")
+    method_exchangeImplementations(original, added)
+    installedHooks.insert(key)
+    dgLog("hook \(key) installed enc=\(origEnc)")
+    return true
 }
 
-private var navBarOriginalHeight: [ObjectIdentifier: CGFloat] = [:]
-/// Directly hide a decorated VC's navigationBar (top-left title +
-/// top-right three buttons). Poll re-applies; swizzle re-applies on
-/// every host layout. Original height stored for restore.
-private func hideNavBar(of vc: UIViewController) {
-    guard vc.responds(to: Selector("navigationBar")),
-          let navBar = kvc(vc, "navigationBar") as? UIView else {
-        dgLog("hideNavBar: navigationBar missing on \(type(of: vc))")
+final class DockGoHooks: NSObject {
+    @objc func dockgo_viewDidAppear(_ animated: Bool) {
+        safely("hook viewDidAppear orig") { self.dockgo_viewDidAppear(animated) }
+        safely("hook viewDidAppear registry") {
+            let vc = unsafeBitCast(self, to: UIViewController.self)
+            DockGoRegistry.shared.register(vc, source: "viewDidAppear")
+            if DockGoSettings.shared.hideOfficial {
+                enforceOfficialHidden(on: vc)
+            }
+        }
+    }
+    @objc func dockgo_viewDidDisappear(_ animated: Bool) {
+        safely("hook viewDidDisappear orig") { self.dockgo_viewDidDisappear(animated) }
+        safely("hook viewDidDisappear registry") {
+            let vc = unsafeBitCast(self, to: UIViewController.self)
+            DockGoRegistry.shared.unregister(vc, source: "viewDidDisappear")
+        }
+    }
+    @objc func dockgo_updateVerticalConstraints() {
+        safely("hook updateVerticalConstraints orig") { self.dockgo_updateVerticalConstraints() }
+        safely("hook updateVerticalConstraints hide") {
+            guard DockGoSettings.shared.hideOfficial else { return }
+            let vc = unsafeBitCast(self, to: UIViewController.self)
+            hideNavBar(of: vc)
+        }
+    }
+}
+
+private func installAllHooks() {
+    guard let cls = decoratedClass else {
+        dgLog("hooks skipped: Decorated class missing (degraded, scan only)")
         return
     }
+    for name in ["viewDidAppear:", "viewDidDisappear:", "updateVerticalConstraints",
+                 "navigationBar", "isMaximized", "setIsMaximized:", "appSceneVC",
+                 "minimizeWindow", "maximizeWindow", "closeWindow"] {
+        dgLog("verify Decorated.\(name) = \(cls.instancesRespond(to: Selector(name)))")
+    }
+    installHook(on: cls, selectorName: "viewDidAppear:",
+                replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidAppear:")
+    installHook(on: cls, selectorName: "viewDidDisappear:",
+                replacementClass: DockGoHooks.self, replacementName: "dockgo_viewDidDisappear:")
+    if DockGoSettings.shared.hideOfficial {
+        installHook(on: cls, selectorName: "updateVerticalConstraints",
+                    replacementClass: DockGoHooks.self,
+                    replacementName: "dockgo_updateVerticalConstraints")
+    }
+    if let dm = dockManagerClass {
+        dgLog("verify DockManager.shared = \(dm.responds(to: Selector("shared")))")
+        for name in ["isCollapsed", "setIsCollapsed:", "toggleDockCollapse",
+                     "minimizeAllWindowsWithExcept:", "hostingController"] {
+            dgLog("verify DockManager.\(name) = \(dm.instancesRespond(to: Selector(name)))")
+        }
+    }
+}
+
+// MARK: - Official top bar / dock hiding
+
+private var navBarOriginalHeight: [ObjectIdentifier: CGFloat] = [:]
+private func hideNavBar(of vc: UIViewController) {
+    guard vc.responds(to: Selector("navigationBar")),
+          let navBar = kvc(vc, "navigationBar") as? UIView else { return }
     let key = ObjectIdentifier(navBar)
     if navBarOriginalHeight[key] == nil {
         for c in navBar.constraints where c.firstAttribute == .height && c.constant > 0 {
@@ -411,196 +417,186 @@ private func hideNavBar(of vc: UIViewController) {
     }
     navBar.isHidden = true
     navBar.alpha = 0
-    for c in navBar.constraints where c.firstAttribute == .height {
-        c.constant = 0
-    }
+    for c in navBar.constraints where c.firstAttribute == .height { c.constant = 0 }
 }
-
 private func restoreNavBars() {
-    for vc in decoratedVCs(logPrefix: "restore") {
+    for vc in DockGoRegistry.shared.decoratedVCs {
         guard let navBar = kvc(vc, "navigationBar") as? UIView else { continue }
         navBar.isHidden = false
         navBar.alpha = 1
         if let h = navBarOriginalHeight[ObjectIdentifier(navBar)] {
-            for c in navBar.constraints where c.firstAttribute == .height {
-                c.constant = h
-            }
+            for c in navBar.constraints where c.firstAttribute == .height { c.constant = h }
         }
         call(vc, "updateVerticalConstraints")
     }
     navBarOriginalHeight.removeAll()
 }
 
-final class DockGoSwizzle: NSObject {
-    @objc func dockgo_updateVerticalConstraints() {
-        // After same-class exchange this selector holds the original
-        // implementation on the host class.
-        safely("swizzle original") { self.dockgo_updateVerticalConstraints() }
-        safely("swizzle hide navBar") {
-            guard DockGoSettings.shared.hideOfficial else { return }
-            let vc = unsafeBitCast(self, to: UIViewController.self)
-            hideNavBar(of: vc)
-        }
-    }
-}
-
-private var originalHideCollapsedDock: Bool?
-private var originalLaunchMaximizedSuite: Bool?
-private var originalLaunchMaximizedStandard: Bool?
+private var originalConfig: [String: Bool] = [:]
 private func appGroupDefaults() -> UserDefaults? {
     for clsName in ["LCSharedUtils", "LCUtils"] {
-        guard let cls = NSClassFromString(clsName) as? NSObject.Type else {
-            dgLog("appGroup: \(clsName) class missing"); continue
-        }
-        guard cls.responds(to: Selector("appGroupID")) else {
-            dgLog("appGroup: \(clsName).appGroupID selector missing"); continue
-        }
+        guard let cls = NSClassFromString(clsName) as? NSObject.Type,
+              cls.responds(to: Selector("appGroupID")) else { continue }
         var gid: String?
-        safely("appGroupID \(clsName)") {
-            gid = dockGoSafePerform(cls, Selector("appGroupID")) as? String
-        }
-        dgLog("appGroup: \(clsName).appGroupID -> \(gid ?? "nil")")
+        safely("appGroupID") { gid = dockGoSafePerform(cls, Selector("appGroupID")) as? String }
         if let gid, !gid.isEmpty, let suite = UserDefaults(suiteName: gid) {
+            dgLog("appGroup suite via \(clsName)")
             return suite
         }
     }
-    if let cls = NSClassFromString("NSUserDefaults") as? NSObject.Type,
-       cls.responds(to: Selector("lcSharedDefaults")) {
-        var defaults: UserDefaults?
-        safely("lcSharedDefaults") {
-            defaults = dockGoSafePerform(cls, Selector("lcSharedDefaults")) as? UserDefaults
-        }
-        if let defaults { return defaults }
-        dgLog("appGroup: lcSharedDefaults returned nil/non-defaults")
-    } else {
-        dgLog("appGroup: NSUserDefaults.lcSharedDefaults selector missing")
-    }
+    dgLog("appGroup suite not found")
     return nil
 }
-
-/// Config route: LCHideCollapsedDock (appGroup suite, AppStorage ->
-/// immediate) + LCLaunchMultitaskMaximized (suite + standard, read
-/// when a window is created). Originals recorded, restored on off.
 private func applyOfficialConfig() {
     let hide = DockGoSettings.shared.hideOfficial
-    guard let suite = appGroupDefaults() else {
-        dgLog("appGroup defaults not found, config hide skipped")
+    let suite = appGroupDefaults()
+    let targets: [(UserDefaults?, String)] = [
+        (suite, "LCHideCollapsedDock"),
+        (suite, "LCLaunchMultitaskMaximized"),
+        (UserDefaults.standard, "LCLaunchMultitaskMaximized"),
+    ]
+    for (defaults, key) in targets {
+        guard let defaults else { continue }
+        let storeKey = "\(ObjectIdentifier(defaults)).\(key)"
+        if hide {
+            if originalConfig[storeKey] == nil {
+                originalConfig[storeKey] = defaults.object(forKey: key) as? Bool ?? false
+            }
+            if !defaults.bool(forKey: key) {
+                defaults.set(true, forKey: key)
+                dgLog("config \(key)=true")
+            }
+        } else if let original = originalConfig[storeKey] {
+            defaults.set(original, forKey: key)
+            originalConfig[storeKey] = nil
+            dgLog("config \(key) restored \(original)")
+        }
+    }
+}
+private func collapseOfficialDock() {
+    guard let manager = dockManager() else {
+        dgLog("official dock: manager unavailable, config only"); return
+    }
+    safely("collapse official dock") {
+        if kvcBool(manager, "isCollapsed") == false {
+            if manager.responds(to: Selector("toggleDockCollapse")) {
+                call(manager, "toggleDockCollapse")
+                dgLog("official dock toggleDockCollapse")
+            } else if manager.responds(to: Selector("setIsCollapsed:")) {
+                dockGoSafeSetValue(manager, NSNumber(value: true), "isCollapsed" as NSString)
+                dgLog("official dock setIsCollapsed=true")
+            }
+            call(manager, "notifyDockCollapseChanged")
+        }
+        if let hosting = kvc(manager, "hostingController") as AnyObject?,
+           let view = kvc(hosting, "view") as? UIView, !view.isHidden {
+            view.isHidden = true
+            view.alpha = 0
+            dgLog("official dock hosting view hidden")
+        }
+    }
+}
+private func enforceOfficialHidden(on vc: UIViewController) {
+    safely("enforce config") { applyOfficialConfig() }
+    safely("enforce dock") { collapseOfficialDock() }
+    safely("enforce top bar") {
+        if kvcBool(vc, "isMaximized") == false,
+           vc.responds(to: Selector("setIsMaximized:")) {
+            dockGoSafeSetValue(vc, NSNumber(value: true), "isMaximized" as NSString)
+            dgLog("enforce setIsMaximized=true")
+        }
+        call(vc, "updateVerticalConstraints")
+        hideNavBar(of: vc)
+    }
+}
+private func enforceOfficialHiddenAll() {
+    safely("enforce config") { applyOfficialConfig() }
+    safely("enforce dock") { collapseOfficialDock() }
+    for vc in DockGoRegistry.shared.decoratedVCs {
+        enforceOfficialHidden(on: vc)
+    }
+}
+
+// MARK: - Launch / switch via host APIs
+
+private func launchModel(_ model: AnyObject) {
+    let name = kvcString(model, "appInfo.displayName") ?? kvcString(model, "displayName") ?? "App"
+    let bid = kvcString(model, "appInfo.bundleIdentifier") ?? kvcString(model, "bundleIdentifier")
+    // dataUUID candidates, logged so a miss is diagnosable.
+    var dataUUID = kvcString(model, "dataUUID")
+        ?? kvcString(model, "appInfo.dataUUID")
+        ?? kvcString(model, "containerFolderName")
+    if dataUUID == nil, let containers = kvc(model, "containers") as? [AnyObject],
+       let first = containers.first {
+        dataUUID = (first as? [String: Any])?["folderName"] as? String
+            ?? kvcString(first, "folderName")
+    }
+    dgLog("launch \(name) bid=\(bid ?? "nil") dataUUID=\(dataUUID ?? "nil")")
+    // Host launchMultitaskGuestApp reads selected/selectedContainer
+    // from standard defaults (LCUtils.m), then clears them.
+    if let bid { UserDefaults.standard.set(bid, forKey: "selected") }
+    if let dataUUID { UserDefaults.standard.set(dataUUID, forKey: "selectedContainer") }
+    let sel = Selector("launchMultitaskGuestApp:completionHandler:")
+    for clsName in ["LCUtils", "LCSharedUtils"] {
+        guard let cls = NSClassFromString(clsName) as? NSObject.Type else {
+            dgLog("launch: \(clsName) class missing"); continue
+        }
+        guard cls.responds(to: sel) else {
+            dgLog("launch: \(clsName).launchMultitaskGuestApp missing"); continue
+        }
+        typealias LaunchFn = @convention(c) (AnyObject, Selector, NSString,
+                                             @escaping (NSNumber?, NSError?) -> Void) -> Void
+        let fn = unsafeBitCast(cls.method(for: sel), to: LaunchFn.self)
+        safely("launch via \(clsName)") {
+            fn(cls, sel, name as NSString) { pid, error in
+                dgLog("launch completion pid=\(String(describing: pid)) error=\(String(describing: error))")
+                DispatchQueue.main.async {
+                    DockGoRegistry.shared.scanOnce(source: "launchCompletion")
+                }
+            }
+        }
+        dgLog("launch dispatched via \(clsName)")
         return
     }
-    if hide {
-        if originalHideCollapsedDock == nil {
-            originalHideCollapsedDock = suite.object(forKey: "LCHideCollapsedDock") as? Bool ?? false
-        }
-        if suite.bool(forKey: "LCHideCollapsedDock") != true {
-            suite.set(true, forKey: "LCHideCollapsedDock")
-            dgLog("config LCHideCollapsedDock=true (was \(originalHideCollapsedDock ?? false))")
-        }
-        if originalLaunchMaximizedSuite == nil {
-            originalLaunchMaximizedSuite = suite.object(forKey: "LCLaunchMultitaskMaximized") as? Bool ?? false
-        }
-        if suite.bool(forKey: "LCLaunchMultitaskMaximized") != true {
-            suite.set(true, forKey: "LCLaunchMultitaskMaximized")
-            dgLog("config suite LCLaunchMultitaskMaximized=true")
-        }
-        let standard = UserDefaults.standard
-        if originalLaunchMaximizedStandard == nil {
-            originalLaunchMaximizedStandard = standard.object(forKey: "LCLaunchMultitaskMaximized") as? Bool ?? false
-        }
-        if standard.bool(forKey: "LCLaunchMultitaskMaximized") != true {
-            standard.set(true, forKey: "LCLaunchMultitaskMaximized")
-            dgLog("config standard LCLaunchMultitaskMaximized=true")
-        }
-    } else {
-        if let original = originalHideCollapsedDock {
-            suite.set(original, forKey: "LCHideCollapsedDock")
-            originalHideCollapsedDock = nil
-            dgLog("config LCHideCollapsedDock restored \(original)")
-        }
-        if let original = originalLaunchMaximizedSuite {
-            suite.set(original, forKey: "LCLaunchMultitaskMaximized")
-            originalLaunchMaximizedSuite = nil
-            dgLog("config suite LCLaunchMultitaskMaximized restored \(original)")
-        }
-        if let original = originalLaunchMaximizedStandard {
-            UserDefaults.standard.set(original, forKey: "LCLaunchMultitaskMaximized")
-            originalLaunchMaximizedStandard = nil
-            dgLog("config standard LCLaunchMultitaskMaximized restored \(original)")
+    // Fallback: model runFromObjectiveC (older host).
+    let runSel = Selector("runFromObjectiveCWithMultitask:containerFolderName:bundleIdOverride:urlStr:forceJIT:completionHandler:")
+    guard model.responds(to: runSel) else {
+        dgLog("launch failed: no host launch API found"); return
+    }
+    typealias RunFn = @convention(c) (AnyObject, Selector, NSNumber?, NSString?,
+                                      NSString?, NSString?, NSNumber?,
+                                      @escaping (NSError?) -> Void) -> Void
+    let fn = unsafeBitCast(model.method(for: runSel), to: RunFn.self)
+    safely("launch fallback runFromObjectiveC") {
+        fn(model, runSel, NSNumber(value: true), dataUUID as NSString?, nil, nil, nil) { error in
+            dgLog("launch fallback completion error=\(String(describing: error))")
         }
     }
 }
 
-private var loggedTopSubviews = false
-private func enforceOfficialHidden() {
-    verifyHostSelectorsOnce()
-    safely("enforce config") { applyOfficialConfig() }
-    guard DockGoSettings.shared.hideOfficial else { return }
-    // Official dock: collapse via manager (memory state, no config
-    // key), only selectors verified to exist.
-    safely("enforce dock manager") {
-        guard let cls = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
-              cls.responds(to: Selector("shared")) else {
-            dgLog("enforce: MultitaskDockManager.shared missing"); return
-        }
-        var manager: AnyObject?
-        safely("dock manager shared") { manager = dockGoSafePerform(cls, Selector("shared")) }
-        guard let manager, manager is NSObject else {
-            dgLog("enforce: dock manager instance nil"); return
-        }
-        if manager.responds(to: Selector("isCollapsed")) {
-            if kvcBool(manager, "isCollapsed") == false {
-                if manager.responds(to: Selector("setIsCollapsed:")) {
-                    dockGoSafeSetValue(manager, NSNumber(value: true), "isCollapsed" as NSString)
-                    dgLog("official dock collapsed via manager")
-                } else {
-                    dgLog("enforce: setIsCollapsed: missing, cannot collapse")
-                }
-                call(manager, "notifyDockCollapseChanged")
-            }
-        } else {
-            dgLog("enforce: manager isCollapsed selector missing")
-        }
-        if manager.responds(to: Selector("hostingController")) {
-            var hosting: AnyObject?
-            safely("dock hostingController") { hosting = kvc(manager, "hostingController") as AnyObject? }
-            if let hosting, let view = kvc(hosting, "view") as? UIView, !view.isHidden {
-                view.isHidden = true
-                view.alpha = 0
-                dgLog("official dock hosting view hidden")
-            }
-        } else {
-            dgLog("enforce: manager hostingController selector missing")
-        }
-    }
-    if !loggedTopSubviews {
-        loggedTopSubviews = true
-        safely("log top subviews") {
-            for (i, win) in hostWindows().enumerated() {
-                let names = win.subviews.prefix(20).map { String(describing: type(of: $0)) }
-                dgLog("host window[\(i)] top subviews: \(names.joined(separator: ","))")
+// MARK: - Overlay window (passthrough)
+
+final class DockGoPassthroughView: UIView {
+    var hitAreas: [UIView] = []
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        for area in hitAreas where !area.isHidden && area.alpha > 0.05 {
+            let p = convert(point, to: area)
+            if area.bounds.contains(p), let hit = area.hitTest(p, with: event) {
+                return hit
             }
         }
-    }
-    // Top bar: maximize (verified setter) + host layout + direct hide.
-    safely("enforce top bars") {
-        for (i, vc) in decoratedVCs(logPrefix: "enforce").enumerated() {
-            let maximized = kvcBool(vc, "isMaximized")
-            dgLog("enforce vc[\(i)] isMaximized=\(String(describing: maximized))")
-            if maximized == false, vc.responds(to: Selector("setIsMaximized:")) {
-                dockGoSafeSetValue(vc, NSNumber(value: true), "isMaximized" as NSString)
-                dgLog("enforce vc[\(i)] set isMaximized=true")
-            }
-            call(vc, "updateVerticalConstraints")
-            hideNavBar(of: vc)
-        }
+        return nil  // passthrough to guest/host below
     }
 }
-
-// MARK: - Overlay window (touch passthrough)
 
 final class DockGoWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let hit = super.hitTest(point, with: event)
-        return hit === rootViewController?.view ? nil : hit
+        // Presented alerts/settings must receive touches.
+        if rootViewController?.presentedViewController != nil {
+            return super.hitTest(point, with: event)
+        }
+        guard let root = rootViewController?.view else { return nil }
+        return root.hitTest(point, with: event)
     }
     override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
         if motion == .motionShake, DockGoSettings.shared.shakeHide {
@@ -620,21 +616,44 @@ final class DockGoController: NSObject {
     private var bar: UIVisualEffectView!
     private var barStack: UIStackView!
     private var collapseTimer: Timer?
-    private var pollTimer: Timer?
     private var expanded = false
     private var allHidden = false
+    private var started = false
     private let settings = DockGoSettings.shared
 
     func start() {
-        dgLog("DockGo 1.0.4 controller start hideOfficial=\(settings.hideOfficial)")
+        guard !started else { dgLog("start ignored: already started"); return }
+        started = true
+        dgLog("DockGo \(dgVersion) start hideOfficial=\(settings.hideOfficial)")
+        safely("install hooks") { installAllHooks() }
         if settings.hideOfficial {
-            safely("start installSwizzle") { installSwizzle() }
-            safely("start applyOfficialConfig") { applyOfficialConfig() }
+            safely("apply config") { applyOfficialConfig() }
         }
+        DockGoRegistry.shared.onChange = { [weak self] in
+            DispatchQueue.main.async { self?.refreshBadge() }
+        }
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(sceneActivated),
+                       name: UIScene.didActivateNotification, object: nil)
+        nc.addObserver(self, selector: #selector(windowBecameVisible),
+                       name: UIWindow.didBecomeVisibleNotification, object: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             safely("setupWindow") { self.setupWindow() }
+            DockGoRegistry.shared.scanOnce(source: "start")
+            self.refreshBadge()
         }
-        dgLog("controller started hideOfficial=\(settings.hideOfficial)")
+        dgLog("controller started")
+    }
+
+    @objc private func sceneActivated() {
+        DockGoRegistry.shared.scanOnce(source: "sceneActivate")
+        refreshBadge()
+        if settings.hideOfficial { enforceOfficialHiddenAll() }
+    }
+    @objc private func windowBecameVisible(_ note: Notification) {
+        guard let win = note.object as? UIWindow, !(win is DockGoWindow) else { return }
+        DockGoRegistry.shared.scanOnce(source: "windowVisible")
+        refreshBadge()
     }
 
     private func setupWindow() {
@@ -648,19 +667,17 @@ final class DockGoController: NSObject {
         win.windowLevel = .alert + 1
         win.backgroundColor = .clear
         let root = UIViewController()
-        root.view.backgroundColor = .clear
+        let passthrough = DockGoPassthroughView()
+        passthrough.backgroundColor = .clear
+        root.view = passthrough
         win.rootViewController = root
         win.isHidden = false
         window = win
-        buildHandle(in: root.view)
-        buildBar(in: root.view)
+        buildHandle(in: passthrough)
+        buildBar(in: passthrough)
+        passthrough.hitAreas = [handle, bar]
         layoutHandle()
-        if pollTimer == nil {
-            pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                self?.poll()
-            }
-        }
-        dgLog("overlay window ready")
+        dgLog("overlay window ready (passthrough)")
     }
 
     private func glass() -> UIVisualEffectView {
@@ -679,7 +696,6 @@ final class DockGoController: NSObject {
         bg.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         bg.isUserInteractionEnabled = false
         handle.addSubview(bg)
-        handle.setTitle(settings.onRight ? "‹" : "›", for: .normal)
         handle.setTitleColor(.white, for: .normal)
         handle.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
         countLabel = UILabel()
@@ -689,11 +705,12 @@ final class DockGoController: NSObject {
         countLabel.backgroundColor = .systemBlue
         countLabel.layer.cornerRadius = 9
         countLabel.clipsToBounds = true
-        countLabel.isHidden = true  // no running app -> no badge dot
+        countLabel.isHidden = true
         handle.addSubview(countLabel)
         handle.addTarget(self, action: #selector(handleTapped), for: .touchUpInside)
-        handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handlePanned(_:))))
-        let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPressed(_:)))
+        // Long-press 0.5s drag (Switcher); settings via gear in bar.
+        let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleDragged(_:)))
+        lp.minimumPressDuration = 0.5
         handle.addGestureRecognizer(lp)
         parent.addSubview(handle)
     }
@@ -717,41 +734,24 @@ final class DockGoController: NSObject {
     }
 
     private func layoutHandle() {
-        guard let parent = window?.rootViewController?.view, handle != nil, countLabel != nil else { return }
+        guard let parent = window?.rootViewController?.view, handle != nil else { return }
         let w: CGFloat = 20, h: CGFloat = 56
         let x = settings.onRight ? parent.bounds.width - w : 0
-        let y = parent.bounds.height * CGFloat(settings.handleY) - h / 2
-        handle.frame = CGRect(x: x, y: max(60, min(y, parent.bounds.height - h - 60)), width: w, height: h)
+        let cy = parent.bounds.height * CGFloat(settings.handleYRatio)
+        let y = max(60, min(cy - h / 2, parent.bounds.height - h - 60))
+        handle.frame = CGRect(x: x, y: y, width: w, height: h)
         handle.setTitle(settings.onRight ? "‹" : "›", for: .normal)
         countLabel.frame = CGRect(x: 1, y: 2, width: 18, height: 18)
         handle.isHidden = allHidden || expanded
     }
 
-    private var pollCount = 0
-    private var pollInFlight = false
-    private func poll() {
-        guard window != nil, handle != nil, countLabel != nil, bar != nil else {
-            dgLog("poll skipped: overlay not ready"); return
-        }
-        guard !pollInFlight else { dgLog("poll skipped: previous poll in flight"); return }
-        pollInFlight = true
-        defer { pollInFlight = false }
-        pollCount += 1
-        let n = pollCount
-        // Every step logged + @try, so a crash leaves the exact
-        // step in dockgo.log.
-        dgLog("poll #\(n) begin hideOfficial=\(settings.hideOfficial)")
-        safely("poll #\(n) enforce") { enforceOfficialHidden() }
-        dgLog("poll #\(n) enforce done")
-        var apps: [RunningApp] = []
-        safely("poll #\(n) runningApps") { apps = runningApps(logPrefix: "poll #\(n)") }
-        dgLog("poll #\(n) running=\(apps.count)")
-        safely("poll #\(n) badge/layout") { [self] in
-            countLabel.text = "\(apps.count)"
-            countLabel.isHidden = !settings.showCount || apps.isEmpty
-            if window != nil, !expanded { layoutHandle() }
-        }
-        dgLog("poll #\(n) done")
+    private func refreshBadge() {
+        guard countLabel != nil else { return }
+        let count = DockGoRegistry.shared.runningApps().count
+        countLabel.text = "\(count)"
+        countLabel.isHidden = !settings.showCount || count == 0
+        if !expanded { layoutHandle() }
+        dgLog("badge running=\(count)")
     }
 
     func toggleAllHidden() {
@@ -765,27 +765,31 @@ final class DockGoController: NSObject {
 
     @objc private func handleTapped() { expand() }
 
-    @objc private func handlePanned(_ gesture: UIPanGestureRecognizer) {
+    @objc private func handleDragged(_ gesture: UILongPressGestureRecognizer) {
         guard let parent = window?.rootViewController?.view else { return }
         let point = gesture.location(in: parent)
-        if gesture.state == .changed || gesture.state == .ended {
-            settings.handleY = Double(point.y / parent.bounds.height)
-            if gesture.state == .ended {
-                // Snap to nearer edge.
-                settings.onRight = point.x > parent.bounds.width / 2
-            }
+        switch gesture.state {
+        case .began:
+            dgLog("handle drag began")
+            handle.alpha = 0.7
+        case .changed:
+            settings.handleYRatio = Double(point.y / parent.bounds.height)
             layoutHandle()
+        case .ended, .cancelled:
+            handle.alpha = 1
+            settings.onRight = point.x > parent.bounds.width / 2  // snap edge
+            settings.handleYRatio = Double(point.y / parent.bounds.height)
+            layoutHandle()
+            dgLog("handle snapped right=\(settings.onRight) ratio=\(settings.handleYRatio)")
+        default:
+            break
         }
-    }
-
-    @objc private func handleLongPressed(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
-        showSettings()
     }
 
     // MARK: Expand / collapse
 
     private func expand() {
+        DockGoRegistry.shared.scanOnce(source: "expand")
         rebuildBar()
         expanded = true
         handle.isHidden = true
@@ -795,7 +799,6 @@ final class DockGoController: NSObject {
         UIView.animate(withDuration: 0.25) { self.bar.alpha = CGFloat(self.settings.opacity) }
         scheduleCollapse()
     }
-
     private func collapse() {
         collapseTimer?.invalidate()
         expanded = false
@@ -804,7 +807,6 @@ final class DockGoController: NSObject {
             self.layoutHandle()
         }
     }
-
     private func scheduleCollapse() {
         collapseTimer?.invalidate()
         collapseTimer = Timer.scheduledTimer(withTimeInterval: settings.collapseSeconds,
@@ -812,7 +814,6 @@ final class DockGoController: NSObject {
             self?.collapse()
         }
     }
-
     private func layoutBar() {
         guard let parent = window?.rootViewController?.view else { return }
         bar.layoutIfNeeded()
@@ -848,11 +849,11 @@ final class DockGoController: NSObject {
     }
 
     private var currentApps: [RunningApp] = []
-
     private func rebuildBar() {
         barStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        safely("rebuildBar runningApps") { [self] in currentApps = runningApps(logPrefix: "rebuildBar") }
+        currentApps = DockGoRegistry.shared.runningApps()
         let inApp = currentApps.contains { $0.isVisible }
+        dgLog("rebuildBar running=\(currentApps.count) inApp=\(inApp)")
         for (i, app) in currentApps.enumerated() {
             let b = iconButton(image: app.icon, system: "app.fill",
                                action: #selector(appTapped(_:)), tag: i)
@@ -870,6 +871,8 @@ final class DockGoController: NSObject {
         home.addGestureRecognizer(UILongPressGestureRecognizer(
             target: self, action: #selector(homeLongPressed(_:))))
         barStack.addArrangedSubview(home)
+        barStack.addArrangedSubview(
+            iconButton(image: nil, system: "gearshape.fill", action: #selector(settingsTapped)))
     }
 
     // MARK: Actions
@@ -878,29 +881,56 @@ final class DockGoController: NSObject {
         guard currentApps.indices.contains(sender.tag) else { return }
         let target = currentApps[sender.tag]
         guard let targetVC = target.vc else {
-            dgLog("switch skipped: target vc gone \(target.bundleId)"); collapse(); return
+            dgLog("switch skipped: vc gone \(target.bundleId)"); collapse(); return
         }
-        for app in currentApps where app.vc !== targetVC && app.isVisible {
-            if let vc = app.vc { call(vc, "minimizeWindow") }
-        }
-        safely("switch bring to front") {
-            targetVC.view.isHidden = false
-            targetVC.view.alpha = 1
-            targetVC.view.superview?.bringSubviewToFront(targetVC.view)
+        safely("switch") {
+            if let manager = dockManager(),
+               manager.responds(to: Selector("minimizeAllWindowsWithExcept:")) {
+                typealias Fn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+                let fn = unsafeBitCast(
+                    manager.method(for: Selector("minimizeAllWindowsWithExcept:")), to: Fn.self)
+                fn(manager, Selector("minimizeAllWindowsWithExcept:"), targetVC)
+                dgLog("switch minimizeAllWindowsWithExcept")
+            } else {
+                for app in self.currentApps where app.vc !== targetVC && app.isVisible {
+                    if let vc = app.vc { call(vc, "minimizeWindow") }
+                }
+            }
+            if !call(targetVC, "maximizeWindow") {
+                targetVC.view.isHidden = false
+                targetVC.view.alpha = 1
+                targetVC.view.superview?.bringSubviewToFront(targetVC.view)
+            }
         }
         dgLog("switch to \(target.bundleId)")
         collapse()
     }
 
     @objc private func homeTapped() {
-        safely("home runningApps") { for app in runningApps(logPrefix: "home") where app.isVisible { if let vc = app.vc { call(vc, "minimizeWindow") } } }
+        safely("home") {
+            if let manager = dockManager(),
+               manager.responds(to: Selector("minimizeAllWindowsWithExcept:")) {
+                typealias Fn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+                let fn = unsafeBitCast(
+                    manager.method(for: Selector("minimizeAllWindowsWithExcept:")), to: Fn.self)
+                fn(manager, Selector("minimizeAllWindowsWithExcept:"), nil)
+            } else {
+                for app in DockGoRegistry.shared.runningApps() where app.isVisible {
+                    if let vc = app.vc { call(vc, "minimizeWindow") }
+                }
+            }
+        }
         dgLog("home: minimize all")
         collapse()
     }
 
     @objc private func homeLongPressed(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
-        safely("closeAll runningApps") { for app in runningApps(logPrefix: "closeAll") { if let vc = app.vc { call(vc, "closeWindow") } } }
+        safely("close all") {
+            for app in DockGoRegistry.shared.runningApps() {
+                if let vc = app.vc { call(vc, "closeWindow") }
+            }
+        }
         dgLog("home long press: close all")
         collapse()
     }
@@ -909,16 +939,20 @@ final class DockGoController: NSObject {
         collapseTimer?.invalidate()
         showPicker()
     }
+    @objc private func settingsTapped() {
+        collapseTimer?.invalidate()
+        showSettings()
+    }
 
-    // MARK: Picker
+    // MARK: Picker / settings
 
     private func showPicker() {
-        let models = hostModels(logPrefix: "picker")
+        let models = hostModels()
         let alert = UIAlertController(title: "打开应用", message: nil, preferredStyle: .actionSheet)
         for model in models {
-            let name = kvcString(model, "appInfo.displayName") ?? "App"
+            let name = kvcString(model, "appInfo.displayName") ?? kvcString(model, "displayName") ?? "App"
             alert.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
-                self?.launch(model)
+                launchModel(model)
                 self?.collapse()
             })
         }
@@ -928,70 +962,53 @@ final class DockGoController: NSObject {
         present(alert)
     }
 
-    private func launch(_ model: AnyObject) {
-        // LCAppModel.runFromObjectiveC(multitask:containerFolderName:
-        //   bundleIdOverride:urlStr:forceJIT:completionHandler:)
-        let sel = Selector("runFromObjectiveCWithMultitask:containerFolderName:bundleIdOverride:urlStr:forceJIT:completionHandler:")
-        guard model.responds(to: sel) else {
-            dgLog("launch selector missing on model")
-            return
-        }
-        typealias LaunchFn = @convention(c) (AnyObject, Selector, NSNumber?, NSString?,
-                                             NSString?, NSString?, NSNumber?,
-                                             @escaping (NSError?) -> Void) -> Void
-        let imp = model.method(for: sel)
-        let fn = unsafeBitCast(imp, to: LaunchFn.self)
-        fn(model, sel, NSNumber(value: true), nil, nil, nil, nil) { error in
-            dgLog("launch completion error=\(String(describing: error))")
-        }
-    }
-
-    // MARK: Settings panel
-
     private func showSettings() {
         let s = settings
         let alert = UIAlertController(title: "DockGo 设置", message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(
             title: "把手位置：\(s.onRight ? "右" : "左")（点按切换）", style: .default) { [weak self] _ in
-            s.onRight.toggle(); self?.layoutHandle()
+            s.onRight.toggle(); self?.layoutHandle(); self?.scheduleCollapse()
         })
         for sec in [3.0, 5.0, 8.0, 15.0] {
             alert.addAction(UIAlertAction(
                 title: "自动收回：\(Int(sec)) 秒\(s.collapseSeconds == sec ? " ✓" : "")",
-                style: .default) { _ in s.collapseSeconds = sec })
+                style: .default) { [weak self] _ in s.collapseSeconds = sec; self?.scheduleCollapse() })
         }
         for op in [0.6, 0.85, 1.0] {
             alert.addAction(UIAlertAction(
                 title: "透明度：\(Int(op * 100))%\(abs(s.opacity - op) < 0.01 ? " ✓" : "")",
                 style: .default) { [weak self] _ in
-                s.opacity = op; self?.layoutHandle()
+                s.opacity = op; self?.bar.alpha = CGFloat(op); self?.scheduleCollapse()
             })
         }
         alert.addAction(UIAlertAction(
-            title: "展开方向：\(s.expandUp ? "向上" : "居中")（点按切换）", style: .default) { _ in
-            s.expandUp.toggle()
+            title: "展开方向：\(s.expandUp ? "向上" : "居中")（点按切换）", style: .default) { [weak self] _ in
+            s.expandUp.toggle(); self?.scheduleCollapse()
         })
         alert.addAction(UIAlertAction(
             title: "显示运行数量：\(s.showCount ? "开" : "关")", style: .default) { [weak self] _ in
-            s.showCount.toggle(); self?.poll()
+            s.showCount.toggle(); self?.refreshBadge(); self?.scheduleCollapse()
         })
         alert.addAction(UIAlertAction(
-            title: "隐藏官方顶栏/Dock：\(s.hideOfficial ? "开" : "关")", style: .default) { _ in
+            title: "隐藏官方顶栏/Dock：\(s.hideOfficial ? "开" : "关")", style: .default) { [weak self] _ in
             s.hideOfficial.toggle()
             if s.hideOfficial {
-                safely("toggle installSwizzle") { installSwizzle() }
-                safely("toggle enforce") { enforceOfficialHidden() }
+                safely("toggle hooks") { installAllHooks() }
+                safely("toggle enforce") { enforceOfficialHiddenAll() }
             } else {
                 safely("toggle restore config") { applyOfficialConfig() }
                 safely("toggle restore navBars") { restoreNavBars() }
             }
             dgLog("hideOfficial toggled \(s.hideOfficial)")
+            self?.scheduleCollapse()
         })
         alert.addAction(UIAlertAction(
-            title: "摇一摇全隐：\(s.shakeHide ? "开" : "关")", style: .default) { _ in
-            s.shakeHide.toggle()
+            title: "摇一摇全隐：\(s.shakeHide ? "开" : "关")", style: .default) { [weak self] _ in
+            s.shakeHide.toggle(); self?.scheduleCollapse()
         })
-        alert.addAction(UIAlertAction(title: "完成", style: .cancel))
+        alert.addAction(UIAlertAction(title: "完成", style: .cancel) { [weak self] _ in
+            self?.scheduleCollapse()
+        })
         present(alert)
     }
 

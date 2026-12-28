@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <stdio.h>
+#include <mach-o/dyld.h>
+#include <string.h>
 
 extern void DockGoStart(void);
 
@@ -41,6 +43,18 @@ static void DockGoConstructor(void) {
         DockGoLog([NSString stringWithFormat:
             @"constructor bundleID=%@ schemeMatch=%d bundleIDMatch=%d",
             bundleID, schemeMatch, bundleIDMatch]);
+        // Duplicate-load self-stop (LCStrengthen lesson): two
+        // copies hooking the same methods crash LC.
+        int dockGoImages = 0;
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (name && strstr(name, "DockGo")) dockGoImages++;
+        }
+        DockGoLog([NSString stringWithFormat:@"dockgo images=%d", dockGoImages]);
+        if (dockGoImages > 1) {
+            DockGoLog(@"duplicate DockGo loaded, self-stop");
+            return;
+        }
         if (!schemeMatch && !bundleIDMatch) {
             DockGoLog(@"not LiveContainer host, skip");
             return;
