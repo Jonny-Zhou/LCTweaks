@@ -2,7 +2,7 @@ import UIKit
 import Foundation
 import ObjectiveC
 
-// DockGo 1.0.0 — LC multitask reskin plugin (UIAddOn, host process).
+// DockGo 1.0.1 — LC multitask reskin plugin (UIAddOn, host process).
 // G+F: edge handle -> expanded glass bar of running apps.
 // Official top bar + right dock hidden (fail-open: any missing
 // host class/selector leaves LC untouched).
@@ -35,7 +35,7 @@ final class DockGoSettings {
                          set { d.set(newValue, forKey: "dockgo.expandUp") } }
     var showCount: Bool { get { d.object(forKey: "dockgo.showCount") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.showCount") } }
-    var hideOfficial: Bool { get { d.object(forKey: "dockgo.hideOfficial") as? Bool ?? true }
+    var hideOfficial: Bool { get { d.object(forKey: "dockgo.hideOfficial") as? Bool ?? false }
                              set { d.set(newValue, forKey: "dockgo.hideOfficial") } }
     var shakeHide: Bool { get { d.object(forKey: "dockgo.shakeHide") as? Bool ?? true }
                           set { d.set(newValue, forKey: "dockgo.shakeHide") } }
@@ -45,9 +45,14 @@ final class DockGoSettings {
 
 // MARK: - Host reflection helpers (never linked, all gated)
 
+@_silgen_name("DockGoSafeValueForKey")
+private func dockGoSafeValueForKey(_ obj: AnyObject, _ key: NSString) -> AnyObject?
+@_silgen_name("DockGoSafePerform")
+private func dockGoSafePerform(_ obj: AnyObject, _ sel: Selector) -> AnyObject?
+
 private func kvc(_ obj: AnyObject, _ key: String) -> Any? {
     guard obj.responds(to: Selector(key)) else { return nil }
-    return obj.value(forKey: key)
+    return dockGoSafeValueForKey(obj, key as NSString)
 }
 private func kvcString(_ obj: AnyObject, _ keyPath: String) -> String? {
     var cur: AnyObject = obj
@@ -59,7 +64,7 @@ private func kvcString(_ obj: AnyObject, _ keyPath: String) -> String? {
 }
 private func call(_ obj: AnyObject, _ selectorName: String) {
     let sel = Selector(selectorName)
-    if obj.responds(to: sel) { _ = obj.perform(sel) }
+    if obj.responds(to: sel) { _ = dockGoSafePerform(obj, sel) }
 }
 
 struct RunningApp {
@@ -103,7 +108,7 @@ private func hostModels() -> [AnyObject] {
     for name in ["apps", "hiddenApps"] {
         let sel = Selector(name)
         if cls.responds(to: sel),
-           let value = cls.perform(sel)?.takeUnretainedValue() as? [AnyObject] {
+           let value = dockGoSafePerform(cls, sel) as? [AnyObject] {
             models += value
         }
     }
@@ -183,7 +188,7 @@ private func enforceOfficialHidden() {
     // Official dock: collapse + hide its hosting view.
     if let cls = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
        cls.responds(to: Selector("shared")),
-       let manager = cls.perform(Selector("shared"))?.takeUnretainedValue() as AnyObject? {
+       let manager = dockGoSafePerform(cls, Selector("shared")) {
         if (kvc(manager, "isCollapsed") as? Bool) == false,
            manager.responds(to: Selector("setIsCollapsed:")) {
             manager.setValue(true, forKey: "isCollapsed")
@@ -231,12 +236,11 @@ final class DockGoController: NSObject {
     private let settings = DockGoSettings.shared
 
     func start() {
-        installSwizzle()
+        // 1.0.1 保命: official-bar hiding off by default; no swizzle
+        // unless explicitly enabled in settings (next launch).
+        if settings.hideOfficial { installSwizzle() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.setupWindow() }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.poll()
-        }
-        dgLog("controller started")
+        dgLog("controller started hideOfficial=\(settings.hideOfficial)")
     }
 
     private func setupWindow() {
@@ -257,6 +261,11 @@ final class DockGoController: NSObject {
         buildHandle(in: root.view)
         buildBar(in: root.view)
         layoutHandle()
+        if pollTimer == nil {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.poll()
+            }
+        }
         dgLog("overlay window ready")
     }
 
@@ -313,7 +322,7 @@ final class DockGoController: NSObject {
     }
 
     private func layoutHandle() {
-        guard let parent = window?.rootViewController?.view else { return }
+        guard let parent = window?.rootViewController?.view, handle != nil, countLabel != nil else { return }
         let w: CGFloat = 26, h: CGFloat = 96
         let x = settings.onRight ? parent.bounds.width - w : 0
         let y = parent.bounds.height * CGFloat(settings.handleY) - h / 2
@@ -324,6 +333,7 @@ final class DockGoController: NSObject {
     }
 
     private func poll() {
+        guard window != nil, handle != nil, countLabel != nil, bar != nil else { return }
         enforceOfficialHidden()
         let apps = runningApps()
         countLabel.text = "\(apps.count)"

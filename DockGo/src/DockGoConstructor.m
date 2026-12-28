@@ -51,3 +51,16 @@ static void DockGoConstructor(void) {
         });
     }
 }
+
+// Fail-open KVC/perform: host interface drift must never crash LC.
+id DockGoSafeValueForKey(id obj, NSString *key) {
+    @try { return [obj valueForKey:key]; } @catch (__unused NSException *e) { return nil; }
+}
+id DockGoSafePerform(id obj, SEL sel) {
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        return [obj performSelector:sel];
+#pragma clang diagnostic pop
+    } @catch (__unused NSException *e) { return nil; }
+}
