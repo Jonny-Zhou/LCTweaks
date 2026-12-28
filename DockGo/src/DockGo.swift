@@ -2,7 +2,7 @@ import UIKit
 import Foundation
 import ObjectiveC
 
-// DockGo 1.1.1 — LC multitask reskin plugin (UIAddOn, host process).
+// DockGo 1.1.2 — LC multitask reskin plugin (UIAddOn, host process).
 // Rewrite following LCSwitcher 1.3.3 (studied 2026-12-29):
 // - Independent overlay window, passthrough hitTest: only the
 //   handle / expanded bar eat touches, everything else falls
@@ -20,7 +20,7 @@ import ObjectiveC
 //   load self-stops in the constructor.
 // G+F spec, glass base, double-tap unassigned (future cards).
 
-private let dgVersion = "1.1.1"
+private let dgVersion = "1.1.2"
 
 private let dgLogLock = NSLock()
 private var dgLogWrites = 0
@@ -569,7 +569,40 @@ private func enforceOfficialHiddenAll() {
 
 // MARK: - Launch / switch via host APIs
 
+/// Make the host window key again before a host launch. The host
+/// derives rootVC from keyWindow (see DockGoWindow.canBecomeKey);
+/// picker dismissal can leave the overlay key on older builds, so
+/// explicitly re-key the host window whose root is not ours.
+private func restoreHostKeyWindow() {
+    for scene in UIApplication.shared.connectedScenes {
+        guard let ws = scene as? UIWindowScene else { continue }
+        let keyRoot = ws.keyWindow?.rootViewController
+        dgLog("launch keyWindow root=\(keyRoot.map { String(describing: type(of: $0)) } ?? "nil")")
+        if let key = ws.keyWindow, !(key is DockGoWindow) { return }
+        // Prefer a normal-level host window (SwiftUI hosting root).
+        let host = ws.windows.first {
+            !($0 is DockGoWindow) && $0.windowLevel == .normal && !$0.isHidden
+        } ?? ws.windows.first { !($0 is DockGoWindow) && !$0.isHidden }
+        if let host {
+            host.makeKey()
+            dgLog("launch host window re-keyed root=\(host.rootViewController.map { String(describing: type(of: $0)) } ?? "nil")")
+            return
+        }
+    }
+    dgLog("launch: no host window to re-key")
+}
+
 private func launchModel(_ model: AnyObject) {
+    // Picker actionSheet is still dismissing when this is called;
+    // wait for dismissal, then re-key host window, then launch so
+    // host rootVC = SwiftUI hosting controller, not overlay root.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+        safely("launch restore key") { restoreHostKeyWindow() }
+        launchModelNow(model)
+    }
+}
+
+private func launchModelNow(_ model: AnyObject) {
     let name = kvcString(model, "appInfo.displayName") ?? kvcString(model, "displayName") ?? "App"
     let bid = kvcString(model, "appInfo.bundleIdentifier") ?? kvcString(model, "bundleIdentifier")
     // dataUUID candidates, logged so a miss is diagnosable.
@@ -640,6 +673,14 @@ final class DockGoPassthroughView: UIView {
 }
 
 final class DockGoWindow: UIWindow {
+    // 1.1.2: NEVER become key. Host launchMultitaskGuestApp picks
+    // rootVC = connectedScenes.anyObject.keyWindow.rootViewController
+    // (LCUtils.m). If the overlay (plain UIViewController root) is
+    // key when ＋ launches, DecoratedAppSceneViewController gets the
+    // overlay root as parent while its view belongs under the SwiftUI
+    // hosting controller -> UIKit parent-VC mismatch exception.
+    override var canBecomeKey: Bool { false }
+    override var canBecomeFirstResponder: Bool { false }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         // Presented alerts/settings must receive touches.
         if rootViewController?.presentedViewController != nil {
