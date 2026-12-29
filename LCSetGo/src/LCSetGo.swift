@@ -477,9 +477,10 @@
 import UIKit
 import Combine
 import LocalAuthentication
+import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.21.0"
+    static let version = "1.22.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2030,7 +2031,8 @@ enum LCSetGoHiddenApps {
 // MARK: - Capsule on the App page
 
 final class LCSetGoCapsuleController: NSObject,
-    UIGestureRecognizerDelegate {
+    UIGestureRecognizerDelegate,
+    PHPickerViewControllerDelegate {
     static let shared = LCSetGoCapsuleController()
 
     private var capsule: UIView?
@@ -2072,6 +2074,16 @@ final class LCSetGoCapsuleController: NSObject,
     private var relockTapCount = 0
     private var relockLastTapAt = Date.distantPast
     private var relockUnavailableLogged = false
+    // 1.22.0 App-page wallpaper (Jonny): long-press
+    // the gear -> 设置壁纸 / 恢复默认壁纸 (disabled
+    // until one is set). Image persists in
+    // Documents/LCSetGo/wallpaper.jpg; applied as
+    // the grid collection's backgroundView (fixed,
+    // behind cells, never blocks taps/scroll).
+    private var wallpaperImage: UIImage?
+    private var wallpaperCacheLoaded = false
+    private var wallpaperApplied = false
+    private var wallpaperMenuHas: Bool?
 
     func start() {
         guard !started else { return }
@@ -2242,6 +2254,7 @@ final class LCSetGoCapsuleController: NSObject,
                 .hasSuffix("LCAppListViewController")
         else { return }
         gearInBar = swapHelpForGear(in: vc, why: why)
+        applyWallpaper(in: vc)
         syncCapsule()
     }
 
@@ -2264,6 +2277,7 @@ final class LCSetGoCapsuleController: NSObject,
             return false
         }
         if last.accessibilityLabel == "LCSetGo 设置" {
+            syncGearMenu(last)
             logGearPlacement("in bar (already) why=\(why)")
             return true
         }
@@ -2286,6 +2300,10 @@ final class LCSetGoCapsuleController: NSObject,
                 [weak self] _ in self?.openPanel()
             })
         gear.accessibilityLabel = "LCSetGo 设置"
+        // 1.22.0: tap opens the panel (primaryAction),
+        // long-press shows the wallpaper menu.
+        gear.menu = makeWallpaperMenu()
+        wallpaperMenuHas = hasWallpaper
         items[items.count - 1] = gear
         appList.navigationItem.leftBarButtonItems = items
         logGearPlacement(
@@ -2888,6 +2906,7 @@ final class LCSetGoCapsuleController: NSObject,
         // 1.12.0 tick backstop for toolbar rebuilds
         // the hooks don't cover (installing spinner).
         gearInBar = swapHelpForGear(in: appList, why: "tick")
+        applyWallpaper(in: appList)
         decorateAppGrid(in: appList)
         // Fallback capsule lives in the navigation view.
         if hostView !== navView || capsule?.superview !== navView {
@@ -3076,6 +3095,9 @@ final class LCSetGoCapsuleController: NSObject,
         button.accessibilityLabel = "LCSetGo 设置"
         button.addAction(UIAction { [weak self] _ in self?.openPanel() },
                          for: .primaryActionTriggered)
+        // 1.22.0: long-press wallpaper menu, same as
+        // the in-bar gear (tap still opens panel).
+        button.menu = makeWallpaperMenu()
         button.translatesAutoresizingMaskIntoConstraints = false
         blur.contentView.addSubview(button)
         NSLayoutConstraint.activate([
@@ -3085,6 +3107,214 @@ final class LCSetGoCapsuleController: NSObject,
             button.trailingAnchor.constraint(equalTo: blur.contentView.trailingAnchor),
         ])
         return blur
+    }
+
+    // MARK: App-page wallpaper (1.22.0)
+
+    private var wallpaperURL: URL? {
+        FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first?
+            .appending(path: "LCSetGo/wallpaper.jpg")
+    }
+
+    private var hasWallpaper: Bool {
+        guard let url = wallpaperURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    private func loadWallpaperImage() -> UIImage? {
+        if wallpaperCacheLoaded { return wallpaperImage }
+        wallpaperCacheLoaded = true
+        guard hasWallpaper, let url = wallpaperURL else {
+            wallpaperImage = nil
+            return nil
+        }
+        wallpaperImage = UIImage(contentsOfFile: url.path)
+        if wallpaperImage == nil {
+            lcSetGoLog("wallpaper decode failed, stock background")
+        } else {
+            lcSetGoLog("wallpaper loaded")
+        }
+        return wallpaperImage
+    }
+
+    private func findAppCollection(
+        in appList: UIViewController
+    ) -> UICollectionView? {
+        func find(_ view: UIView) -> UICollectionView? {
+            if let collection = view as? UICollectionView {
+                return collection
+            }
+            for sub in view.subviews {
+                if let found = find(sub) { return found }
+            }
+            return nil
+        }
+        guard appList.isViewLoaded else { return nil }
+        return find(appList.view)
+    }
+
+    /// Upstream: LCAppGrid.collection fills the page,
+    /// backgroundColor .systemBackground, no
+    /// backgroundView. Ours goes in backgroundView:
+    /// fixed behind cells, user interaction off, so
+    /// taps/scroll/drag are untouched. No wallpaper
+    /// (or any miss) restores stock exactly.
+    private func applyWallpaper(in appList: UIViewController) {
+        guard let collection = findAppCollection(in: appList)
+        else { return }
+        let tag = 9103
+        if let image = loadWallpaperImage() {
+            if let current = collection.backgroundView
+                    as? UIImageView,
+               current.tag == tag, current.image === image {
+                return
+            }
+            let view = UIImageView(image: image)
+            view.tag = tag
+            view.contentMode = .scaleAspectFill
+            view.clipsToBounds = true
+            view.isUserInteractionEnabled = false
+            collection.backgroundView = view
+            collection.backgroundColor = .clear
+            if !wallpaperApplied {
+                wallpaperApplied = true
+                lcSetGoLog("wallpaper applied")
+            }
+        } else if collection.backgroundView?.tag == tag {
+            collection.backgroundView = nil
+            collection.backgroundColor = .systemBackground
+            wallpaperApplied = false
+            lcSetGoLog("wallpaper removed, stock background")
+        }
+    }
+
+    private func makeWallpaperMenu() -> UIMenu {
+        let set = UIAction(
+            title: "设置壁纸",
+            image: UIImage(systemName: "photo")) {
+            [weak self] _ in self?.presentWallpaperPicker()
+        }
+        var restoreAttrs: UIMenuElement.Attributes = []
+        if !hasWallpaper { restoreAttrs.insert(.disabled) }
+        let restore = UIAction(
+            title: "恢复默认壁纸",
+            image: UIImage(systemName: "arrow.uturn.backward"),
+            attributes: restoreAttrs) {
+            [weak self] _ in self?.restoreWallpaper()
+        }
+        return UIMenu(children: [set, restore])
+    }
+
+    /// Rebuild the gear menu only when the
+    /// has-wallpaper state flips (restore greyed
+    /// until a wallpaper is set).
+    private func syncGearMenu(_ gear: UIBarButtonItem) {
+        guard wallpaperMenuHas != hasWallpaper else { return }
+        gear.menu = makeWallpaperMenu()
+        wallpaperMenuHas = hasWallpaper
+    }
+
+    private func refreshWallpaperMenus() {
+        wallpaperMenuHas = nil
+        if let capsule {
+            func findButton(_ view: UIView) -> UIButton? {
+                if let button = view as? UIButton { return button }
+                for sub in view.subviews {
+                    if let found = findButton(sub) { return found }
+                }
+                return nil
+            }
+            findButton(capsule)?.menu = makeWallpaperMenu()
+        }
+        refresh()
+    }
+
+    private func presentWallpaperPicker() {
+        guard let appList = findAppListViewController(),
+              appList.presentedViewController == nil else {
+            lcSetGoLog("wallpaper picker skipped: page busy")
+            return
+        }
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        appList.present(picker, animated: true)
+        lcSetGoLog("wallpaper picker opened")
+    }
+
+    func picker(
+        _ picker: PHPickerViewController,
+        didFinishPicking results: [PHPickerResult]
+    ) {
+        picker.dismiss(animated: true)
+        guard let provider = results.first?.itemProvider,
+              provider.canLoadObject(ofClass: UIImage.self)
+        else { return }
+        provider.loadObject(ofClass: UIImage.self) {
+            [weak self] object, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let image = object as? UIImage {
+                    self.saveWallpaper(image)
+                } else {
+                    lcSetGoLog("wallpaper pick load failed: "
+                        + "\(error?.localizedDescription ?? "nil")")
+                }
+            }
+        }
+    }
+
+    private func saveWallpaper(_ image: UIImage) {
+        guard let url = wallpaperURL else { return }
+        // Cap the long edge; full-res photos only
+        // slow the background decode on launch.
+        let maxEdge: CGFloat = 1800
+        let size = image.size
+        let scale = min(1, maxEdge / max(size.width, size.height))
+        let target = CGSize(
+            width: (size.width * scale).rounded(),
+            height: (size.height * scale).rounded())
+        let resized = UIGraphicsImageRenderer(size: target)
+            .image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+        guard let data = resized.jpegData(compressionQuality: 0.88)
+        else {
+            lcSetGoLog("wallpaper encode failed")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            lcSetGoLog("wallpaper save failed: "
+                + "\(error.localizedDescription)")
+            return
+        }
+        wallpaperImage = resized
+        wallpaperCacheLoaded = true
+        lcSetGoLog("wallpaper saved bytes=\(data.count)")
+        refreshWallpaperMenus()
+    }
+
+    private func restoreWallpaper() {
+        guard let url = wallpaperURL, hasWallpaper else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            lcSetGoLog("wallpaper restore failed: "
+                + "\(error.localizedDescription)")
+            return
+        }
+        wallpaperImage = nil
+        wallpaperCacheLoaded = true
+        lcSetGoLog("wallpaper restored to default")
+        refreshWallpaperMenus()
     }
 
     private func openPanel(
