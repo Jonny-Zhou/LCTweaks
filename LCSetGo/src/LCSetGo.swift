@@ -261,6 +261,15 @@ enum LCSetGoInfo {
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
     static let dylibURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/LCSetGo.dylib")!
+    // 1.14.1: github.com raw redirect is a different
+    // CDN cache key than raw/.../main/... and is not
+    // fetched in normal use, so it serves fresh when
+    // the API is rate-limited (403) and the raw main
+    // key is still inside its 5-minute cache.
+    static let githubVersionJSONURL = URL(string:
+        "https://github.com/Jonny-Zhou/LCTweaks/raw/refs/heads/main/LCSetGo/version.json")!
+    static let githubDylibURL = URL(string:
+        "https://github.com/Jonny-Zhou/LCTweaks/raw/refs/heads/main/LCSetGo/LCSetGo.dylib")!
 }
 
 func lcSetGoLog(_ message: String) {
@@ -897,6 +906,7 @@ final class LCSetGoCapsuleController: NSObject {
             do {
                 let (data, route) = try await LCSetGoPanelViewController.fetch(
                     api: LCSetGoInfo.apiVersionJSONURL,
+                    github: LCSetGoInfo.githubVersionJSONURL,
                     raw: LCSetGoInfo.versionJSONURL)
                 guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let remote = object["version"] as? String else {
@@ -2711,31 +2721,40 @@ final class LCSetGoPanelViewController: UIViewController {
         noCacheRequest(url, timeout: 30)
     }
 
-    /// API first, raw fallback. Returns data + which route
-    /// served it ("api" / "raw") for the log.
-    static func fetch(api: URL, raw: URL) async throws -> (Data, String) {
-        do {
+    /// API first, github.com raw redirect second, raw
+    /// main last. Returns data + which route served it
+    /// ("api" / "github" / "raw") for the log. The raw
+    /// CDN ignores query strings (verified 1.14.1:
+    /// unique t= still HIT the 5-minute cache), so
+    /// the redirect route is what saves an API-403
+    /// check from falsely reporting 已是最新.
+    static func fetch(
+        api: URL, github: URL, raw: URL
+    ) async throws -> (Data, String) {
+        func attempt(
+            _ request: URLRequest, route: String
+        ) async throws -> (Data, String) {
             let (data, response) = try await Self.updateSession.data(
-                for: apiRequest(api))
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            guard status == 200, !data.isEmpty else {
-                throw NSError(domain: "LCSetGo", code: status,
-                              userInfo: [NSLocalizedDescriptionKey:
-                                            "GitHub API 返回 \(status)"])
-            }
-            return (data, "api")
-        } catch {
-            lcSetGoLog("api fetch failed (\(error.localizedDescription)), fallback raw")
-            let (data, response) = try await Self.updateSession.data(
-                for: freshRequest(raw))
+                for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             guard status == 200, !data.isEmpty else {
                 throw NSError(domain: "LCSetGo", code: status,
                               userInfo: [NSLocalizedDescriptionKey:
                                             "服务器返回 \(status)"])
             }
-            return (data, "raw")
+            return (data, route)
         }
+        do {
+            return try await attempt(apiRequest(api), route: "api")
+        } catch {
+            lcSetGoLog("api fetch failed (\(error.localizedDescription)), fallback github")
+        }
+        do {
+            return try await attempt(freshRequest(github), route: "github")
+        } catch {
+            lcSetGoLog("github fetch failed (\(error.localizedDescription)), fallback raw")
+        }
+        return try await attempt(freshRequest(raw), route: "raw")
     }
 
     /// Capsule in the 检查更新 style (same height,
@@ -2830,6 +2849,7 @@ final class LCSetGoPanelViewController: UIViewController {
             do {
                 let (data, route) = try await Self.fetch(
                     api: LCSetGoInfo.apiVersionJSONURL,
+                    github: LCSetGoInfo.githubVersionJSONURL,
                     raw: LCSetGoInfo.versionJSONURL)
                 guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let remote = object["version"] as? String else {
@@ -2870,6 +2890,7 @@ final class LCSetGoPanelViewController: UIViewController {
             do {
                 var (data, route) = try await Self.fetch(
                     api: LCSetGoInfo.apiDylibURL,
+                    github: LCSetGoInfo.githubDylibURL,
                     raw: LCSetGoInfo.dylibURL)
                 // Stale-package guard: the target version string
                 // is baked into the dylib; if the raw CDN handed
@@ -2879,8 +2900,8 @@ final class LCSetGoPanelViewController: UIViewController {
                     blob.count > 10_000
                         && blob.range(of: Data(target.utf8)) != nil
                 }
-                if !looksLikeTarget(data), route == "raw" {
-                    lcSetGoLog("download via raw looks stale (no \(target)), retry api")
+                if !looksLikeTarget(data), route != "api" {
+                    lcSetGoLog("download via \(route) looks stale (no \(target)), retry api")
                     let (retry, retryResponse) = try await Self.updateSession.data(
                         for: Self.apiRequest(LCSetGoInfo.apiDylibURL))
                     let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? -1
