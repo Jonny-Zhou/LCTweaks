@@ -1,3 +1,16 @@
+// LCSetGo 1.10.0 — 隐藏LC快捷栏Dock reopened
+// (Jonny), new route: hook the two MultitaskDock-
+// Manager entry points the host itself calls from
+// ObjC (addRunningApp:appUUID:view: /
+// removeRunningApp:), capture the manager from
+// those calls, and drive the host's own original
+// hideDock/showDock. No runtime class enumeration,
+// no perform on the manager, no Mirror (1.6.0
+// crash). Internal Swift calls to showDock bypass
+// the ObjC IMP, so hiding is re-asserted after
+// every add. LC's native 隐藏折叠Dock key is not
+// touched (Jonny: native behavior, no interference).
+//
 // LCSetGo 1.9.3 — panel wording (Jonny): product
 // copy always writes the full name 窗口控制按钮
 // (红绿灯 is only how we talk about it); both notes
@@ -84,6 +97,9 @@
 //      (virtual or native) open/front, hide after
 //      5s, clock tap reveals; red closes,
 //      yellow/green placeholders (Jonny: 待定）.
+//   4. 隐藏LC快捷栏Dock (1.10.0, Jonny reopened):
+//      own switch, host's own hideDock/showDock
+//      driven from add/remove hooks.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
@@ -93,7 +109,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.9.3"
+    static let version = "1.10.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -442,6 +458,8 @@ final class LCSetGoCapsuleController: NSObject {
         lcSetGoLog("start step dockcleanup done")
         LCSetGoTrafficLights.install()
         lcSetGoLog("start step traffic done")
+        LCSetGoQuickDock.install()
+        lcSetGoLog("start step quickdock done")
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -877,6 +895,236 @@ enum LCSetGoDockCleanup {
         standard.removeObject(forKey: hasSavedKey)
         standard.removeObject(forKey: "LCSetGoHideDock")
         standard.removeObject(forKey: "lcTabBarMinimizeOnScroll")
+    }
+}
+
+// MARK: - 隐藏LC快捷栏Dock (1.10.0)
+//
+// Reopened by Jonny after the 1.6.0 crash, on a
+// different route. Upstream facts (MultitaskDock-
+// View.swift, verified against source):
+//   - MultitaskDockManager is an @objc class;
+//     showDock / hideDock / showDockFromHidden /
+//     toggleDockVisibility / addRunningApp:appUUID:
+//     view: / removeRunningApp: are @objc methods.
+//   - The host calls addRunningApp / removeRunning-
+//     App from ObjC (DecoratedAppSceneViewController
+//     init / app exit, LCUtils native-window open),
+//     so those two hooks really fire.
+//   - showDock is called from Swift inside the
+//     manager (addRunningAppWithInfo); Swift-internal
+//     calls go to the Swift entry point and bypass
+//     the ObjC IMP, so hooking showDock alone would
+//     NOT stop the dock appearing. The show hooks
+//     below only catch ObjC-dispatch callers.
+//   - hideDock guards isVisible, then animates the
+//     hosting view to alpha 0 and clears isVisible;
+//     showDock guards !isVisible and animates back.
+//     Both are the host's own show/hide, reused
+//     verbatim via their original IMPs.
+//
+// So: capture the manager instance from the add/
+// remove hooks (never touch `shared` ourselves —
+// its init force-unwraps the key window), mirror
+// the running-app UUID set from the same hooks
+// (host dedups adds and removeAlls removes, the
+// set mirrors that), and drive original hideDock /
+// showDock. Add while the switch is on re-asserts
+// hide after the host's own async show (add ->
+// main.async append+showDock -> main.async show;
+// a double main.async lands after both).
+//
+// Fail closed: class or any method missing -> no
+// hook at all, LC runs as stock. Switch off ->
+// every hook is a pure pass-through. LC's native
+// LCHideCollapsedDock is never read or written.
+enum LCSetGoQuickDock {
+    /// Own switch, standard defaults. Default off.
+    static let defaultsKey = "LCSetGoHideQuickDock"
+
+    static var hideEnabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var installed = false
+    private static weak var manager: NSObject?
+    private static var runningUUIDs = Set<String>()
+    private static var originalAddIMP: IMP?
+    private static var originalRemoveIMP: IMP?
+    private static var originalShowIMP: IMP?
+    private static var originalHideIMP: IMP?
+    private static var originalShowFromHiddenIMP: IMP?
+    private static var originalToggleVisibilityIMP: IMP?
+
+    private static let addSel = Selector(("addRunningApp:appUUID:view:"))
+    private static let removeSel = Selector(("removeRunningApp:"))
+    private static let showSel = Selector(("showDock"))
+    private static let hideSel = Selector(("hideDock"))
+    private static let showFromHiddenSel = Selector(("showDockFromHidden"))
+    private static let toggleVisibilitySel = Selector(("toggleDockVisibility"))
+
+    static func install() {
+        guard !installed else { return }
+        // All-or-nothing: verify the class and every
+        // method before replacing any implementation.
+        guard let cls = NSClassFromString("MultitaskDockManager"),
+              let addMethod = class_getInstanceMethod(cls, addSel),
+              let removeMethod = class_getInstanceMethod(cls, removeSel),
+              let showMethod = class_getInstanceMethod(cls, showSel),
+              let hideMethod = class_getInstanceMethod(cls, hideSel),
+              let showFromHiddenMethod = class_getInstanceMethod(cls, showFromHiddenSel),
+              let toggleMethod = class_getInstanceMethod(cls, toggleVisibilitySel)
+        else {
+            lcSetGoLog("quick dock hook skipped: host class/method not found")
+            return
+        }
+        originalAddIMP = method_getImplementation(addMethod)
+        originalRemoveIMP = method_getImplementation(removeMethod)
+        originalShowIMP = method_getImplementation(showMethod)
+        originalHideIMP = method_getImplementation(hideMethod)
+        originalShowFromHiddenIMP = method_getImplementation(showFromHiddenMethod)
+        originalToggleVisibilityIMP = method_getImplementation(toggleMethod)
+
+        let addBlock: @convention(block) (NSObject, NSString, NSString, UIView?) -> Void = { dock, name, uuid, view in
+            LCSetGoQuickDock.manager = dock
+            LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
+            LCSetGoQuickDock.callOriginalAdd(dock, name: name, uuid: uuid, view: view)
+            if LCSetGoQuickDock.hideEnabled {
+                LCSetGoQuickDock.reassertHide(dock, why: "add")
+            }
+        }
+        method_setImplementation(addMethod, imp_implementationWithBlock(addBlock))
+
+        let removeBlock: @convention(block) (NSObject, NSString) -> Void = { dock, uuid in
+            LCSetGoQuickDock.manager = dock
+            LCSetGoQuickDock.runningUUIDs.remove(uuid as String)
+            LCSetGoQuickDock.callOriginalRemove(dock, uuid: uuid)
+            if LCSetGoQuickDock.hideEnabled,
+               !LCSetGoQuickDock.runningUUIDs.isEmpty {
+                LCSetGoQuickDock.reassertHide(dock, why: "remove")
+            }
+        }
+        method_setImplementation(removeMethod, imp_implementationWithBlock(removeBlock))
+
+        // ObjC-dispatch callers only (Swift-internal
+        // calls bypass these); swallow revival while
+        // the switch is on.
+        let showBlock: @convention(block) (NSObject) -> Void = { dock in
+            LCSetGoQuickDock.manager = dock
+            guard !LCSetGoQuickDock.hideEnabled else {
+                lcSetGoLog("quick dock showDock suppressed")
+                return
+            }
+            LCSetGoQuickDock.callOriginalShow(dock)
+        }
+        method_setImplementation(showMethod, imp_implementationWithBlock(showBlock))
+
+        let showFromHiddenBlock: @convention(block) (NSObject) -> Void = { dock in
+            LCSetGoQuickDock.manager = dock
+            guard !LCSetGoQuickDock.hideEnabled else {
+                lcSetGoLog("quick dock showDockFromHidden suppressed")
+                return
+            }
+            LCSetGoQuickDock.callOriginalShowFromHidden(dock)
+        }
+        method_setImplementation(
+            showFromHiddenMethod, imp_implementationWithBlock(showFromHiddenBlock))
+
+        let toggleBlock: @convention(block) (NSObject) -> Void = { dock in
+            LCSetGoQuickDock.manager = dock
+            guard !LCSetGoQuickDock.hideEnabled else {
+                lcSetGoLog("quick dock toggleDockVisibility suppressed")
+                return
+            }
+            LCSetGoQuickDock.callOriginalToggleVisibility(dock)
+        }
+        method_setImplementation(toggleMethod, imp_implementationWithBlock(toggleBlock))
+
+        installed = true
+        lcSetGoLog("quick dock hook installed hide=\(hideEnabled)")
+    }
+
+    /// The host's show path is two main-queue hops
+    /// (append, then show); land after both, then
+    /// run the host's own hideDock. hideDock's
+    /// isVisible guard makes a redundant call a
+    /// no-op.
+    private static func reassertHide(_ dock: NSObject, why: String) {
+        DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard hideEnabled else { return }
+                lcSetGoLog("quick dock hide reassert why=\(why) running=\(runningUUIDs.count)")
+                callOriginalHide(dock)
+            }
+        }
+    }
+
+    /// Switch flipped in the panel: hide or restore
+    /// right away, plus one delayed re-assert to
+    /// cover a show/hide animation still in flight
+    /// (both originals guard on isVisible, so the
+    /// retry is a no-op when already settled).
+    static func switchFlipped() {
+        guard installed, let dock = manager else {
+            lcSetGoLog("quick dock switch=\(hideEnabled) manager not captured yet, applies on next app open")
+            return
+        }
+        guard !runningUUIDs.isEmpty else {
+            lcSetGoLog("quick dock switch=\(hideEnabled) no running apps, nothing to \(hideEnabled ? "hide" : "restore")")
+            return
+        }
+        lcSetGoLog("quick dock switch=\(hideEnabled) running=\(runningUUIDs.count)")
+        if hideEnabled {
+            callOriginalHide(dock)
+        } else {
+            callOriginalShow(dock)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak dock] in
+            guard let dock, !runningUUIDs.isEmpty else { return }
+            if hideEnabled {
+                callOriginalHide(dock)
+            } else {
+                callOriginalShow(dock)
+            }
+        }
+    }
+
+    private static func callOriginalAdd(
+        _ dock: NSObject, name: NSString, uuid: NSString, view: UIView?
+    ) {
+        guard let originalAddIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector, NSString, NSString, UIView?) -> Void
+        unsafeBitCast(originalAddIMP, to: Fn.self)(dock, addSel, name, uuid, view)
+    }
+
+    private static func callOriginalRemove(_ dock: NSObject, uuid: NSString) {
+        guard let originalRemoveIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector, NSString) -> Void
+        unsafeBitCast(originalRemoveIMP, to: Fn.self)(dock, removeSel, uuid)
+    }
+
+    private static func callOriginalShow(_ dock: NSObject) {
+        guard let originalShowIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector) -> Void
+        unsafeBitCast(originalShowIMP, to: Fn.self)(dock, showSel)
+    }
+
+    private static func callOriginalHide(_ dock: NSObject) {
+        guard let originalHideIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector) -> Void
+        unsafeBitCast(originalHideIMP, to: Fn.self)(dock, hideSel)
+    }
+
+    private static func callOriginalShowFromHidden(_ dock: NSObject) {
+        guard let originalShowFromHiddenIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector) -> Void
+        unsafeBitCast(originalShowFromHiddenIMP, to: Fn.self)(dock, showFromHiddenSel)
+    }
+
+    private static func callOriginalToggleVisibility(_ dock: NSObject) {
+        guard let originalToggleVisibilityIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector) -> Void
+        unsafeBitCast(originalToggleVisibilityIMP, to: Fn.self)(dock, toggleVisibilitySel)
     }
 }
 
@@ -1825,10 +2073,37 @@ final class LCSetGoPanelViewController: UIViewController {
         globalNote.textColor = .tertiaryLabel
         globalNote.numberOfLines = 0
 
+        // 1.10.0: 隐藏LC快捷栏Dock own switch
+        // (Jonny reopened it), below the global row.
+        let quickDockLabel = UILabel()
+        quickDockLabel.text = "隐藏LC快捷栏Dock"
+        quickDockLabel.font = .systemFont(ofSize: 16)
+        let quickDockSwitch = UISwitch()
+        quickDockSwitch.isOn = LCSetGoQuickDock.hideEnabled
+        quickDockSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoQuickDock.defaultsKey)
+            lcSetGoLog("hide quick dock switch=\(toggle.isOn)")
+            LCSetGoQuickDock.switchFlipped()
+        }, for: .valueChanged)
+        let quickDockRow = UIStackView(
+            arrangedSubviews: [quickDockLabel, quickDockSwitch])
+        quickDockRow.axis = .horizontal
+        quickDockRow.alignment = .center
+        quickDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let quickDockNote = UILabel()
+        quickDockNote.text = "多任务打开应用时隐藏快捷栏，关掉后恢复。"
+        quickDockNote.font = .systemFont(ofSize: 12)
+        quickDockNote.textColor = .tertiaryLabel
+        quickDockNote.numberOfLines = 0
+
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
             controlsRow, controlsNote,
             globalRow, globalNote,
+            quickDockRow, quickDockNote,
         ])
         stack.axis = .vertical
         stack.spacing = 14
@@ -1838,6 +2113,8 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(6, after: controlsRow)
         stack.setCustomSpacing(18, after: controlsNote)
         stack.setCustomSpacing(6, after: globalRow)
+        stack.setCustomSpacing(18, after: globalNote)
+        stack.setCustomSpacing(6, after: quickDockRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
