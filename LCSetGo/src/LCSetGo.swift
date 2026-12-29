@@ -1,3 +1,21 @@
+// LCSetGo 1.13.0 — panel four adjustments (Jonny):
+//   1. Auto update check never popped: the 6-hour
+//      throttle swallowed every same-evening
+//      release (first successful check set the
+//      timestamp, later launches all skipped).
+//      Now it checks once per launch, re-arms on
+//      foreground return after 10 minutes, and
+//      logs why a found update is not presented.
+//   2. Opening the panel always runs an update
+//      check (no throttle): newer = button becomes
+//      更新到 x.x.x (tap installs), else 已是最新.
+//   3. The four options' note lines are removed;
+//      no notes from now on (Jonny).
+//   4. Four options in a two-column grid of rounded
+//      cards: name on top, switch below; the
+//      非多任务 card carries the 安装 / 已安装 /
+//      卸载 capsules below its name.
+//
 // LCSetGo 1.12.1 — scroll hide/show removed
 // (Jonny: 齿轮进左上胶囊后用不到了). The old
 // top-right capsule is only the fail-closed
@@ -194,7 +212,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.12.1"
+    static let version = "1.13.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -554,15 +572,20 @@ final class LCSetGoCapsuleController: NSObject {
     private weak var appListVC: UIViewController?
     private var timer: Timer?
     private var started = false
-    // 1.11.0 auto update check (Jonny): throttled to
-    // once per 6 hours; a found update waits here
-    // until the App page is frontmost to pop the
-    // alert, and 稍后 suppresses that version for
-    // the rest of this launch.
+    // 1.11.0 auto update check (Jonny); 1.13.0: the
+    // 6-hour throttle meant a same-evening release
+    // never popped (Jonny: 仍没有自动检查更新和
+    // 更新弹窗) — now once per launch, re-armed on
+    // foreground return after 10 minutes. A found
+    // update waits here until the App page is
+    // frontmost to pop the alert, and 稍后
+    // suppresses that version for this launch.
     private var autoCheckInFlight = false
-    private var autoCheckAttempted = false
+    private var autoCheckDoneThisLaunch = false
+    private var autoCheckNextAllowed = Date.distantPast
     private var pendingUpdate: (version: String, notes: String)?
     private var dismissedUpdateVersion: String?
+    private var lastPendingBlockLog = ""
     // 1.12.0: gear lives in the top-left nav capsule
     // replacing 「？」; gearInBar true hides the old
     // top-right capsule. False (not found / SideStore
@@ -590,7 +613,7 @@ final class LCSetGoCapsuleController: NSObject {
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(tabChanged),
+            self, selector: #selector(appBecameActive),
             name: UIApplication.didBecomeActiveNotification, object: nil)
         // Lightweight watchdog: the App page VC appears after
         // SwiftUI builds the tab view; poll until attached, then
@@ -602,6 +625,20 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     @objc private func tabChanged() {
+        DispatchQueue.main.async { [weak self] in self?.refresh() }
+    }
+
+    /// 1.13.0: returning to the foreground re-arms
+    /// the auto check when the last successful one
+    /// is over 10 minutes old, so a release that
+    /// lands while LC sits in the background still
+    /// pops on return.
+    @objc private func appBecameActive() {
+        let last = UserDefaults.standard.double(
+            forKey: "LCSetGoLastAutoUpdateCheck")
+        if Date().timeIntervalSince1970 - last >= 10 * 60 {
+            autoCheckDoneThisLaunch = false
+        }
         DispatchQueue.main.async { [weak self] in self?.refresh() }
     }
 
@@ -804,21 +841,18 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     /// 1.11.0 (Jonny): auto-check on launch / entering
-    /// the App page, at most once per 6 hours so
-    /// GitHub is not hammered. Silent when up to
-    /// date or on failure (failure retries next
-    /// launch; the timestamp only moves on success).
+    /// the App page. 1.13.0: no 6-hour throttle (it
+    /// swallowed same-evening releases) — once per
+    /// launch, re-armed on foreground return after
+    /// 10 minutes; failure retries after 2 minutes
+    /// instead of waiting for the next launch.
+    /// Silent when up to date.
     private func maybeAutoCheckUpdate() {
-        guard !autoCheckInFlight, !autoCheckAttempted,
-              pendingUpdate == nil else { return }
-        let key = "LCSetGoLastAutoUpdateCheck"
-        let last = UserDefaults.standard.double(forKey: key)
-        guard Date().timeIntervalSince1970 - last >= 6 * 3600 else {
-            autoCheckAttempted = true
-            return
-        }
+        guard !autoCheckInFlight, !autoCheckDoneThisLaunch,
+              pendingUpdate == nil,
+              Date() >= autoCheckNextAllowed else { return }
         autoCheckInFlight = true
-        autoCheckAttempted = true
+        lcSetGoLog("auto update check starting")
         Task { @MainActor in
             defer { autoCheckInFlight = false }
             do {
@@ -828,20 +862,27 @@ final class LCSetGoCapsuleController: NSObject {
                 guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let remote = object["version"] as? String else {
                     lcSetGoLog("auto update check parse failed")
+                    autoCheckNextAllowed = Date().addingTimeInterval(120)
                     return
                 }
+                autoCheckDoneThisLaunch = true
                 UserDefaults.standard.set(
-                    Date().timeIntervalSince1970, forKey: key)
+                    Date().timeIntervalSince1970,
+                    forKey: "LCSetGoLastAutoUpdateCheck")
                 let notes = object["notes"] as? String ?? ""
                 lcSetGoLog("auto update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
                 if LCSetGoPanelViewController.isVersion(
-                    remote, newerThan: LCSetGoInfo.version),
-                   remote != dismissedUpdateVersion {
-                    pendingUpdate = (remote, notes)
-                    presentPendingUpdateIfNeeded()
+                    remote, newerThan: LCSetGoInfo.version) {
+                    if remote == dismissedUpdateVersion {
+                        lcSetGoLog("auto update prompt suppressed (dismissed) version=\(remote)")
+                    } else {
+                        pendingUpdate = (remote, notes)
+                        presentPendingUpdateIfNeeded()
+                    }
                 }
             } catch {
                 lcSetGoLog("auto update check failed: \(error.localizedDescription)")
+                autoCheckNextAllowed = Date().addingTimeInterval(120)
             }
         }
     }
@@ -858,13 +899,29 @@ final class LCSetGoCapsuleController: NSObject {
         let frontmost = gearInBar || (capsule.map {
                 !$0.isHidden && $0.alpha > 0.5
             } ?? false)
-        guard let pending = pendingUpdate,
-              selectedTab() == "apps",
-              let appList = appListVC,
+        guard let pending = pendingUpdate else { return }
+        let tab = selectedTab()
+        let appList = appListVC
+        guard tab == "apps",
+              let appList,
               appList.isViewLoaded, appList.view.window != nil,
               appList.presentedViewController == nil,
               frontmost
-        else { return }
+        else {
+            // 1.13.0 diagnostics: why the found update
+            // is not popping yet (transition log only).
+            let reason = "tab=\(tab ?? "nil") "
+                + "appList=\(appList != nil) "
+                + "inWindow=\(appList?.view.window != nil) "
+                + "presented=\(appList?.presentedViewController != nil) "
+                + "frontmost=\(frontmost)"
+            if reason != lastPendingBlockLog {
+                lastPendingBlockLog = reason
+                lcSetGoLog("auto update prompt waiting version=\(pending.version) \(reason)")
+            }
+            return
+        }
+        lastPendingBlockLog = ""
         pendingUpdate = nil
         var message = "版本 \(pending.version)"
         if !pending.notes.isEmpty {
@@ -2350,6 +2407,9 @@ final class LCSetGoPanelViewController: UIViewController {
     /// alert's 安装更新; installs as soon as the
     /// panel appears.
     var pendingAutoInstall: (version: String, notes: String)?
+    /// 1.13.0 (Jonny): opening the panel always runs
+    /// one update check, no throttle.
+    private var didPanelAutoCheck = false
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -2359,6 +2419,9 @@ final class LCSetGoPanelViewController: UIViewController {
             latestNotes = pending.notes
             hasUpdate = true
             performUpdate()
+        } else if !didPanelAutoCheck {
+            didPanelAutoCheck = true
+            checkForUpdate(installIfNewer: false)
         }
     }
 
@@ -2399,12 +2462,50 @@ final class LCSetGoPanelViewController: UIViewController {
         versionRow.alignment = .center
         versionRow.spacing = 12
 
-        // 1.1.0 first setting: 隐藏窗口栏. State lives in
-        // standard defaults under vaeann's key; flipping it
-        // re-runs the host layout on every open guest window.
-        let hideBarLabel = UILabel()
-        hideBarLabel.text = "隐藏窗口栏"
-        hideBarLabel.font = .systemFont(ofSize: 16)
+        // 1.13.0 (Jonny): four options, two-column
+        // grid of rounded cards, name on top and the
+        // control below; no note lines from now on.
+        // Order: 隐藏窗口栏 / 隐藏快捷栏 /
+        // 窗口控制按钮 / 窗口控制按钮（非多任务）.
+        func makeCard(title: String, control: UIView) -> UIView {
+            let card = UIView()
+            card.backgroundColor = .secondarySystemGroupedBackground
+            card.layer.cornerRadius = 16
+            card.layer.cornerCurve = .continuous
+            card.layer.borderWidth = 1
+            card.layer.borderColor =
+                UIColor.separator.withAlphaComponent(0.5).cgColor
+            let label = UILabel()
+            label.text = title
+            label.font = .systemFont(ofSize: 16)
+            label.numberOfLines = 2
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.8
+            let inner = UIStackView(
+                arrangedSubviews: [label, control])
+            inner.axis = .vertical
+            inner.alignment = .leading
+            inner.spacing = 12
+            inner.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(inner)
+            NSLayoutConstraint.activate([
+                inner.topAnchor.constraint(
+                    equalTo: card.topAnchor, constant: 14),
+                inner.leadingAnchor.constraint(
+                    equalTo: card.leadingAnchor, constant: 14),
+                inner.trailingAnchor.constraint(
+                    lessThanOrEqualTo: card.trailingAnchor,
+                    constant: -14),
+                inner.bottomAnchor.constraint(
+                    equalTo: card.bottomAnchor, constant: -14),
+            ])
+            return card
+        }
+
+        // 1.1.0 first setting: 隐藏窗口栏. State lives
+        // in standard defaults under vaeann's key;
+        // flipping it re-runs the host layout on
+        // every open guest window.
         let hideBarSwitch = UISwitch()
         hideBarSwitch.isOn = LCSetGoWindowBar.hideEnabled
         hideBarSwitch.addAction(UIAction { action in
@@ -2414,24 +2515,9 @@ final class LCSetGoPanelViewController: UIViewController {
             lcSetGoLog("hide window bar switch=\(toggle.isOn)")
             LCSetGoWindowBar.refreshOpenWindows()
         }, for: .valueChanged)
-        let hideBarRow = UIStackView(arrangedSubviews: [hideBarLabel, hideBarSwitch])
-        hideBarRow.axis = .horizontal
-        hideBarRow.alignment = .center
-        hideBarLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let hideBarNote = UILabel()
-        hideBarNote.text = "打开应用时隐藏窗口栏（左上角名称与右上角按钮）"
-        hideBarNote.font = .systemFont(ofSize: 12)
-        hideBarNote.textColor = .tertiaryLabel
-        hideBarNote.numberOfLines = 0
 
         // 1.10.0: 隐藏快捷栏 own switch (Jonny
-        // reopened it); 1.11.0 renamed from
-        // 隐藏LC快捷栏Dock and moved to second
-        // place, below 隐藏窗口栏.
-        let quickDockLabel = UILabel()
-        quickDockLabel.text = "隐藏快捷栏"
-        quickDockLabel.font = .systemFont(ofSize: 16)
+        // reopened it); 1.11.0 renamed and second.
         let quickDockSwitch = UISwitch()
         quickDockSwitch.isOn = LCSetGoQuickDock.hideEnabled
         quickDockSwitch.addAction(UIAction { action in
@@ -2441,23 +2527,8 @@ final class LCSetGoPanelViewController: UIViewController {
             lcSetGoLog("hide quick dock switch=\(toggle.isOn)")
             LCSetGoQuickDock.switchFlipped()
         }, for: .valueChanged)
-        let quickDockRow = UIStackView(
-            arrangedSubviews: [quickDockLabel, quickDockSwitch])
-        quickDockRow.axis = .horizontal
-        quickDockRow.alignment = .center
-        quickDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let quickDockNote = UILabel()
-        quickDockNote.text = "多任务打开应用时隐藏快捷栏，关掉后恢复。"
-        quickDockNote.font = .systemFont(ofSize: 12)
-        quickDockNote.textColor = .tertiaryLabel
-        quickDockNote.numberOfLines = 0
-
-        // 1.8.0: 窗口控制按钮 own switch, third since 1.11.0,
-        // unbound from it (Jonny).
-        let controlsLabel = UILabel()
-        controlsLabel.text = "窗口控制按钮"
-        controlsLabel.font = .systemFont(ofSize: 16)
+        // 1.8.0: 窗口控制按钮 own switch, third.
         let controlsSwitch = UISwitch()
         controlsSwitch.isOn = LCSetGoTrafficLights.enabled
         controlsSwitch.addAction(UIAction { action in
@@ -2467,25 +2538,11 @@ final class LCSetGoPanelViewController: UIViewController {
             lcSetGoLog("window controls switch=\(toggle.isOn)")
             LCSetGoTrafficLights.switchFlipped()
         }, for: .valueChanged)
-        let controlsRow = UIStackView(
-            arrangedSubviews: [controlsLabel, controlsSwitch])
-        controlsRow.axis = .horizontal
-        controlsRow.alignment = .center
-        controlsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let controlsNote = UILabel()
-        controlsNote.text = "左上角显示窗口控制按钮，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
-        controlsNote.font = .systemFont(ofSize: 12)
-        controlsNote.textColor = .tertiaryLabel
-        controlsNote.numberOfLines = 0
 
         // 1.9.0: global copy install. 1.9.2 (Jonny):
-        // titled 窗口控制按钮（非多任务）; 安装 (blue) /
-        // 已安装 (green) / 卸载 (red) are capsules in
-        // the same style as 检查更新.
-        let globalLabel = UILabel()
-        globalLabel.text = "窗口控制按钮（非多任务）"
-        globalLabel.font = .systemFont(ofSize: 16)
+        // 安装 (blue) / 已安装 (green) / 卸载 (red)
+        // capsules in the 检查更新 style, below the
+        // card name since 1.13.0.
         globalInstallButton.addAction(UIAction { [weak self] _ in
             self?.globalCopyTapped(uninstall: false)
         }, for: .primaryActionTriggered)
@@ -2499,37 +2556,29 @@ final class LCSetGoPanelViewController: UIViewController {
         globalButtons.axis = .horizontal
         globalButtons.alignment = .center
         globalButtons.spacing = 8
-        let globalRow = UIStackView(
-            arrangedSubviews: [globalLabel, globalButtons])
-        globalRow.axis = .horizontal
-        globalRow.alignment = .center
-        globalRow.spacing = 12
-        globalLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let globalNote = UILabel()
-        globalNote.text = "非多任务打开应用，左上角显示窗口控制按钮；需开上面的窗口控制按钮。"
-        globalNote.font = .systemFont(ofSize: 12)
-        globalNote.textColor = .tertiaryLabel
-        globalNote.numberOfLines = 0
+        func makeRow(_ left: UIView, _ right: UIView) -> UIStackView {
+            let row = UIStackView(arrangedSubviews: [left, right])
+            row.axis = .horizontal
+            row.alignment = .fill
+            row.distribution = .fillEqually
+            row.spacing = 12
+            return row
+        }
+        let gridRow1 = makeRow(
+            makeCard(title: "隐藏窗口栏", control: hideBarSwitch),
+            makeCard(title: "隐藏快捷栏", control: quickDockSwitch))
+        let gridRow2 = makeRow(
+            makeCard(title: "窗口控制按钮", control: controlsSwitch),
+            makeCard(title: "窗口控制按钮（非多任务）",
+                     control: globalButtons))
 
-        // 1.11.0 order (Jonny): 隐藏窗口栏 / 隐藏快捷栏 /
-        // 窗口控制按钮 / 窗口控制按钮（非多任务）.
         let stack = UIStackView(arrangedSubviews: [
-            versionRow, hideBarRow, hideBarNote,
-            quickDockRow, quickDockNote,
-            controlsRow, controlsNote,
-            globalRow, globalNote,
+            versionRow, gridRow1, gridRow2,
         ])
         stack.axis = .vertical
-        stack.spacing = 14
+        stack.spacing = 12
         stack.setCustomSpacing(24, after: versionRow)
-        stack.setCustomSpacing(6, after: hideBarRow)
-        stack.setCustomSpacing(18, after: hideBarNote)
-        stack.setCustomSpacing(6, after: quickDockRow)
-        stack.setCustomSpacing(18, after: quickDockNote)
-        stack.setCustomSpacing(6, after: controlsRow)
-        stack.setCustomSpacing(18, after: controlsNote)
-        stack.setCustomSpacing(6, after: globalRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -2679,7 +2728,10 @@ final class LCSetGoPanelViewController: UIViewController {
         checkButton.configuration = config
     }
 
-    private func checkForUpdate() {
+    /// installIfNewer: manual tap installs directly
+    /// (1.11.0); the panel-open auto check (1.13.0)
+    /// only turns the button into the update entry.
+    private func checkForUpdate(installIfNewer: Bool = true) {
         setBusy(true, title: "检查中…")
         Task { @MainActor in
             do {
@@ -2697,12 +2749,18 @@ final class LCSetGoPanelViewController: UIViewController {
                 lcSetGoLog("update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
                 // 1.11.0 (Jonny): a tap on 检查更新 with a
                 // newer version installs directly; the
-                // button carries 更新中… state.
+                // button carries 更新中… state. 1.13.0:
+                // panel-open check leaves 更新到 x.x.x
+                // on the button; tapping it installs.
                 if hasUpdate {
-                    performUpdate()
-                    return
+                    if installIfNewer {
+                        performUpdate()
+                        return
+                    }
+                    setButtonTitle("更新到 \(remote)")
+                } else {
+                    setButtonTitle("已是最新")
                 }
-                setButtonTitle("已是最新")
             } catch {
                 hasUpdate = false
                 setButtonTitle("检查失败，重试")
