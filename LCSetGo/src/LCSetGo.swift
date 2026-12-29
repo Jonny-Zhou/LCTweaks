@@ -16,7 +16,10 @@
 // ALREADY unlocked (locked taps reset it), so the
 // unlock sequence can never re-hide right after
 // FaceID. Any miss fails closed: no recognizer,
-// stock behavior, log says why.
+// stock behavior, log says why. Same version:
+// 已安装/卸载 capsules pinned to a real UISwitch's
+// intrinsicContentSize (iOS 27 switch is bigger
+// than the classic 51x31 hardcode).
 //
 // LCSetGo 1.17.1 — 已安装/卸载 capsules same
 // size as a UISwitch (Jonny: 应该跟开关大小
@@ -3241,16 +3244,27 @@ final class LCSetGoPanelViewController: UIViewController {
         globalButtons.alignment = .center
         globalButtons.spacing = 8
         // 1.17.1 (Jonny): capsules same size as
-        // the switches (UISwitch intrinsic 51x31),
-        // equal width/height, aligned with the
-        // other cards' switches.
+        // the switches, equal width/height, aligned
+        // with the other cards' switches. 1.18.0:
+        // 51x31 was the classic UISwitch intrinsic;
+        // iOS 27 switches render bigger (screenshot:
+        // capsules taller than the switch), so
+        // measure a real switch and pin to that.
+        let switchSize = UISwitch().intrinsicContentSize
+        let capsuleWidth = switchSize.width > 0
+            ? switchSize.width : 51
+        let capsuleHeight = switchSize.height > 0
+            ? switchSize.height : 31
+        lcSetGoLog("panel capsule size "
+            + "\(capsuleWidth)x\(capsuleHeight) "
+            + "(switch intrinsic \(switchSize))")
         for button in [globalInstallButton,
                        globalUninstallButton] {
             NSLayoutConstraint.activate([
                 button.widthAnchor.constraint(
-                    equalToConstant: 51),
+                    equalToConstant: capsuleWidth),
                 button.heightAnchor.constraint(
-                    equalToConstant: 31),
+                    equalToConstant: capsuleHeight),
             ])
         }
 
