@@ -1,5 +1,9 @@
-// LCSetGo 1.18.0 — re-hide hidden apps (Jonny:
-// 显示隐藏app后，再连点5下「共11个app」隐藏).
+// LCSetGo 1.18.1 — hidden apps toggle (Jonny:
+// 空白处连点3下，锁定显示、已显示隐藏):
+// blank-area triple-tap unlocks when locked
+// (FaceID, upstream authenticateUser equivalent)
+// and re-hides when unlocked; footer triple-tap
+// unlock stays stock.
 // Upstream: footer label (LCAppGridLabel) triple-
 // tap -> unlockHiddenApps() -> FaceID ->
 // SharedModel.isHiddenAppUnlocked = true; nothing
@@ -347,9 +351,10 @@
 // upstream; class/method/property lookups are all runtime
 // checked and fail closed to the original implementation.
 import UIKit
+import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.18.0"
+    static let version = "1.18.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -844,15 +849,79 @@ enum LCSetGoHiddenApps {
     }
 
     @discardableResult
-    static func relock() -> Bool {
+    static func setUnlocked(_ value: Bool) -> Bool {
         typealias SetFn = @convention(swift) (Bool, AnyObject) -> Void
         guard let model = sharedModel(),
               let setSym = hostFunction(
                   containing: "11SharedModelC19isHiddenAppUnlocked",
                   suffix: "Sbvs")
         else { return false }
-        unsafeBitCast(setSym, to: SetFn.self)(false, model)
-        return isUnlocked == false
+        unsafeBitCast(setSym, to: SetFn.self)(value, model)
+        return isUnlocked == value
+    }
+
+    @discardableResult
+    static func relock() -> Bool { setUnlocked(false) }
+
+    private static var unlockInFlight = false
+
+    /// Blank-area unlock (1.18.1): equivalent of
+    /// upstream LCUtils.authenticateUser() — the
+    /// controller's unlockHiddenApps() is Swift-
+    /// only, so replicate its exact policy:
+    /// deviceOwnerAuthentication, same localized
+    /// reason, passcodeNotSet counts as success,
+    /// user/app cancel is silent failure. Success
+    /// flips isHiddenAppUnlocked, host refreshes.
+    static func unlock() {
+        guard isUnlocked == false, !unlockInFlight else {
+            return
+        }
+        unlockInFlight = true
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(
+                .deviceOwnerAuthentication, error: &error)
+        else {
+            unlockInFlight = false
+            if let error = error, error.code
+                    == LAError.passcodeNotSet.rawValue {
+                lcSetGoLog("hidden unlock: no passcode, "
+                    + "showing (upstream parity)")
+                setUnlocked(true)
+            } else {
+                lcSetGoLog("hidden unlock unavailable: "
+                    + "\(error?.localizedDescription ?? "?")")
+            }
+            return
+        }
+        var reason = Bundle.main.localizedString(
+            forKey: "lc.utils.requireAuthentication",
+            value: nil, table: nil)
+        if reason == "lc.utils.requireAuthentication" {
+            reason = "验证以显示隐藏 App"
+        }
+        context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: reason
+        ) { success, evaluationError in
+            DispatchQueue.main.async {
+                unlockInFlight = false
+                if success {
+                    let ok = setUnlocked(true)
+                    lcSetGoLog("hidden apps unlocked "
+                        + "(blank 3 taps) ok=\(ok)")
+                } else if let laError
+                        = evaluationError as? LAError,
+                        laError.code == .userCancel
+                            || laError.code == .appCancel {
+                    lcSetGoLog("hidden unlock cancelled")
+                } else {
+                    lcSetGoLog("hidden unlock failed: "
+                        + "\(evaluationError?.localizedDescription ?? "?")")
+                }
+            }
+        }
     }
 }
 
@@ -1247,14 +1316,27 @@ final class LCSetGoCapsuleController: NSObject,
         attachRelockTap(to: collection)
     }
 
-    // MARK: Re-hide hidden apps (1.18.0)
+    // MARK: Re-hide hidden apps (1.18.0, 3 taps 1.18.1)
     //
-    // Five taps on the 「共 N 个 App」 footer while
-    // hidden apps are shown flips
-    // isHiddenAppUnlocked back to false; the host
-    // refreshes the grid itself. Taps while locked
-    // reset the counter, so the unlock sequence
-    // (upstream triple-tap + FaceID) never counts.
+    // Three taps on blank App-page area toggles:
+    // locked -> FaceID unlock (upstream
+    // authenticateUser equivalent), unlocked ->
+    // re-hide. Footer triple-tap while unlocked
+    // also re-hides; while locked it stays the
+    // stock unlock, untouched.
+    // Blank = upstream's own background判定
+    // (LCAppGrid gesture delegate): touch view is
+    // not LCAppGridLabel and no item at the point,
+    // so icon taps never count and the footer is
+    // only counted by its own recognizer, never
+    // twice. Scroll drags fail the tap recognizer
+    // (and we never recognize simultaneously with
+    // a pan). Footer taps while locked reset the
+    // counter, so the stock unlock sequence never
+    // counts toward re-hide; blank unlock taps
+    // are consumed by the unlock itself (counter
+    // resets at 3, FaceID async), so showing can
+    // never immediately re-hide.
 
     private func attachRelockTap(to collection: UICollectionView) {
         guard LCSetGoHiddenApps.isUnlocked != nil else {
@@ -1274,7 +1356,7 @@ final class LCSetGoCapsuleController: NSObject,
             } ?? false
             guard !already else { continue }
             let tap = UITapGestureRecognizer(
-                target: self, action: #selector(relockTapFired))
+                target: self, action: #selector(relockTapFired(_:)))
             tap.name = "LCSetGoRelockTap"
             tap.numberOfTapsRequired = 1
             tap.cancelsTouchesInView = false
@@ -1283,10 +1365,64 @@ final class LCSetGoCapsuleController: NSObject,
             footer.addGestureRecognizer(tap)
             lcSetGoLog("hidden relock tap attached to footer")
         }
+        // Blank-area triple-tap (1.18.1): one
+        // single-tap recognizer on the collection
+        // (it fills the App page), blank判定 in
+        // shouldReceive below, fail-closed.
+        let blankAttached = collection.gestureRecognizers?
+            .contains { $0.name == "LCSetGoRelockBlankTap" }
+            ?? false
+        if !blankAttached {
+            let tap = UITapGestureRecognizer(
+                target: self, action: #selector(relockTapFired(_:)))
+            tap.name = "LCSetGoRelockBlankTap"
+            tap.numberOfTapsRequired = 1
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
+            collection.addGestureRecognizer(tap)
+            lcSetGoLog("hidden relock blank tap attached")
+        }
     }
 
-    @objc private func relockTapFired() {
-        guard LCSetGoHiddenApps.isUnlocked == true else {
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        guard gestureRecognizer.name
+                == "LCSetGoRelockBlankTap" else {
+            return true
+        }
+        // Blank only, upstream判定: not the footer
+        // label (its own recognizer counts it) and
+        // no cell under the touch (icon taps and
+        // skeleton slots never count). Anything
+        // unrecognized fails closed.
+        guard let collection = gestureRecognizer.view
+                as? UICollectionView,
+              let touchView = touch.view,
+              !NSStringFromClass(type(of: touchView))
+                .hasSuffix("LCAppGridLabel")
+        else { return false }
+        return collection.indexPathForItem(
+            at: touch.location(in: collection)) == nil
+    }
+
+    @objc private func relockTapFired(
+        _ sender: UITapGestureRecognizer
+    ) {
+        guard let unlocked
+                = LCSetGoHiddenApps.isUnlocked else {
+            relockTapCount = 0
+            return
+        }
+        let blank = sender.name
+            == "LCSetGoRelockBlankTap"
+        // Footer while locked: stock triple-tap
+        // unlocks, we only reset — never a second
+        // FaceID from us. Blank taps count in both
+        // states (toggle), footer taps count only
+        // while unlocked (re-hide).
+        guard blank || unlocked else {
             relockTapCount = 0
             return
         }
@@ -1296,13 +1432,21 @@ final class LCSetGoCapsuleController: NSObject,
         }
         relockTapCount += 1
         relockLastTapAt = now
-        lcSetGoLog("hidden relock tap \(relockTapCount)/5")
-        guard relockTapCount >= 5 else { return }
+        lcSetGoLog("hidden toggle tap "
+            + "\(relockTapCount)/3 "
+            + "state=\(unlocked ? "unlocked" : "locked") "
+            + "src=\(blank ? "blank" : "footer")")
+        guard relockTapCount >= 3 else { return }
         relockTapCount = 0
-        if LCSetGoHiddenApps.relock() {
-            lcSetGoLog("hidden apps re-hidden (5 taps)")
+        if unlocked {
+            if LCSetGoHiddenApps.relock() {
+                lcSetGoLog("hidden apps re-hidden (3 taps)")
+            } else {
+                lcSetGoLog("hidden relock failed: "
+                    + "setter missing")
+            }
         } else {
-            lcSetGoLog("hidden relock failed: setter missing")
+            LCSetGoHiddenApps.unlock()
         }
     }
 
@@ -1311,9 +1455,19 @@ final class LCSetGoCapsuleController: NSObject,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool {
         // Coexist with the host footer's own
-        // triple-tap unlock recognizer.
-        gestureRecognizer.name == "LCSetGoRelockTap"
+        // triple-tap unlock recognizer and its
+        // background tap/hold, but never with a
+        // pan: scrolling must not count as taps.
+        let ours = gestureRecognizer.name
+                == "LCSetGoRelockTap"
+            || gestureRecognizer.name
+                == "LCSetGoRelockBlankTap"
             || other.name == "LCSetGoRelockTap"
+            || other.name == "LCSetGoRelockBlankTap"
+        guard ours else { return false }
+        return !(gestureRecognizer
+                    is UIPanGestureRecognizer)
+            && !(other is UIPanGestureRecognizer)
     }
 
     /// Version by display name, scanned from the
