@@ -1,3 +1,23 @@
+// LCSetGo 1.14.0 — yellow/green like ZC (Jonny:
+// 改成一样): red close, yellow minimize, green
+// maximize/restore. Upstream proof: the window
+// bar's own three buttons call closeWindow /
+// minimizeWindow / maximizeWindow on
+// DecoratedAppSceneViewController (all ObjC
+// methods; maximize toggles isMaximized), so a
+// virtual window's yellow/green call the host's
+// originals, same as red already did. Native
+// windows and classic guests have no window to
+// minimize/maximize (native = own full-screen
+// scene, no host minimize entry, hiding its
+// window would strand it — dock restore scans
+// virtual views only; classic = guest took over
+// the host process, cannot stay alive behind the
+// host UI, and red already returns to LC), so
+// yellow/green stay placeholders there — tapping
+// only restarts the 5s. Fail closed throughout:
+// selector missing = log + no action.
+//
 // LCSetGo 1.13.0 — panel four adjustments (Jonny):
 //   1. Auto update check never popped: the 6-hour
 //      throttle swallowed every same-evening
@@ -212,7 +232,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.13.0"
+    static let version = "1.14.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -518,6 +538,13 @@ final class LCSetGoGuestLights {
                 if index == 0 {
                     leaveToHost()
                 } else {
+                    // Classic guest: no window to
+                    // minimize/maximize (1.14.0) — the
+                    // guest took over the host process,
+                    // so it cannot stay alive behind
+                    // the host UI; red already returns
+                    // to LC. Placeholder: restart 5s.
+                    lcSetGoGuestLog("lights dot=\(index) classic placeholder, no action")
                     reveal()
                 }
             }
@@ -1609,9 +1636,10 @@ enum LCSetGoQuickDock {
 // always in its open form (no closed mini-dot state —
 // "打开app，显示在左上角，5秒隐藏，点击左上角时间
 // 出现"), red closes the guest window via the host's
-// closeWindow, yellow/green are placeholders with no
-// action yet (待定 — tapping one only restarts the 5s
-// so red stays reachable). Since 1.8.0 it has its own
+// closeWindow; since 1.14.0 yellow/green call the
+// host's minimizeWindow/maximizeWindow on virtual
+// windows (ZC semantics), placeholders only on
+// native/classic (no window there). Since 1.8.0 it has its own
 // 窗口控制按钮 switch (default off), unbound from
 // 隐藏窗口栏: on = every window carries the lights,
 // including native-window guests (no Decorated shell:
@@ -1663,7 +1691,7 @@ final class LCSetGoTrafficCapsule: UIView {
             UIColor(red: 1.000, green: 0.790, blue: 0.000, alpha: 1),
             UIColor(red: 0.000, green: 0.794, blue: 0.281, alpha: 1),
         ]
-        let labels = ["关闭", "黄色（待定）", "绿色（待定）"]
+        let labels = ["关闭", "最小化", "最大化"]
         for index in 0..<3 {
             let dot = UIButton(type: .custom)
             dot.tag = index
@@ -2279,10 +2307,41 @@ enum LCSetGoTrafficLights {
             }
             lcSetGoLog("traffic lights red close window=\(vc.title ?? "?")")
             _ = vc.perform(sel)
+        case 1, 2:
+            // Yellow/green like ZC (1.14.0): minimize /
+            // maximize-restore, the host window bar's
+            // own actions on the Decorated shell.
+            if isNativeWindow(vc) {
+                // Native: own full-screen scene, no
+                // window to minimize/maximize and no
+                // host entry for either; hiding its
+                // window would strand it (dock restore
+                // scans virtual views only). Placeholder:
+                // restart the 5s only.
+                lcSetGoLog("traffic lights dot=\(index) native placeholder, no action")
+                reveal(vc, why: "placeholder")
+                return
+            }
+            let sel = Selector((index == 1
+                ? "minimizeWindow" : "maximizeWindow"))
+            guard vc.responds(to: sel) else {
+                lcSetGoLog("traffic lights dot=\(index): \(sel) not found")
+                reveal(vc, why: "placeholder")
+                return
+            }
+            if index == 1,
+               let capsule = states[ObjectIdentifier(vc)]?.capsule {
+                capsule.isHidden = true
+                capsule.alpha = 0
+            }
+            lcSetGoLog("traffic lights dot=\(index) \(index == 1 ? "minimize" : "maximize") window=\(vc.title ?? "?")")
+            _ = vc.perform(sel)
+            if index == 2 {
+                // Maximize toggles; keep the lights up
+                // for the 5s so green can toggle back.
+                reveal(vc, why: "maximize")
+            }
         default:
-            // Yellow/green: placeholders, no action yet
-            // (Jonny: 待定). Restart the 5s only.
-            lcSetGoLog("traffic lights dot=\(index) placeholder, no action")
             reveal(vc, why: "placeholder")
         }
     }
