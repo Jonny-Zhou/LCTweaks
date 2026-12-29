@@ -1,3 +1,23 @@
+// LCSetGo 1.18.0 — re-hide hidden apps (Jonny:
+// 显示隐藏app后，再连点5下「共11个app」隐藏).
+// Upstream: footer label (LCAppGridLabel) triple-
+// tap -> unlockHiddenApps() -> FaceID ->
+// SharedModel.isHiddenAppUnlocked = true; nothing
+// ever sets it back, only a restart (fresh model,
+// default false). SharedModel is Swift-only, so
+// flip it via the host symbol table, the route
+// SourceBox already proved for apps/hiddenApps:
+// DataManager.shared.model + the Bool accessors
+// (…19isHiddenAppUnlockedSbvg/Sbvs, suffix pinned
+// so the @Published projected value can't match).
+// @Published setter publishes, host update() sees
+// unlocked flip and refreshes the grid itself.
+// Our tap counter only counts taps made while
+// ALREADY unlocked (locked taps reset it), so the
+// unlock sequence can never re-hide right after
+// FaceID. Any miss fails closed: no recognizer,
+// stock behavior, log says why.
+//
 // LCSetGo 1.17.1 — 已安装/卸载 capsules same
 // size as a UISwitch (Jonny: 应该跟开关大小
 // 一样): each capsule pinned to the switch's
@@ -326,7 +346,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.17.1"
+    static let version = "1.18.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -713,9 +733,130 @@ enum LCSetGoGridDecor {
     }
 }
 
+// MARK: - Re-hide hidden apps (1.18.0)
+//
+// SharedModel.isHiddenAppUnlocked via the host
+// framework's symbol table (SourceBox route):
+// mangled names found by substring + exact suffix,
+// never guessed whole. Bool accessors pinned by
+// the Sbvg/Sbvs suffix.
+enum LCSetGoHiddenApps {
+    private static var hostSymbolNames: [String]?
+    private static let hostSymbolLock = NSLock()
+
+    private static func hostSymbols() -> [String]? {
+        hostSymbolLock.lock()
+        defer { hostSymbolLock.unlock() }
+        if let hostSymbolNames { return hostSymbolNames }
+        let path = Bundle.main.bundleURL
+            .appending(path: "Frameworks/LiveContainerSwiftUI.framework/LiveContainerSwiftUI")
+        guard let data = try? Data(contentsOf: path), data.count > 64 else { return nil }
+        func u32be(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian }
+        }
+        func u32le(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian }
+        }
+        var slice = 0
+        if u32be(0) == 0xCAFEBABE {
+            guard let count = u32be(4), count < 16 else { return nil }
+            var found: Int?
+            for i in 0..<Int(count) {
+                let entry = 8 + i * 20
+                if u32be(entry) == 0x0100000C, let offset = u32be(entry + 8) {
+                    found = Int(offset)
+                    break
+                }
+            }
+            guard let found else { return nil }
+            slice = found
+        }
+        guard u32le(slice) == 0xFEEDFACF, let ncmds = u32le(slice + 16), ncmds < 256 else { return nil }
+        var command = slice + 32
+        var symtab: (symoff: Int, nsyms: Int, stroff: Int, strsize: Int)?
+        for _ in 0..<Int(ncmds) {
+            guard let cmd = u32le(command), let cmdsize = u32le(command + 4),
+                  cmdsize >= 8, command + Int(cmdsize) <= data.count else { return nil }
+            if cmd == 0x2 { // LC_SYMTAB
+                guard let symoff = u32le(command + 8), let nsyms = u32le(command + 12),
+                      let stroff = u32le(command + 16), let strsize = u32le(command + 20) else { return nil }
+                symtab = (slice + Int(symoff), Int(nsyms), slice + Int(stroff), Int(strsize))
+            }
+            command += Int(cmdsize)
+        }
+        guard let symtab, symtab.nsyms < 200_000,
+              symtab.symoff + symtab.nsyms * 16 <= data.count,
+              symtab.stroff + symtab.strsize <= data.count else { return nil }
+        var names: [String] = []
+        for i in 0..<symtab.nsyms {
+            let entry = symtab.symoff + i * 16
+            guard let strx = u32le(entry), strx > 0, Int(strx) < symtab.strsize else { continue }
+            let start = symtab.stroff + Int(strx)
+            let limit = min(symtab.stroff + symtab.strsize, start + 512)
+            var end = start
+            while end < limit, data[end] != 0 { end += 1 }
+            guard end > start,
+                  let name = String(bytes: data[start..<end], encoding: .utf8),
+                  name.hasPrefix("_$s20LiveContainerSwiftUI") else { continue }
+            names.append(String(name.dropFirst()))
+        }
+        hostSymbolNames = names
+        return names
+    }
+
+    private static func hostFunction(
+        containing needle: String, suffix: String
+    ) -> UnsafeMutableRawPointer? {
+        guard let names = hostSymbols(),
+              let name = names.first(where: {
+                  $0.contains(needle) && $0.hasSuffix(suffix)
+              })
+        else { return nil }
+        return dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)
+    }
+
+    private static func sharedModel() -> AnyObject? {
+        typealias SharedFn = @convention(swift) () -> AnyObject
+        typealias ModelFn = @convention(swift) (AnyObject) -> AnyObject
+        guard let sharedSym = hostFunction(
+                  containing: "11DataManagerC6shared", suffix: "vgZ"),
+              let modelSym = hostFunction(
+                  containing: "11DataManagerC5model", suffix: "vg")
+        else { return nil }
+        let shared = unsafeBitCast(sharedSym, to: SharedFn.self)()
+        return unsafeBitCast(modelSym, to: ModelFn.self)(shared)
+    }
+
+    /// nil = interface unavailable (fail closed).
+    static var isUnlocked: Bool? {
+        typealias GetFn = @convention(swift) (AnyObject) -> Bool
+        guard let model = sharedModel(),
+              let getSym = hostFunction(
+                  containing: "11SharedModelC19isHiddenAppUnlocked",
+                  suffix: "Sbvg")
+        else { return nil }
+        return unsafeBitCast(getSym, to: GetFn.self)(model)
+    }
+
+    @discardableResult
+    static func relock() -> Bool {
+        typealias SetFn = @convention(swift) (Bool, AnyObject) -> Void
+        guard let model = sharedModel(),
+              let setSym = hostFunction(
+                  containing: "11SharedModelC19isHiddenAppUnlocked",
+                  suffix: "Sbvs")
+        else { return false }
+        unsafeBitCast(setSym, to: SetFn.self)(false, model)
+        return isUnlocked == false
+    }
+}
+
 // MARK: - Capsule on the App page
 
-final class LCSetGoCapsuleController: NSObject {
+final class LCSetGoCapsuleController: NSObject,
+    UIGestureRecognizerDelegate {
     static let shared = LCSetGoCapsuleController()
 
     private var capsule: UIView?
@@ -752,6 +893,11 @@ final class LCSetGoCapsuleController: NSObject {
     private var versionByName: [String: String] = [:]
     private var versionScanAt = Date.distantPast
     private var lastGridDecorLog = ""
+    // 1.18.0 re-hide tap counter: only taps made
+    // while hidden apps are already unlocked count.
+    private var relockTapCount = 0
+    private var relockLastTapAt = Date.distantPast
+    private var relockUnavailableLogged = false
 
     func start() {
         guard !started else { return }
@@ -1095,6 +1241,76 @@ final class LCSetGoCapsuleController: NSObject {
             lastGridDecorLog = state
             lcSetGoLog("app grid decor \(state)")
         }
+        attachRelockTap(to: collection)
+    }
+
+    // MARK: Re-hide hidden apps (1.18.0)
+    //
+    // Five taps on the 「共 N 个 App」 footer while
+    // hidden apps are shown flips
+    // isHiddenAppUnlocked back to false; the host
+    // refreshes the grid itself. Taps while locked
+    // reset the counter, so the unlock sequence
+    // (upstream triple-tap + FaceID) never counts.
+
+    private func attachRelockTap(to collection: UICollectionView) {
+        guard LCSetGoHiddenApps.isUnlocked != nil else {
+            if !relockUnavailableLogged {
+                relockUnavailableLogged = true
+                lcSetGoLog("hidden relock unavailable: "
+                    + "isHiddenAppUnlocked symbol/model missing")
+            }
+            return
+        }
+        for footer in collection.visibleSupplementaryViews(
+            ofKind: UICollectionView.elementKindSectionFooter)
+        where NSStringFromClass(type(of: footer))
+            .hasSuffix("LCAppGridLabel") {
+            let already = footer.gestureRecognizers?.contains {
+                $0.name == "LCSetGoRelockTap"
+            } ?? false
+            guard !already else { continue }
+            let tap = UITapGestureRecognizer(
+                target: self, action: #selector(relockTapFired))
+            tap.name = "LCSetGoRelockTap"
+            tap.numberOfTapsRequired = 1
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
+            footer.isUserInteractionEnabled = true
+            footer.addGestureRecognizer(tap)
+            lcSetGoLog("hidden relock tap attached to footer")
+        }
+    }
+
+    @objc private func relockTapFired() {
+        guard LCSetGoHiddenApps.isUnlocked == true else {
+            relockTapCount = 0
+            return
+        }
+        let now = Date()
+        if now.timeIntervalSince(relockLastTapAt) > 0.8 {
+            relockTapCount = 0
+        }
+        relockTapCount += 1
+        relockLastTapAt = now
+        lcSetGoLog("hidden relock tap \(relockTapCount)/5")
+        guard relockTapCount >= 5 else { return }
+        relockTapCount = 0
+        if LCSetGoHiddenApps.relock() {
+            lcSetGoLog("hidden apps re-hidden (5 taps)")
+        } else {
+            lcSetGoLog("hidden relock failed: setter missing")
+        }
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+        // Coexist with the host footer's own
+        // triple-tap unlock recognizer.
+        gestureRecognizer.name == "LCSetGoRelockTap"
+            || other.name == "LCSetGoRelockTap"
     }
 
     /// Version by display name, scanned from the
