@@ -1,4 +1,4 @@
-// LCSetGo 1.0.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.1 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.0"
+    static let version = "1.0.1"
     static let buildDate = "2026-12-29"
     static let versionJSONURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
@@ -54,10 +54,11 @@ final class LCSetGoCapsuleController: NSObject {
 
     private var capsule: UIView?
     private weak var hostView: UIView?
+    private var centerYConstraint: NSLayoutConstraint?
     private var scrollObservation: NSKeyValueObservation?
     private weak var observedScrollView: UIScrollView?
-    private var lastTopDistance: CGFloat = 0
     private var capsuleVisible = true
+    private var loggedFrame = ""
     private var timer: Timer?
     private var started = false
 
@@ -131,35 +132,93 @@ final class LCSetGoCapsuleController: NSObject {
     private func refresh() {
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
-              appList.isViewLoaded, appList.view.window != nil else {
+              appList.isViewLoaded, appList.view.window != nil,
+              let navView = appList.navigationController?.view else {
             capsule?.isHidden = true
             return
         }
-        if hostView !== appList.view || capsule?.superview !== appList.view {
-            attach(to: appList)
+        if hostView !== navView || capsule?.superview !== navView {
+            attach(to: appList, navView: navView)
         }
-        capsule?.isHidden = !capsuleVisible
-        if let scroll = findScrollView(in: appList.view), scroll !== observedScrollView {
-            observe(scroll)
+        positionCapsule(appList: appList, navView: navView)
+        if capsuleVisible { capsule?.isHidden = false }
+        if let scroll = findScrollView(in: appList.view) {
+            if scroll !== observedScrollView { observe(scroll) }
+            else { scrollMoved(scroll) }
         }
     }
 
-    private func attach(to appList: UIViewController) {
+    /// The large title lives in the navigation bar, above the App
+    /// page's safe area — anchoring to the page put the capsule
+    /// over the first icon row (1.0.0). The capsule now lives in
+    /// the navigation controller's view, centerY aligned with the
+    /// large-title label so it sits on the same row as "App".
+    private func attach(to appList: UIViewController, navView: UIView) {
         capsule?.removeFromSuperview()
         let capsule = makeCapsule()
         capsule.translatesAutoresizingMaskIntoConstraints = false
-        appList.view.addSubview(capsule)
+        navView.addSubview(capsule)
+        let centerY = capsule.centerYAnchor.constraint(
+            equalTo: navView.topAnchor, constant: 120)
+        centerYConstraint = centerY
         NSLayoutConstraint.activate([
-            capsule.topAnchor.constraint(
-                equalTo: appList.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            centerY,
             capsule.trailingAnchor.constraint(
-                equalTo: appList.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+                equalTo: navView.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             capsule.heightAnchor.constraint(equalToConstant: 36),
+            capsule.widthAnchor.constraint(equalToConstant: 36),
         ])
         self.capsule = capsule
-        hostView = appList.view
+        hostView = navView
         capsuleVisible = true
-        lcSetGoLog("capsule attached to App page")
+        lcSetGoLog("capsule attached to navigation view")
+    }
+
+    /// Large-title label inside the navigation bar (big bold font),
+    /// nil while collapsed or if the host layout changed.
+    private func largeTitleLabel(in navBar: UINavigationBar) -> UILabel? {
+        var best: UILabel?
+        func walk(_ view: UIView) {
+            if let label = view as? UILabel,
+               label.font.pointSize >= 28,
+               !(label.text ?? "").isEmpty,
+               label.alpha > 0.1, !label.isHidden,
+               label.bounds.height > 20 {
+                if best == nil || label.font.pointSize > (best?.font.pointSize ?? 0) {
+                    best = label
+                }
+            }
+            for sub in view.subviews { walk(sub) }
+        }
+        walk(navBar)
+        return best
+    }
+
+    private func positionCapsule(appList: UIViewController, navView: UIView) {
+        guard let capsule, let centerYConstraint else { return }
+        navView.bringSubviewToFront(capsule)
+        let targetY: CGFloat
+        var source = "fallback"
+        if let navBar = appList.navigationController?.navigationBar,
+           let label = largeTitleLabel(in: navBar) {
+            // Align with the large title row itself.
+            targetY = label.convert(label.bounds, to: navView).midY
+            source = "largeTitle '\(label.text ?? "")'"
+        } else {
+            // No label (collapsed / layout changed): estimate the
+            // large-title row from the safe area — small bar (44)
+            // plus half the large-title row (~26) below it. The
+            // capsule is hidden while collapsed anyway.
+            targetY = navView.safeAreaInsets.top + 44 + 26
+        }
+        if abs(centerYConstraint.constant - targetY) > 0.5 {
+            centerYConstraint.constant = targetY
+        }
+        let frameDesc = "\(source) centerY=\(Int(targetY)) frame=\(capsule.frame)"
+        if frameDesc != loggedFrame {
+            loggedFrame = frameDesc
+            lcSetGoLog("capsule position \(frameDesc)")
+        }
     }
 
     private func makeCapsule() -> UIView {
@@ -176,12 +235,9 @@ final class LCSetGoCapsuleController: NSObject {
 
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: "gearshape.fill")
-        config.title = "设置"
-        config.imagePadding = 5
-        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 9, bottom: 0, trailing: 9)
         config.baseForegroundColor = .label
         let button = UIButton(configuration: config)
-        button.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         button.accessibilityLabel = "LCSetGo 设置"
         button.addAction(UIAction { [weak self] _ in self?.openPanel() },
                          for: .primaryActionTriggered)
@@ -201,25 +257,36 @@ final class LCSetGoCapsuleController: NSObject {
     private func observe(_ scroll: UIScrollView) {
         scrollObservation?.invalidate()
         observedScrollView = scroll
-        lastTopDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
         scrollObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
             self?.scrollMoved(scrollView)
         }
-        lcSetGoLog("observing App grid scroll")
+        lcSetGoLog("observing App grid scroll insetTop=\(scroll.adjustedContentInset.top)")
+        scrollMoved(scroll)
     }
 
+    // Hide/show synced with the large title collapsing, by
+    // absolute distance from the top — no direction deltas
+    // (1.0.0's delta accumulation was flaky). iOS collapses the
+    // large title over roughly the first 40-50pt of scroll;
+    // with few apps the grid only rubber-bands, so the hide
+    // threshold stays small: a light drag hides, release back
+    // to top shows. Hysteresis band prevents flicker.
+    private static let hideThreshold: CGFloat = 44
+    private static let showThreshold: CGFloat = 18
+
     private func scrollMoved(_ scroll: UIScrollView) {
-        // Distance scrolled away from the very top.
         let topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-        let delta = topDistance - lastTopDistance
-        if topDistance <= 24 {
-            setCapsuleVisible(true)          // back at top: show
-        } else if delta > 8, topDistance > 60 {
-            setCapsuleVisible(false)         // scrolling down: hide
-        } else if delta < -8 {
-            setCapsuleVisible(true)          // scrolling up: show
+        if topDistance > Self.hideThreshold {
+            if capsuleVisible {
+                lcSetGoLog("capsule hide topDistance=\(Int(topDistance))")
+            }
+            setCapsuleVisible(false)
+        } else if topDistance < Self.showThreshold {
+            if !capsuleVisible {
+                lcSetGoLog("capsule show topDistance=\(Int(topDistance))")
+            }
+            setCapsuleVisible(true)
         }
-        if abs(delta) > 2 { lastTopDistance = topDistance }
     }
 
     private func setCapsuleVisible(_ visible: Bool) {
