@@ -1,3 +1,30 @@
+// LCSetGo 1.16.1 — running dot bigger + tucked
+// in (Jonny: 有一点点小、偏左上悬空): diameter
+// 12 -> 18 (1.5x), center pressed onto the icon's
+// top-left rounded corner instead of floating
+// outside it.
+//
+// LCSetGo 1.16.0 — running dot + version on the
+// App grid (Jonny, no switches, always on): a
+// green dot with white border at the icon's TOP-
+// LEFT (Jonny corrected left, not right) while
+// the app runs in multitask, and the current
+// version in small gray text under the name.
+// Upstream cell (LCAppIconCell) is Swift-only and
+// configure() is not ObjC, and SharedModel is not
+// NSObject, so no model hook/KVC: the 0.7s tick
+// decorates visible cells matched by name label.
+// Running names come from the quick-dock add/
+// remove hooks (add carries displayName, remove
+// only the dataUUID — map uuid -> name). Versions
+// are scanned from Documents/Applications and
+// app-group LiveContainer/Applications Info.plists
+// with LCAppInfo's own keys (CFBundleDisplayName/
+// Name/Executable, CFBundleShortVersionString/
+// CFBundleVersion); duplicate names with differing
+// versions are ambiguous and skipped. Any miss
+// fails closed: no dot / no version, LC stock.
+//
 // LCSetGo 1.15.1 — panel cards compact + icons
 // (Jonny: 第四卡标题汇成一行、卡片都再调小点;
 // 标题前加图标，用 D 极简细线风的线框图标):
@@ -282,7 +309,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.15.1"
+    static let version = "1.16.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -681,6 +708,10 @@ final class LCSetGoCapsuleController: NSObject {
     private var gearInBar = false
     private var lastGearPlacementLog = ""
     private var gearHookInstalled = false
+    // 1.16.0 App-grid decoration state.
+    private var versionByName: [String: String] = [:]
+    private var versionScanAt = Date.distantPast
+    private var lastGridDecorLog = ""
 
     func start() {
         guard !started else { return }
@@ -905,6 +936,178 @@ final class LCSetGoCapsuleController: NSObject {
         lcSetGoLog("gear placement \(state)")
     }
 
+    // MARK: Running dot + version (1.16.0)
+    //
+    // Visible LCAppIconCells only, matched by the
+    // name label (cell configure/model are Swift-
+    // only upstream). Dot: green, white border, at
+    // the icon's top-left corner (Jonny: 左侧).
+    // Version: small gray label under the name,
+    // inside the cell's caption band (icon + 36pt
+    // row: name at +5 h18, version at +21 h12).
+    // Reused cells keep our subviews; every tick
+    // re-asserts text/visibility, so reuse and
+    // app close both clear correctly.
+
+    private static let versionLabelTag = 9101
+    private static let runningDotTag = 9102
+
+    private func decorateAppGrid(in appList: UIViewController) {
+        func findCollection(_ view: UIView) -> UICollectionView? {
+            if let collection = view as? UICollectionView {
+                return collection
+            }
+            for sub in view.subviews {
+                if let found = findCollection(sub) { return found }
+            }
+            return nil
+        }
+        guard let collection = findCollection(appList.view) else { return }
+        let running = LCSetGoQuickDock.runningNames
+        var decorated = 0
+        var dotted = 0
+        var versioned = 0
+        for cell in collection.visibleCells
+        where NSStringFromClass(type(of: cell))
+            .hasSuffix("LCAppIconCell") {
+            let content = cell.contentView
+            guard let nameLabel = content.subviews
+                    .compactMap({ $0 as? UILabel })
+                    .first(where: {
+                        $0.tag != Self.versionLabelTag
+                            && !($0.text ?? "").isEmpty
+                    }),
+                  let name = nameLabel.text,
+                  let icon = content.subviews
+                    .compactMap({ $0 as? UIImageView })
+                    .max(by: {
+                        $0.bounds.width * $0.bounds.height
+                            < $1.bounds.width * $1.bounds.height
+                    }),
+                  icon.bounds.width > 20
+            else { continue }
+            decorated += 1
+
+            // Version under the name.
+            let versionLabel: UILabel
+            if let existing = content.viewWithTag(
+                Self.versionLabelTag) as? UILabel {
+                versionLabel = existing
+            } else {
+                versionLabel = UILabel()
+                versionLabel.tag = Self.versionLabelTag
+                versionLabel.textAlignment = .center
+                versionLabel.font = .systemFont(ofSize: 10)
+                versionLabel.textColor = .secondaryLabel
+                versionLabel.adjustsFontSizeToFitWidth = true
+                versionLabel.minimumScaleFactor = 0.8
+                versionLabel.isUserInteractionEnabled = false
+                content.addSubview(versionLabel)
+            }
+            versionLabel.frame = CGRect(
+                x: 1, y: icon.frame.maxY + 21,
+                width: content.bounds.width - 2, height: 12)
+            if let version = versionForApp(named: name) {
+                versionLabel.text = version
+                versionLabel.isHidden = false
+                versioned += 1
+            } else {
+                versionLabel.text = nil
+                versionLabel.isHidden = true
+            }
+
+            // Running dot, icon top-left.
+            let dot: UIView
+            if let existing = content.viewWithTag(
+                Self.runningDotTag) {
+                dot = existing
+            } else {
+                dot = UIView()
+                dot.tag = Self.runningDotTag
+                dot.backgroundColor = .systemGreen
+                dot.layer.borderColor = UIColor.white.cgColor
+                dot.layer.borderWidth = 2.5
+                dot.layer.cornerRadius = 9
+                dot.isUserInteractionEnabled = false
+                content.addSubview(dot)
+            }
+            // 18pt (1.5x), center on the icon's
+            // top-left rounded corner (min + 5),
+            // tucked in instead of floating out.
+            dot.frame = CGRect(
+                x: icon.frame.minX - 4, y: icon.frame.minY - 4,
+                width: 18, height: 18)
+            dot.isHidden = !running.contains(name)
+            if !dot.isHidden { dotted += 1 }
+            content.bringSubviewToFront(versionLabel)
+            content.bringSubviewToFront(dot)
+        }
+        let state = "cells=\(decorated) running=\(dotted) "
+            + "versioned=\(versioned) runningNames=\(running.sorted())"
+        if state != lastGridDecorLog {
+            lastGridDecorLog = state
+            lcSetGoLog("app grid decor \(state)")
+        }
+    }
+
+    /// Version by display name, scanned from the
+    /// installed .app Info.plists (LCAppInfo's own
+    /// keys), rescanned at most every 15s (a fresh
+    /// install's version appears within that).
+    /// Duplicate names with differing versions are
+    /// ambiguous: no version rather than a wrong one.
+    private func versionForApp(named name: String) -> String? {
+        if Date().timeIntervalSince(versionScanAt) > 15 {
+            scanAppVersions()
+        }
+        return versionByName[name]
+    }
+
+    private func scanAppVersions() {
+        versionScanAt = Date()
+        let fm = FileManager.default
+        var roots: [URL] = []
+        if let docs = fm.urls(
+            for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(docs.appending(path: "Applications"))
+        }
+        if let cls = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+           cls.responds(to: Selector(("appGroupID"))),
+           let gid = cls.perform(Selector(("appGroupID")))?
+               .takeUnretainedValue() as? String,
+           let group = fm.containerURL(
+               forSecurityApplicationGroupIdentifier: gid) {
+            roots.append(group.appending(
+                path: "LiveContainer/Applications"))
+        }
+        var map: [String: String] = [:]
+        var ambiguous = Set<String>()
+        for root in roots {
+            guard let dirs = try? fm.contentsOfDirectory(
+                atPath: root.path) else { continue }
+            for dir in dirs where dir.hasSuffix(".app") {
+                let plistURL = root.appending(path: dir)
+                    .appending(path: "Info.plist")
+                guard let info = NSDictionary(
+                        contentsOf: plistURL) as? [String: Any],
+                      let name = (info["CFBundleDisplayName"]
+                          ?? info["CFBundleName"]
+                          ?? info["CFBundleExecutable"]) as? String,
+                      let version = (info["CFBundleShortVersionString"]
+                          ?? info["CFBundleVersion"]) as? String,
+                      !name.isEmpty, !version.isEmpty
+                else { continue }
+                if let existing = map[name], existing != version {
+                    ambiguous.insert(name)
+                } else {
+                    map[name] = version
+                }
+            }
+        }
+        for name in ambiguous { map[name] = nil }
+        versionByName = map
+    }
+
     private func refresh() {
         LCSetGoTrafficLights.tick()
         LCSetGoQuickDock.tick()
@@ -919,6 +1122,7 @@ final class LCSetGoCapsuleController: NSObject {
         // 1.12.0 tick backstop for toolbar rebuilds
         // the hooks don't cover (installing spinner).
         gearInBar = swapHelpForGear(in: appList, why: "tick")
+        decorateAppGrid(in: appList)
         // Fallback capsule lives in the navigation view.
         if hostView !== navView || capsule?.superview !== navView {
             attach(to: appList, navView: navView)
@@ -1413,6 +1617,13 @@ enum LCSetGoQuickDock {
             ?? NSClassFromString("MultitaskDockManager")
     }
     private static var runningUUIDs = Set<String>()
+    /// 1.16.0: uuid -> displayName from the add
+    /// hook (remove carries only the uuid), for the
+    /// App-grid running dot.
+    private static var runningNamesByUUID: [String: String] = [:]
+    static var runningNames: Set<String> {
+        Set(runningNamesByUUID.values)
+    }
 
     /// The dock's hosting view, captured when found
     /// in the key window (1.15.0). Weak: host owns it.
@@ -1457,6 +1668,7 @@ enum LCSetGoQuickDock {
         let addBlock: @convention(block) (NSObject, NSString, NSString, UIView?) -> Void = { dock, name, uuid, view in
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
+            LCSetGoQuickDock.runningNamesByUUID[uuid as String] = name as String
             lcSetGoLog("quick dock add captured running=\(LCSetGoQuickDock.runningUUIDs.count) hide=\(LCSetGoQuickDock.hideEnabled)")
             // 1.15.0: the add ALWAYS reaches the host.
             // Suppressing it (1.10.2) emptied the apps
@@ -1475,6 +1687,7 @@ enum LCSetGoQuickDock {
         let removeBlock: @convention(block) (NSObject, NSString) -> Void = { dock, uuid in
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.remove(uuid as String)
+            LCSetGoQuickDock.runningNamesByUUID[uuid as String] = nil
             LCSetGoQuickDock.callOriginalRemove(dock, uuid: uuid)
             if LCSetGoQuickDock.hideEnabled,
                !LCSetGoQuickDock.runningUUIDs.isEmpty {
