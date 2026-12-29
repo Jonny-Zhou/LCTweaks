@@ -1,3 +1,14 @@
+// LCSetGo 1.9.1 — 非多任务客体加载修复: the
+// constructor's host check (livecontainer scheme /
+// bundle-ID prefix) always failed inside a classic
+// guest, whose main bundle is the guest's, so the
+// Tweaks/global copy stayed inactive and guest.log
+// never existed in host Documents (guest HOME is
+// the guest container). Global copy now proceeds
+// past the constructor gate (Swift re-checks
+// guestAppId, fail-closed) and guest logs go to
+// the app-group container, visible from the host.
+//
 // LCSetGo 1.9.0 — 非多任务红绿灯 (Jonny: 试试):
 // same dylib also installed to Tweaks/global so
 // TweakLoader loads it inside classic guests (ZC
@@ -72,7 +83,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.9.0"
+    static let version = "1.9.1"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -108,10 +119,23 @@ func lcSetGoLog(_ message: String) {
 }
 
 /// Guest-process log: separate file + prefix, never
-/// pollutes the host addon.log.
+/// pollutes the host addon.log. 1.9.1: app-group
+/// container, because a classic guest's Documents
+/// are the guest container's — host Documents never
+/// saw guest.log.
 func lcSetGoGuestLog(_ message: String) {
     let fm = FileManager.default
-    guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    var base: URL?
+    if let cls = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+       cls.responds(to: Selector(("appGroupID"))),
+       let gid = cls.perform(Selector(("appGroupID")))?
+           .takeUnretainedValue() as? String {
+        base = fm.containerURL(
+            forSecurityApplicationGroupIdentifier: gid)
+    }
+    guard let docs = base
+        ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first
+    else { return }
     let dir = docs.appending(path: "LCSetGo", directoryHint: .isDirectory)
     try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let line = "\(Date()) guest \(message)\n"

@@ -13,11 +13,39 @@
 
 extern void LCSetGoStart(const char *ownPath);
 
+static BOOL LCSetGoLogToGroup = NO;
+
+static NSURL *LCSetGoLogBase(void) {
+    if (!LCSetGoLogToGroup) {
+        return [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                    inDomains:NSUserDomainMask].firstObject;
+    }
+    // 1.9.1: a classic guest's HOME/Documents are the
+    // guest container's, so guest-side lines written
+    // there are invisible from the host. Prefer the
+    // app-group container (shared host<->guest); the
+    // host's LCSharedUtils class is in the main
+    // executable, present in guest processes too.
+    @try {
+        Class utils = NSClassFromString(@"LCSharedUtils");
+        if (utils && [utils respondsToSelector:@selector(appGroupID)]) {
+            NSString *gid = [utils performSelector:@selector(appGroupID)];
+            if ([gid isKindOfClass:[NSString class]] && gid.length) {
+                NSURL *group = [[NSFileManager defaultManager]
+                    containerURLForSecurityApplicationGroupIdentifier:gid];
+                if (group) return group;
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                inDomains:NSUserDomainMask].firstObject;
+}
+
 static void LCSetGoLog(NSString *message) {
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *documents = [fm URLsForDirectory:NSDocumentDirectory
-                                      inDomains:NSUserDomainMask].firstObject;
+        NSURL *documents = LCSetGoLogBase();
         if (!documents) return;
         NSURL *dir = [documents URLByAppendingPathComponent:@"LCSetGo" isDirectory:YES];
         [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -53,14 +81,6 @@ static void LCSetGoConstructor(void) {
             BOOL schemeMatch = [schemes containsObject:@"livecontainer"];
             BOOL bundleIDMatch = [bundleID isEqualToString:@"com.kdt.livecontainer"] ||
                                  [bundleID hasPrefix:@"com.kdt.livecontainer."];
-            LCSetGoLog([NSString stringWithFormat:
-                @"constructor reached (LCSetGo) bundleID=%@ schemes=%@ host=%d",
-                bundleID, [schemes componentsJoinedByString:@","],
-                schemeMatch || bundleIDMatch]);
-            if (!schemeMatch && !bundleIDMatch) {
-                LCSetGoLog(@"not LiveContainer host, LCSetGo stays inactive");
-                return;
-            }
             // Own path lets Swift tell the UIAddOn copy
             // from the Tweaks/global copy (1.9.0): both
             // load in the host, only one may run there.
@@ -68,6 +88,27 @@ static void LCSetGoConstructor(void) {
             const char *ownPath = dladdr((void *)LCSetGoConstructor, &info)
                 ? info.dli_fname : "";
             NSString *pathCopy = ownPath ? @(ownPath) : @"";
+            BOOL isGlobalCopy = [pathCopy containsString:@"/Tweaks/global/"];
+            // Host lines stay in host Documents; only a
+            // guest-side global copy logs to the group.
+            LCSetGoLogToGroup = isGlobalCopy && !schemeMatch && !bundleIDMatch;
+            LCSetGoLog([NSString stringWithFormat:
+                @"constructor reached (LCSetGo) bundleID=%@ schemes=%@ host=%d global=%d",
+                bundleID, [schemes componentsJoinedByString:@","],
+                schemeMatch || bundleIDMatch, isGlobalCopy]);
+            // 1.9.1 root cause: in a classic guest the
+            // main bundle is the guest's, so the host
+            // check always failed and the global copy
+            // stayed inactive — lights never showed and
+            // the log line landed in the guest container.
+            // The global copy is only ever loaded by
+            // TweakLoader (host or guest), so it may
+            // proceed; Swift re-checks guestAppId and
+            // stays fail-closed there.
+            if (!schemeMatch && !bundleIDMatch && !isGlobalCopy) {
+                LCSetGoLog(@"not LiveContainer host, LCSetGo stays inactive");
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCSetGoStart(pathCopy.UTF8String);
             });
