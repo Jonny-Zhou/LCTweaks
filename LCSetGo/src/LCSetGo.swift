@@ -1,3 +1,8 @@
+// LCSetGo 1.9.2 — panel detail (Jonny): the global
+// row is titled 窗口控制按钮（非多任务） and its
+// 安装 / 已安装 / 卸载 actions are capsules matching
+// 检查更新 (blue / green / red).
+//
 // LCSetGo 1.9.1 — 非多任务客体加载修复: the
 // constructor's host check (livecontainer scheme /
 // bundle-ID prefix) always failed inside a classic
@@ -83,7 +88,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.9.1"
+    static let version = "1.9.2"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -1687,6 +1692,7 @@ enum LCSetGoGlobalCopy {
 final class LCSetGoPanelViewController: UIViewController {
     private let checkButton = UIButton(type: .system)
     private let globalInstallButton = UIButton(type: .system)
+    private let globalUninstallButton = UIButton(type: .system)
     private var latestVersion: String?
     private var latestNotes = ""
     private var hasUpdate = false
@@ -1781,22 +1787,31 @@ final class LCSetGoPanelViewController: UIViewController {
         controlsNote.textColor = .tertiaryLabel
         controlsNote.numberOfLines = 0
 
-        // 1.9.0: 非多任务红绿灯 — global copy install.
+        // 1.9.0: global copy install. 1.9.2 (Jonny):
+        // titled 窗口控制按钮（非多任务）; 安装 (blue) /
+        // 已安装 (green) / 卸载 (red) are capsules in
+        // the same style as 检查更新.
         let globalLabel = UILabel()
-        globalLabel.text = "非多任务红绿灯"
+        globalLabel.text = "窗口控制按钮（非多任务）"
         globalLabel.font = .systemFont(ofSize: 16)
-        globalInstallButton.setTitle(
-            LCSetGoGlobalCopy.isInstalled ? "已安装，卸载" : "安装",
-            for: .normal)
-        globalInstallButton.titleLabel?.font =
-            .systemFont(ofSize: 14, weight: .medium)
         globalInstallButton.addAction(UIAction { [weak self] _ in
-            self?.globalCopyTapped()
+            self?.globalCopyTapped(uninstall: false)
         }, for: .primaryActionTriggered)
+        globalUninstallButton.addAction(UIAction { [weak self] _ in
+            self?.globalCopyTapped(uninstall: true)
+        }, for: .primaryActionTriggered)
+        refreshGlobalButtons()
+        let globalButtons = UIStackView(arrangedSubviews: [
+            globalInstallButton, globalUninstallButton,
+        ])
+        globalButtons.axis = .horizontal
+        globalButtons.alignment = .center
+        globalButtons.spacing = 8
         let globalRow = UIStackView(
-            arrangedSubviews: [globalLabel, globalInstallButton])
+            arrangedSubviews: [globalLabel, globalButtons])
         globalRow.axis = .horizontal
         globalRow.alignment = .center
+        globalRow.spacing = 12
         globalLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let globalNote = UILabel()
@@ -1884,29 +1899,71 @@ final class LCSetGoPanelViewController: UIViewController {
         }
     }
 
-    private func globalCopyTapped() {
+    /// Capsule in the 检查更新 style (same height,
+    /// corner radius and font size), tinted per state.
+    private func capsuleConfig(
+        title: String, color: UIColor
+    ) -> UIButton.Configuration {
+        var config = UIButton.Configuration.filled()
+        config.title = title
+        config.cornerStyle = .capsule
+        config.buttonSize = .small
+        config.contentInsets = NSDirectionalEdgeInsets(
+            top: 6, leading: 14, bottom: 6, trailing: 14)
+        config.baseBackgroundColor = color
+        config.baseForegroundColor = .white
+        return config
+    }
+
+    private func refreshGlobalButtons() {
+        let installed = LCSetGoGlobalCopy.isInstalled
+        globalInstallButton.configuration = capsuleConfig(
+            title: installed ? "已安装" : "安装",
+            color: installed ? .systemGreen : .systemBlue)
+        globalInstallButton.titleLabel?.font =
+            .systemFont(ofSize: 13, weight: .medium)
+        // 已安装 is a status capsule, not an action.
+        // Keep isEnabled on so the green does not dim
+        // to the disabled gray; block touches instead.
+        globalInstallButton.isEnabled = true
+        globalInstallButton.isUserInteractionEnabled = !installed
+        globalInstallButton.setContentHuggingPriority(
+            .required, for: .horizontal)
+        globalInstallButton.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+        globalUninstallButton.configuration = capsuleConfig(
+            title: "卸载", color: .systemRed)
+        globalUninstallButton.titleLabel?.font =
+            .systemFont(ofSize: 13, weight: .medium)
+        globalUninstallButton.isHidden = !installed
+        globalUninstallButton.setContentHuggingPriority(
+            .required, for: .horizontal)
+        globalUninstallButton.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+    }
+
+    private func globalCopyTapped(uninstall: Bool) {
         globalInstallButton.isEnabled = false
+        globalUninstallButton.isEnabled = false
         Task { @MainActor in
             do {
-                if LCSetGoGlobalCopy.isInstalled {
+                if uninstall {
                     try LCSetGoGlobalCopy.uninstall()
                 } else {
                     try await LCSetGoGlobalCopy.install(
                         from: LCSetGoGlobalCopy.addOnDylib)
                 }
-                globalInstallButton.setTitle(
-                    LCSetGoGlobalCopy.isInstalled ? "已安装，卸载" : "安装",
-                    for: .normal)
             } catch {
                 lcSetGoLog("global copy toggle failed: \(error.localizedDescription)")
                 let alert = UIAlertController(
-                    title: "非多任务红绿灯",
+                    title: "窗口控制按钮（非多任务）",
                     message: error.localizedDescription,
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "好", style: .default))
                 present(alert, animated: true)
             }
-            globalInstallButton.isEnabled = true
+            globalUninstallButton.isEnabled = true
+            refreshGlobalButtons()
         }
     }
 
