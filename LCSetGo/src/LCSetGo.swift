@@ -1,12 +1,10 @@
-// LCSetGo 1.6.1 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.7.0 — LiveContainer UIAddOn plugin.
 //
-// 1.6.1: fix the 1.6.0 launch crash loop and remove
-// both shortcut-bar/bottom-bar features Jonny cut
-// (switches, gestures, view locating, host-key
-// forcing all deleted; bars left exactly as the host
-// draws them; the one host key earlier versions
-// forced is restored once at start). A log line
-// brackets every install step.
+// 1.7.0: traffic lights lose their own switch and
+// follow 隐藏窗口栏 (Jonny: on only while the bar
+// is hidden, off otherwise; old key deleted).
+// 1.6.1 removed both Dock features and fixed the
+// 1.6.0 crash loop.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A settings capsule at the top-right of LC's
@@ -16,13 +14,14 @@
 //      button right of the version (all states on the
 //      button, notes in the restart alert), online
 //      self-update.
-//   3. 隐藏窗口栏 (1.1.0): hide the multitask window
-//      bar on every guest window, key LCHideWindowBar,
+//   3. 隐藏窗口栏 (1.1.0) + 红绿灯 (1.4.0, bound to
+//      it since 1.7.0): hide the multitask window bar
+//      on every guest window, key LCHideWindowBar,
 //      copying upstream's updateVerticalConstraints
 //      body with only the hide condition changed.
-//   4. 红绿灯 (1.4.0): zContainer's top-left window
-//      controls capsule; shows on guest open/front,
-//      hides after 5s, clock tap reveals; red closes,
+//      While hidden, zContainer's top-left traffic
+//      lights show on guest open/front, hide after
+//      5s, clock tap reveals; red closes,
 //      yellow/green placeholders (Jonny: 待定）.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
@@ -33,7 +32,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.6.1"
+    static let version = "1.7.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -595,9 +594,9 @@ enum LCSetGoDockCleanup {
 // 出现"), red closes the guest window via the host's
 // closeWindow, yellow/green are placeholders with no
 // action yet (待定 — tapping one only restarts the 5s
-// so red stays reachable). It shows whether or not
-// 隐藏窗口栏 is on; with the bar hidden it is the close
-// entry. Panel switch, default on.
+// so red stays reachable). Since 1.7.0 it has no own
+// switch: it shows only while 隐藏窗口栏 is on
+// (default off), as the close entry for the hidden bar.
 //
 // Guest windows are found the same way 隐藏窗口栏 finds
 // them (hosting view subviews' _viewDelegate + VC tree).
@@ -685,13 +684,11 @@ final class LCSetGoTrafficCapsule: UIView {
 }
 
 enum LCSetGoTrafficLights {
-    /// Set's own key, standard defaults, default ON
-    /// (Jonny: 加不加开关都无所谓 — added so it can be
-    /// turned off, on until he says otherwise).
-    static let defaultsKey = "LCSetGoTrafficLights"
-
+    /// No own switch since 1.7.0 (Jonny): lights follow
+    /// 隐藏窗口栏 — on only while the bar is hidden
+    /// (default off), off with it.
     static var enabled: Bool {
-        UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? true
+        LCSetGoWindowBar.hideEnabled
     }
 
     /// ZC open metrics (phone / pad), copied verbatim.
@@ -725,6 +722,8 @@ enum LCSetGoTrafficLights {
     static func install() {
         guard !installed else { return }
         installed = true
+        // 1.7.0: drop the removed switch's key.
+        UserDefaults.standard.removeObject(forKey: "LCSetGoTrafficLights")
         hookGuestInit()
         hookStatusBarTap()
         lcSetGoLog("traffic lights installed on=\(enabled)")
@@ -990,7 +989,7 @@ enum LCSetGoTrafficLights {
         }
     }
 
-    /// Panel switch flipped: off hides every capsule now,
+    /// 隐藏窗口栏 flipped: off hides every capsule now,
     /// on reveals the frontmost guest.
     static func switchFlipped() {
         if enabled {
@@ -1074,6 +1073,7 @@ final class LCSetGoPanelViewController: UIViewController {
                 toggle.isOn, forKey: LCSetGoWindowBar.defaultsKey)
             lcSetGoLog("hide window bar switch=\(toggle.isOn)")
             LCSetGoWindowBar.refreshOpenWindows()
+            LCSetGoTrafficLights.switchFlipped()
         }, for: .valueChanged)
         let hideBarRow = UIStackView(arrangedSubviews: [hideBarLabel, hideBarSwitch])
         hideBarRow.axis = .horizontal
@@ -1081,45 +1081,18 @@ final class LCSetGoPanelViewController: UIViewController {
         hideBarLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let hideBarNote = UILabel()
-        hideBarNote.text = "打开应用时隐藏左上角名称与右上角按钮；隐藏后靠 Dock 切换、关闭应用"
+        hideBarNote.text = "打开应用时隐藏窗口栏（左上角名称与右上角按钮），左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
         hideBarNote.font = .systemFont(ofSize: 12)
         hideBarNote.textColor = .tertiaryLabel
         hideBarNote.numberOfLines = 0
 
-        // 1.4.0 fourth setting: 红绿灯. Default on;
-        // red closes the guest, yellow/green pending.
-        let lightsLabel = UILabel()
-        lightsLabel.text = "红绿灯"
-        lightsLabel.font = .systemFont(ofSize: 16)
-        let lightsSwitch = UISwitch()
-        lightsSwitch.isOn = LCSetGoTrafficLights.enabled
-        lightsSwitch.addAction(UIAction { action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(
-                toggle.isOn, forKey: LCSetGoTrafficLights.defaultsKey)
-            LCSetGoTrafficLights.switchFlipped()
-        }, for: .valueChanged)
-        let lightsRow = UIStackView(arrangedSubviews: [lightsLabel, lightsSwitch])
-        lightsRow.axis = .horizontal
-        lightsRow.alignment = .center
-        lightsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let lightsNote = UILabel()
-        lightsNote.text = "打开应用时左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现。红色关闭应用，黄色和绿色待定"
-        lightsNote.font = .systemFont(ofSize: 12)
-        lightsNote.textColor = .tertiaryLabel
-        lightsNote.numberOfLines = 0
-
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
-            lightsRow, lightsNote,
         ])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(24, after: versionRow)
         stack.setCustomSpacing(6, after: hideBarRow)
-        stack.setCustomSpacing(14, after: hideBarNote)
-        stack.setCustomSpacing(6, after: lightsRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
