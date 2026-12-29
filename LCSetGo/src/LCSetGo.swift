@@ -1,8 +1,8 @@
-// LCSetGo 1.7.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.8.0 — LiveContainer UIAddOn plugin.
 //
-// 1.7.0: traffic lights lose their own switch and
-// follow 隐藏窗口栏 (Jonny: on only while the bar
-// is hidden, off otherwise; old key deleted).
+// 1.8.0: traffic lights unbind from 隐藏窗口栏 and
+// get their own 窗口控制按钮 switch (Jonny: on =
+// every window carries them, virtual + native).
 // 1.6.1 removed both Dock features and fixed the
 // 1.6.0 crash loop.
 //
@@ -14,13 +14,14 @@
 //      button right of the version (all states on the
 //      button, notes in the restart alert), online
 //      self-update.
-//   3. 隐藏窗口栏 (1.1.0) + 红绿灯 (1.4.0, bound to
-//      it since 1.7.0): hide the multitask window bar
+//   3. 隐藏窗口栏 (1.1.0) + 窗口控制按钮 (1.4.0,
+//      own switch since 1.8.0): hide the multitask window bar
 //      on every guest window, key LCHideWindowBar,
 //      copying upstream's updateVerticalConstraints
 //      body with only the hide condition changed.
-//      While hidden, zContainer's top-left traffic
-//      lights show on guest open/front, hide after
+//      With its switch on, zContainer's top-left
+//      traffic lights show on any guest window
+//      (virtual or native) open/front, hide after
 //      5s, clock tap reveals; red closes,
 //      yellow/green placeholders (Jonny: 待定）.
 //
@@ -32,7 +33,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.7.0"
+    static let version = "1.8.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -594,9 +595,14 @@ enum LCSetGoDockCleanup {
 // 出现"), red closes the guest window via the host's
 // closeWindow, yellow/green are placeholders with no
 // action yet (待定 — tapping one only restarts the 5s
-// so red stays reachable). Since 1.7.0 it has no own
-// switch: it shows only while 隐藏窗口栏 is on
-// (default off), as the close entry for the hidden bar.
+// so red stays reachable). Since 1.8.0 it has its own
+// 窗口控制按钮 switch (default off), unbound from
+// 隐藏窗口栏: on = every window carries the lights,
+// including native-window guests (no Decorated shell:
+// AppSceneViewController found via the scene's
+// LCStatusBarManager.nativeWindowViewController, red
+// = terminate + scene-session destruction, clock tap
+// via LCStatusBarManager.handleTapAction:).
 //
 // Guest windows are found the same way 隐藏窗口栏 finds
 // them (hosting view subviews' _viewDelegate + VC tree).
@@ -684,11 +690,13 @@ final class LCSetGoTrafficCapsule: UIView {
 }
 
 enum LCSetGoTrafficLights {
-    /// No own switch since 1.7.0 (Jonny): lights follow
-    /// 隐藏窗口栏 — on only while the bar is hidden
-    /// (default off), off with it.
+    /// Own switch since 1.8.0 (Jonny): 窗口控制按钮,
+    /// unbound from 隐藏窗口栏. On = every guest
+    /// window (virtual, native, single) carries the
+    /// lights. Default off.
+    static let defaultsKey = "LCSetGoWindowControls"
     static var enabled: Bool {
-        LCSetGoWindowBar.hideEnabled
+        UserDefaults.standard.bool(forKey: defaultsKey)
     }
 
     /// ZC open metrics (phone / pad), copied verbatim.
@@ -726,6 +734,7 @@ enum LCSetGoTrafficLights {
         UserDefaults.standard.removeObject(forKey: "LCSetGoTrafficLights")
         hookGuestInit()
         hookStatusBarTap()
+        hookNativeStatusBarTap()
         lcSetGoLog("traffic lights installed on=\(enabled)")
     }
 
@@ -796,15 +805,67 @@ enum LCSetGoTrafficLights {
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
 
+    /// Native-window clock tap: LCStatusBarManager is
+    /// the top entry; with a native guest it forwards
+    /// to that VC, otherwise to the virtual host (whose
+    /// own hook above handles it). Only intercept the
+    /// native case: leading half reveals, rest passes.
+    private static func hookNativeStatusBarTap() {
+        let sel = Selector(("handleTapAction:"))
+        guard let cls = NSClassFromString("LCStatusBarManager"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("traffic lights: native status bar tap hook skipped (not found)")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (NSObject, Selector, UIAction) -> Void
+        let block: @convention(block) (NSObject, UIAction) -> Void = { obj, action in
+            if enabled,
+               obj.responds(to: Selector(("nativeWindowViewController"))),
+               let native = obj.value(forKey: "nativeWindowViewController")
+                   as? UIViewController,
+               isVisible(native) {
+                var leading = true
+                if action.responds(to: Selector(("xPosition"))),
+                   let x = action.value(forKey: "xPosition") as? NSNumber,
+                   let width = native.viewIfLoaded?.window?.bounds.width {
+                    leading = x.doubleValue < Double(width) / 2
+                }
+                if leading {
+                    reveal(native, why: "nativeStatusBarTap")
+                    return
+                }
+            }
+            unsafeBitCast(original, to: Fn.self)(obj, sel, action)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    static func isNativeWindow(_ vc: UIViewController) -> Bool {
+        NSStringFromClass(type(of: vc)) == "AppSceneViewController"
+    }
+
     /// All guest window VCs, hosting view first (its
     /// subview order is the window stacking order).
     private static func guestWindows() -> [UIViewController] {
         var found: [UIViewController] = []
         var seen = Set<ObjectIdentifier>()
         func add(_ vc: UIViewController?) {
-            guard let vc, seen.insert(ObjectIdentifier(vc)).inserted,
-                  NSStringFromClass(type(of: vc))
-                    == "DecoratedAppSceneViewController" else { return }
+            guard let vc, seen.insert(ObjectIdentifier(vc)).inserted else { return }
+            let name = NSStringFromClass(type(of: vc))
+            guard name == "DecoratedAppSceneViewController"
+                    || name == "AppSceneViewController" else { return }
+            // Virtual guests embed an AppSceneVC; only
+            // count it standalone (native window), never
+            // double-attach inside a Decorated shell.
+            if name == "AppSceneViewController" {
+                var parent = vc.parent
+                while let p = parent {
+                    if NSStringFromClass(type(of: p))
+                        == "DecoratedAppSceneViewController" { return }
+                    parent = p.parent
+                }
+            }
             found.append(vc)
         }
         if let managerClass = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
@@ -826,6 +887,13 @@ enum LCSetGoTrafficLights {
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
+            // Native guest entry point (host stores it on
+            // the scene's status bar manager).
+            if let manager = windowScene.statusBarManager as NSObject?,
+               manager.responds(to: Selector(("nativeWindowViewController"))) {
+                add(manager.value(forKey: "nativeWindowViewController")
+                    as? UIViewController)
+            }
             for window in windowScene.windows {
                 if let root = window.rootViewController { collect(root) }
             }
@@ -917,8 +985,12 @@ enum LCSetGoTrafficLights {
         var frame = CGRect(origin: m.origin, size: m.size)
         if let window = view.window {
             let originInWindow = view.convert(CGPoint.zero, to: window)
-            let reachesTop = originInWindow.y < 1
-                || (vc.value(forKey: "isMaximized") as? NSNumber)?.boolValue == true
+            // isMaximized exists only on the Decorated
+            // shell; KVC for it on a native AppSceneVC
+            // would throw.
+            let maximized = !isNativeWindow(vc)
+                && (vc.value(forKey: "isMaximized") as? NSNumber)?.boolValue == true
+            let reachesTop = originInWindow.y < 1 || maximized
             if reachesTop {
                 let statusHeight = window.windowScene?
                     .statusBarManager?.statusBarFrame.height ?? 0
@@ -968,18 +1040,43 @@ enum LCSetGoTrafficLights {
     private static func dotTapped(_ index: Int, in vc: UIViewController) {
         switch index {
         case 0:
-            // Red: close this guest window (host method,
-            // same one its own window-bar button calls).
+            if let capsule = states[ObjectIdentifier(vc)]?.capsule {
+                capsule.isHidden = true
+                capsule.alpha = 0
+            }
+            if isNativeWindow(vc) {
+                // Native: no closeWindow. Terminate the
+                // guest, then destroy its scene session
+                // (host's own manual-close route), else
+                // it lands on the terminated page.
+                let session = vc.viewIfLoaded?.window?
+                    .windowScene?.session
+                let sel = Selector(("terminate"))
+                guard vc.responds(to: sel) else {
+                    lcSetGoLog("traffic lights red: terminate not found")
+                    return
+                }
+                lcSetGoLog("traffic lights red close native window=\(vc.title ?? "?")")
+                _ = vc.perform(sel)
+                if let session {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        UIApplication.shared
+                            .requestSceneSessionDestruction(
+                                session, options: nil) { error in
+                                lcSetGoLog("traffic lights scene destruction error=\(error.localizedDescription)")
+                            }
+                    }
+                }
+                return
+            }
+            // Virtual: closeWindow, same method its own
+            // window-bar button calls.
             let sel = Selector(("closeWindow"))
             guard vc.responds(to: sel) else {
                 lcSetGoLog("traffic lights red: closeWindow not found")
                 return
             }
             lcSetGoLog("traffic lights red close window=\(vc.title ?? "?")")
-            if let capsule = states[ObjectIdentifier(vc)]?.capsule {
-                capsule.isHidden = true
-                capsule.alpha = 0
-            }
             _ = vc.perform(sel)
         default:
             // Yellow/green: placeholders, no action yet
@@ -989,8 +1086,8 @@ enum LCSetGoTrafficLights {
         }
     }
 
-    /// 隐藏窗口栏 flipped: off hides every capsule now,
-    /// on reveals the frontmost guest.
+    /// 窗口控制按钮 flipped: off hides every capsule
+    /// now, on reveals the frontmost guest.
     static func switchFlipped() {
         if enabled {
             if let front = frontmostGuest() {
@@ -1073,7 +1170,6 @@ final class LCSetGoPanelViewController: UIViewController {
                 toggle.isOn, forKey: LCSetGoWindowBar.defaultsKey)
             lcSetGoLog("hide window bar switch=\(toggle.isOn)")
             LCSetGoWindowBar.refreshOpenWindows()
-            LCSetGoTrafficLights.switchFlipped()
         }, for: .valueChanged)
         let hideBarRow = UIStackView(arrangedSubviews: [hideBarLabel, hideBarSwitch])
         hideBarRow.axis = .horizontal
@@ -1081,18 +1177,47 @@ final class LCSetGoPanelViewController: UIViewController {
         hideBarLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let hideBarNote = UILabel()
-        hideBarNote.text = "打开应用时隐藏窗口栏（左上角名称与右上角按钮），左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
+        hideBarNote.text = "打开应用时隐藏窗口栏（左上角名称与右上角按钮）"
         hideBarNote.font = .systemFont(ofSize: 12)
         hideBarNote.textColor = .tertiaryLabel
         hideBarNote.numberOfLines = 0
 
+        // 1.8.0: 窗口控制按钮 own switch below 隐藏窗口栏,
+        // unbound from it (Jonny).
+        let controlsLabel = UILabel()
+        controlsLabel.text = "窗口控制按钮"
+        controlsLabel.font = .systemFont(ofSize: 16)
+        let controlsSwitch = UISwitch()
+        controlsSwitch.isOn = LCSetGoTrafficLights.enabled
+        controlsSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoTrafficLights.defaultsKey)
+            lcSetGoLog("window controls switch=\(toggle.isOn)")
+            LCSetGoTrafficLights.switchFlipped()
+        }, for: .valueChanged)
+        let controlsRow = UIStackView(
+            arrangedSubviews: [controlsLabel, controlsSwitch])
+        controlsRow.axis = .horizontal
+        controlsRow.alignment = .center
+        controlsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let controlsNote = UILabel()
+        controlsNote.text = "任何窗口左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
+        controlsNote.font = .systemFont(ofSize: 12)
+        controlsNote.textColor = .tertiaryLabel
+        controlsNote.numberOfLines = 0
+
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
+            controlsRow, controlsNote,
         ])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(24, after: versionRow)
         stack.setCustomSpacing(6, after: hideBarRow)
+        stack.setCustomSpacing(18, after: hideBarNote)
+        stack.setCustomSpacing(6, after: controlsRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
