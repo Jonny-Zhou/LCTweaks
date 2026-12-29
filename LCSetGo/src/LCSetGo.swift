@@ -1,0 +1,500 @@
+// LCSetGo 1.0.0 — LiveContainer UIAddOn plugin.
+//
+// Scope (Jonny, step by step, nothing extra):
+//   1. A "设置" capsule at the top-right of LC's App page only.
+//   2. Scrolling the app grid down hides it; back to top (or
+//      scrolling up) shows it again.
+//   3. Tapping it opens a panel with version info, update info
+//      and online self-update. No settings items yet.
+//
+// Safety (DockGo lessons): no swizzle, no keyWindow grab, no
+// host view-hierarchy surgery. The capsule is a plain subview of
+// the App page's own view, so other tabs and guest windows never
+// see it; scrolling is observed via KVO on the grid's
+// contentOffset, never hooked. Every host lookup is runtime
+// checked and fails closed.
+import UIKit
+
+enum LCSetGoInfo {
+    static let version = "1.0.0"
+    static let buildDate = "2026-12-29"
+    static let versionJSONURL = URL(string:
+        "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
+    static let dylibURL = URL(string:
+        "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/LCSetGo.dylib")!
+}
+
+func lcSetGoLog(_ message: String) {
+    let fm = FileManager.default
+    guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    let dir = docs.appending(path: "LCSetGo", directoryHint: .isDirectory)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let line = "\(Date()) \(message)\n"
+    let url = dir.appending(path: "addon.log")
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? line.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+@_cdecl("LCSetGoStart")
+public func lcSetGoStart() {
+    DispatchQueue.main.async {
+        LCSetGoCapsuleController.shared.start()
+    }
+}
+
+// MARK: - Capsule on the App page
+
+final class LCSetGoCapsuleController: NSObject {
+    static let shared = LCSetGoCapsuleController()
+
+    private var capsule: UIView?
+    private weak var hostView: UIView?
+    private var scrollObservation: NSKeyValueObservation?
+    private weak var observedScrollView: UIScrollView?
+    private var lastTopDistance: CGFloat = 0
+    private var capsuleVisible = true
+    private var timer: Timer?
+    private var started = false
+
+    func start() {
+        guard !started else { return }
+        started = true
+        lcSetGoLog("capsule controller started")
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(tabChanged),
+            name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(tabChanged),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
+        // Lightweight watchdog: the App page VC appears after
+        // SwiftUI builds the tab view; poll until attached, then
+        // keep a slow tick to survive host rebuilds of the page.
+        timer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        refresh()
+    }
+
+    @objc private func tabChanged() {
+        DispatchQueue.main.async { [weak self] in self?.refresh() }
+    }
+
+    /// Current host tab tag via the official helper, nil if the
+    /// interface is unavailable (fail closed: hide).
+    private func selectedTab() -> String? {
+        guard let helper = NSClassFromString("LCUITweakHelper") as? NSObject.Type,
+              helper.responds(to: Selector(("selectedTab"))) else { return nil }
+        return helper.perform(Selector(("selectedTab")))?.takeUnretainedValue() as? String
+    }
+
+    private func findAppListViewController() -> UIViewController? {
+        var roots: [UIViewController] = []
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if let root = window.rootViewController { roots.append(root) }
+            }
+        }
+        func search(_ vc: UIViewController) -> UIViewController? {
+            if NSStringFromClass(type(of: vc)).hasSuffix("LCAppListViewController") {
+                return vc
+            }
+            for child in vc.children {
+                if let found = search(child) { return found }
+            }
+            if let presented = vc.presentedViewController {
+                return search(presented)
+            }
+            return nil
+        }
+        for root in roots {
+            if let found = search(root) { return found }
+        }
+        return nil
+    }
+
+    private func findScrollView(in view: UIView) -> UIScrollView? {
+        for sub in view.subviews {
+            if let collection = sub as? UICollectionView { return collection }
+        }
+        for sub in view.subviews {
+            if let found = findScrollView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    private func refresh() {
+        guard selectedTab() == "apps",
+              let appList = findAppListViewController(),
+              appList.isViewLoaded, appList.view.window != nil else {
+            capsule?.isHidden = true
+            return
+        }
+        if hostView !== appList.view || capsule?.superview !== appList.view {
+            attach(to: appList)
+        }
+        capsule?.isHidden = !capsuleVisible
+        if let scroll = findScrollView(in: appList.view), scroll !== observedScrollView {
+            observe(scroll)
+        }
+    }
+
+    private func attach(to appList: UIViewController) {
+        capsule?.removeFromSuperview()
+        let capsule = makeCapsule()
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+        appList.view.addSubview(capsule)
+        NSLayoutConstraint.activate([
+            capsule.topAnchor.constraint(
+                equalTo: appList.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            capsule.trailingAnchor.constraint(
+                equalTo: appList.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            capsule.heightAnchor.constraint(equalToConstant: 36),
+        ])
+        self.capsule = capsule
+        hostView = appList.view
+        capsuleVisible = true
+        lcSetGoLog("capsule attached to App page")
+    }
+
+    private func makeCapsule() -> UIView {
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        blur.layer.cornerRadius = 18
+        blur.layer.cornerCurve = .continuous
+        blur.clipsToBounds = true
+        blur.layer.borderWidth = 0.5
+        blur.layer.borderColor = UIColor.separator.cgColor
+        blur.layer.shadowColor = UIColor.black.cgColor
+        blur.layer.shadowOpacity = 0.12
+        blur.layer.shadowRadius = 6
+        blur.layer.shadowOffset = CGSize(width: 0, height: 2)
+
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(systemName: "gearshape.fill")
+        config.title = "设置"
+        config.imagePadding = 5
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14)
+        config.baseForegroundColor = .label
+        let button = UIButton(configuration: config)
+        button.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        button.accessibilityLabel = "LCSetGo 设置"
+        button.addAction(UIAction { [weak self] _ in self?.openPanel() },
+                         for: .primaryActionTriggered)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        blur.contentView.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.topAnchor.constraint(equalTo: blur.contentView.topAnchor),
+            button.bottomAnchor.constraint(equalTo: blur.contentView.bottomAnchor),
+            button.leadingAnchor.constraint(equalTo: blur.contentView.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: blur.contentView.trailingAnchor),
+        ])
+        return blur
+    }
+
+    // MARK: Scroll hide/show (KVO only, no host hooks)
+
+    private func observe(_ scroll: UIScrollView) {
+        scrollObservation?.invalidate()
+        observedScrollView = scroll
+        lastTopDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
+        scrollObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+            self?.scrollMoved(scrollView)
+        }
+        lcSetGoLog("observing App grid scroll")
+    }
+
+    private func scrollMoved(_ scroll: UIScrollView) {
+        // Distance scrolled away from the very top.
+        let topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
+        let delta = topDistance - lastTopDistance
+        if topDistance <= 24 {
+            setCapsuleVisible(true)          // back at top: show
+        } else if delta > 8, topDistance > 60 {
+            setCapsuleVisible(false)         // scrolling down: hide
+        } else if delta < -8 {
+            setCapsuleVisible(true)          // scrolling up: show
+        }
+        if abs(delta) > 2 { lastTopDistance = topDistance }
+    }
+
+    private func setCapsuleVisible(_ visible: Bool) {
+        guard visible != capsuleVisible, let capsule else {
+            capsuleVisible = visible
+            return
+        }
+        capsuleVisible = visible
+        capsule.isHidden = false
+        UIView.animate(withDuration: 0.25, delay: 0,
+                       options: [.beginFromCurrentState, .allowUserInteraction]) {
+            capsule.alpha = visible ? 1 : 0
+            capsule.transform = visible ? .identity
+                : CGAffineTransform(translationX: 0, y: -12)
+        } completion: { _ in
+            if !visible { capsule.isHidden = true }
+        }
+    }
+
+    private func openPanel() {
+        guard let appList = findAppListViewController(),
+              appList.presentedViewController == nil else { return }
+        let panel = LCSetGoPanelViewController()
+        let nav = UINavigationController(rootViewController: panel)
+        nav.modalPresentationStyle = .pageSheet
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+        }
+        appList.present(nav, animated: true)
+        lcSetGoLog("panel opened")
+    }
+}
+
+// MARK: - Panel: version + update info + online update only
+
+final class LCSetGoPanelViewController: UIViewController {
+    private let statusLabel = UILabel()
+    private let notesLabel = UILabel()
+    private let checkButton = UIButton(type: .system)
+    private let updateButton = UIButton(type: .system)
+    private var latestVersion: String?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "LCSetGo"
+        view.backgroundColor = .systemGroupedBackground
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            systemItem: .done, primaryAction: UIAction { [weak self] _ in
+                self?.dismiss(animated: true)
+            })
+
+        let versionTitle = UILabel()
+        versionTitle.text = "LCSetGo \(LCSetGoInfo.version)"
+        versionTitle.font = .systemFont(ofSize: 22, weight: .bold)
+
+        let versionDetail = UILabel()
+        versionDetail.text = "版本 \(LCSetGoInfo.version)（\(LCSetGoInfo.buildDate)）\nLiveContainer 设置插件"
+        versionDetail.font = .systemFont(ofSize: 15)
+        versionDetail.textColor = .secondaryLabel
+        versionDetail.numberOfLines = 0
+
+        statusLabel.text = "尚未检查更新"
+        statusLabel.font = .systemFont(ofSize: 15)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.numberOfLines = 0
+
+        notesLabel.font = .systemFont(ofSize: 14)
+        notesLabel.textColor = .secondaryLabel
+        notesLabel.numberOfLines = 0
+        notesLabel.isHidden = true
+
+        var checkConfig = UIButton.Configuration.filled()
+        checkConfig.title = "检查更新"
+        checkConfig.cornerStyle = .large
+        checkButton.configuration = checkConfig
+        checkButton.addAction(UIAction { [weak self] _ in self?.checkForUpdate() },
+                              for: .primaryActionTriggered)
+
+        var updateConfig = UIButton.Configuration.filled()
+        updateConfig.title = "立即更新"
+        updateConfig.cornerStyle = .large
+        updateButton.configuration = updateConfig
+        updateButton.isHidden = true
+        updateButton.addAction(UIAction { [weak self] _ in self?.performUpdate() },
+                               for: .primaryActionTriggered)
+
+        let stack = UIStackView(arrangedSubviews: [
+            versionTitle, versionDetail, statusLabel, notesLabel,
+            checkButton, updateButton,
+        ])
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.setCustomSpacing(24, after: versionDetail)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            checkButton.heightAnchor.constraint(equalToConstant: 48),
+            updateButton.heightAnchor.constraint(equalToConstant: 48),
+        ])
+    }
+
+    // MARK: Update check / install (SourceBox plugin route)
+
+    private func checkForUpdate() {
+        setBusy(true, status: "正在检查更新…")
+        Task { @MainActor in
+            do {
+                let (data, response) = try await URLSession.shared.data(from: LCSetGoInfo.versionJSONURL)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                guard status == 200,
+                      let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let remote = object["version"] as? String else {
+                    throw NSError(domain: "LCSetGo", code: status,
+                                  userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(status)"])
+                }
+                let notes = object["notes"] as? String ?? ""
+                latestVersion = remote
+                if Self.isVersion(remote, newerThan: LCSetGoInfo.version) {
+                    statusLabel.text = "发现新版 \(remote)（当前 \(LCSetGoInfo.version)）"
+                    updateButton.isHidden = false
+                    var config = updateButton.configuration
+                    config?.title = "更新到 \(remote)"
+                    updateButton.configuration = config
+                } else {
+                    statusLabel.text = "已是最新版 \(LCSetGoInfo.version)"
+                    updateButton.isHidden = true
+                }
+                notesLabel.text = notes.isEmpty ? nil : "更新信息：\(notes)"
+                notesLabel.isHidden = notes.isEmpty
+                lcSetGoLog("update check remote=\(remote) current=\(LCSetGoInfo.version)")
+            } catch {
+                statusLabel.text = "检查更新失败：\(error.localizedDescription)"
+                lcSetGoLog("update check failed: \(error.localizedDescription)")
+            }
+            setBusy(false)
+        }
+    }
+
+    private func performUpdate() {
+        let target = latestVersion ?? ""
+        setBusy(true, status: "正在下载 LCSetGo \(target)…")
+        Task { @MainActor in
+            do {
+                let (data, response) = try await URLSession.shared.data(from: LCSetGoInfo.dylibURL)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                guard status == 200, data.count > 10_000 else {
+                    throw NSError(domain: "LCSetGo", code: status,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                                "插件更新下载失败：服务器返回 \(status)，请重试"])
+                }
+                let fm = FileManager.default
+                let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let addOns = docs.appending(path: "Tweaks", directoryHint: .isDirectory)
+                    .appending(path: "UIAddOns", directoryHint: .isDirectory)
+                try fm.createDirectory(at: addOns, withIntermediateDirectories: true)
+                let staging = addOns.appending(path: "LCSetGo-new.dylib")
+                try data.write(to: staging, options: [.atomic])
+                // Sign with LC's own signer, same as module-page import.
+                guard let utilsClass = NSClassFromString("LCUtils") as? NSObject.Type,
+                      utilsClass.responds(to: Selector(("signFilesWithURLs:completionHandler:"))) else {
+                    throw NSError(domain: "LCSetGo", code: -2,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                                "新版已下载到 Tweaks/UIAddOns/LCSetGo-new.dylib，但当前 LiveContainer 无签名接口：请在模块页 UIAddOns 删旧 LCSetGo.dylib 后导入它，再重启 LiveContainer"])
+                }
+                let signed: (Bool, String?) = await withCheckedContinuation { continuation in
+                    let block: @convention(block) (Bool, NSError?) -> Void = { success, error in
+                        continuation.resume(returning: (success, error?.localizedDescription))
+                    }
+                    _ = utilsClass.perform(
+                        Selector(("signFilesWithURLs:completionHandler:")),
+                        with: [staging] as NSArray, with: block)
+                }
+                guard signed.0 else {
+                    throw NSError(domain: "LCSetGo", code: -3,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                                "插件签名失败：\(signed.1 ?? "未知错误")。新版已留在 Tweaks/UIAddOns/LCSetGo-new.dylib，可在模块页手动导入"])
+                }
+                let dest = addOns.appending(path: "LCSetGo.dylib")
+                if fm.fileExists(atPath: dest.path) {
+                    _ = try fm.replaceItemAt(dest, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: dest)
+                }
+                lcSetGoLog("self-update installed version=\(target), pending restart")
+                setBusy(false)
+                statusLabel.text = "LCSetGo_\(target) 更新完毕，需重启LC生效"
+                updateButton.isHidden = true
+                presentRestartAlert(version: target)
+            } catch {
+                statusLabel.text = error.localizedDescription
+                lcSetGoLog("self-update failed: \(error.localizedDescription)")
+                setBusy(false)
+            }
+        }
+    }
+
+    private func presentRestartAlert(version: String) {
+        let alert = UIAlertController(
+            title: "LCSetGo 更新完毕",
+            message: "LCSetGo_\(version) 更新完毕，立即重启将自动重新打开 LiveContainer",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "稍后重启", style: .cancel))
+        alert.addAction(UIAlertAction(title: "立即重启", style: .default) { _ in
+            Self.relaunchHost()
+        })
+        present(alert, animated: true)
+    }
+
+    /// LC's own proven relaunch route (via SourceBox 1.0.114):
+    /// LSApplicationWorkspace open own bundle ID, kill in the
+    /// completion; livecontainer:// as fallback.
+    private static func relaunchHost() {
+        func terminate() {
+            lcSetGoLog("restart: terminating pid=\(getpid())")
+            raise(SIGKILL); kill(getpid(), SIGKILL); _exit(0)
+        }
+        let bid = Bundle.main.bundleIdentifier ?? ""
+        var killed = false
+        func killOnce(_ why: String) {
+            guard !killed else { return }
+            killed = true
+            lcSetGoLog("restart: kill why=\(why)")
+            terminate()
+        }
+        func urlRoute() {
+            guard let url = URL(string: "livecontainer://") else { killOnce("no-url"); return }
+            UIApplication.shared.open(url, options: [:]) { ok in
+                lcSetGoLog("restart: url open accepted=\(ok)")
+                killOnce("url")
+            }
+        }
+        if let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+           let cfgClass = NSClassFromString("_LSOpenConfiguration") as? NSObject.Type,
+           let ws = wsClass.perform(Selector(("defaultWorkspace")))?.takeUnretainedValue() as? NSObject,
+           ws.responds(to: Selector(("openApplicationWithBundleIdentifier:configuration:completionHandler:"))) {
+            let cfg = cfgClass.init()
+            let sel = Selector(("openApplicationWithBundleIdentifier:configuration:completionHandler:"))
+            typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject,
+                                               @escaping (Bool, NSError?) -> Void) -> Void
+            let fn = unsafeBitCast(ws.method(for: sel), to: OpenFn.self)
+            for _ in 0..<2 {
+                fn(ws, sel, bid as NSString, cfg) { ok, error in
+                    if ok { killOnce("workspace") }
+                    else {
+                        lcSetGoLog("restart: workspace failed \(error?.localizedDescription ?? "?")")
+                        urlRoute()
+                    }
+                }
+            }
+        } else {
+            urlRoute()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { killOnce("timeout") }
+    }
+
+    private func setBusy(_ busy: Bool, status: String? = nil) {
+        if let status { statusLabel.text = status }
+        checkButton.isEnabled = !busy
+        updateButton.isEnabled = !busy
+    }
+
+    static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        func parts(_ version: String) -> [Int] {
+            version.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let a = parts(candidate), b = parts(current)
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
