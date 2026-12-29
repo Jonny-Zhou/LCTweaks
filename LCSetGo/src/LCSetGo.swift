@@ -1,4 +1,4 @@
-// LCSetGo 1.0.6 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.7 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.6"
+    static let version = "1.0.7"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -92,6 +92,18 @@ final class LCSetGoCapsuleController: NSObject {
     private var displayLink: CADisplayLink?
     private weak var appListVC: UIViewController?
     private weak var largeTitleLabelRef: UILabel?
+    /// 1.0.7: capsule mounted inside the system's large-title
+    /// container view. Every computed-anchor attempt (label
+    /// frame 1.0.3, bar height 1.0.5, bar+alpha 1.0.6) left
+    /// the capsule visibly out of step with "App" — Jonny's
+    /// 1.0.6 recording shows it fading in place while the
+    /// title travels up into the bar. The container is what
+    /// the system itself moves/scales/fades/clips during the
+    /// collapse, so a subview pinned to its right edge on the
+    /// label's centerY inherits the exact trajectory for free.
+    /// nil = container not found, 1.0.6 fallback path runs.
+    private weak var largeTitleContainer: UIView?
+    private var containerMode = false
     private var lastSyncLogTime: TimeInterval = 0
     private var lastLoggedCenterY: CGFloat = -999
     private var lastLoggedAlpha: CGFloat = -999
@@ -182,8 +194,17 @@ final class LCSetGoCapsuleController: NSObject {
         }
         displayLink?.isPaused = false
         appListVC = appList
-        if hostView !== navView || capsule?.superview !== navView {
-            attach(to: appList, navView: navView)
+        // 1.0.7: prefer mounting inside the large-title
+        // container; retry on every watchdog tick so a
+        // container rebuilt by the system (tab switch,
+        // rotation) gets the capsule back, and a container
+        // that only appears after first layout upgrades the
+        // fallback mount. Fail closed to the 1.0.6 path.
+        if !attachToLargeTitleContainer(appList: appList) {
+            containerMode = false
+            if hostView !== navView || capsule?.superview !== navView {
+                attach(to: appList, navView: navView)
+            }
         }
         if let scroll = findScrollView(in: appList.view) {
             topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
@@ -218,6 +239,90 @@ final class LCSetGoCapsuleController: NSObject {
         expandedBarHeight = 0
         largeTitleLabelRef = nil
         lcSetGoLog("capsule attached to navigation view")
+    }
+
+    /// Find the system's large-title container in the nav bar
+    /// hierarchy: a view whose class name mentions LargeTitle
+    /// (e.g. _UINavigationBarLargeTitleView) and which contains
+    /// the large-title label. Fallback: the label's nearest
+    /// ancestor below the nav bar itself. LC upstream confirms
+    /// the setup this relies on: UIKit UINavigationController,
+    /// prefersLargeTitles + largeTitleDisplayMode .always,
+    /// stacked search bar hiding on scroll
+    /// (LCAppListViewController.viewDidLoad).
+    private func findLargeTitleContainer(
+        in navBar: UINavigationBar, label: UILabel?) -> UIView? {
+        var named: UIView?
+        func walk(_ view: UIView) {
+            for sub in view.subviews {
+                if NSStringFromClass(type(of: sub)).contains("LargeTitle") {
+                    if let label, sub === label || label.isDescendant(of: sub) {
+                        named = sub
+                        return
+                    }
+                    if named == nil { named = sub }
+                }
+                walk(sub)
+                if named != nil, label == nil { return }
+            }
+        }
+        walk(navBar)
+        if let named { return named }
+        // Nearest ancestor container of the label, stopping
+        // below the nav bar (never mount on the bar itself).
+        if let parent = label?.superview, parent !== navBar {
+            return parent
+        }
+        return nil
+    }
+
+    /// Mount the capsule inside the large-title container,
+    /// right-aligned on the label's centerY. The system then
+    /// moves/scales/fades/clips it together with "App" — no
+    /// trajectory math. Returns false (fail closed) when no
+    /// container/label is found; caller runs the 1.0.6 path.
+    @discardableResult
+    private func attachToLargeTitleContainer(appList: UIViewController) -> Bool {
+        guard let navBar = appList.navigationController?.navigationBar,
+              let label = largeTitleLabel(in: navBar),
+              let container = findLargeTitleContainer(in: navBar, label: label),
+              container.window != nil else {
+            return false
+        }
+        if containerMode, capsule?.superview === container {
+            capsule?.isHidden = false
+            return true
+        }
+        capsule?.removeFromSuperview()
+        let capsule = makeCapsule()
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+        // The container may ship with interaction disabled
+        // (title is not tappable); the capsule button needs
+        // the hit-test path open. Only the container's own
+        // bounds are affected — the title row, nothing else.
+        let wasInteractive = container.isUserInteractionEnabled
+        container.isUserInteractionEnabled = true
+        container.addSubview(capsule)
+        NSLayoutConstraint.activate([
+            capsule.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+            capsule.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor, constant: -16),
+            capsule.widthAnchor.constraint(equalToConstant: 36),
+            capsule.heightAnchor.constraint(equalToConstant: 36),
+        ])
+        self.capsule = capsule
+        largeTitleContainer = container
+        containerMode = true
+        capsule.alpha = 1
+        capsule.isHidden = false
+        capsule.transform = .identity
+        lcSetGoLog("capsule mounted in large-title container "
+            + "class=\(NSStringFromClass(type(of: container))) "
+            + "containerFrame=\(container.frame) "
+            + "containerWasInteractive=\(wasInteractive) "
+            + "clipsToBounds=\(container.clipsToBounds) "
+            + "labelFrame=\(label.frame)")
+        return true
     }
 
     /// Large-title label inside the navigation bar (big bold
@@ -300,6 +405,36 @@ final class LCSetGoCapsuleController: NSObject {
     /// The label is also sampled at rest to place the capsule
     /// exactly on the "App" row.
     private func syncCapsule() {
+        // 1.0.7 container mode: the system drives position,
+        // scale, alpha and clipping via the container. All
+        // that remains here is touch gating (an invisible
+        // capsule must not swallow taps once the title has
+        // collapsed) and a throttled对照 log. If the system
+        // rebuilt the container under us, the watchdog
+        // refresh re-mounts; until then fail closed (hidden).
+        if containerMode {
+            guard let capsule, let container = largeTitleContainer,
+                  capsule.superview === container,
+                  container.window != nil else {
+                capsule?.isHidden = true
+                return
+            }
+            let alpha = effectiveAlpha(of: container)
+            capsule.isUserInteractionEnabled = alpha > 0.5
+            let now = Date().timeIntervalSince1970
+            if now - lastSyncLogTime >= 0.4,
+               abs(alpha - lastLoggedAlpha) >= 0.1 {
+                lastSyncLogTime = now
+                lastLoggedAlpha = alpha
+                lcSetGoLog("capsule sync mode=container "
+                    + "class=\(NSStringFromClass(type(of: container))) "
+                    + "containerFrame=\(container.frame) "
+                    + "capsuleFrame=\(capsule.frame) "
+                    + "containerAlpha=\(String(format: "%.2f", alpha)) "
+                    + "topDistance=\(Int(topDistance))")
+            }
+            return
+        }
         guard let capsule, let navView = hostView,
               let appList = appListVC,
               let navBar = appList.navigationController?.navigationBar else { return }
