@@ -1,3 +1,14 @@
+// LCSetGo 1.17.0 — panel switches for the grid
+// decorations (Jonny: 在面板里，加上两个开关吧。
+// 多任务标识、软件版本): 多任务标识 controls the
+// running green dot, 软件版本 the version under
+// the name; both default ON (unset key = on, so
+// 1.16.x users keep the always-on look). Panel
+// grid grows to six cards (3 rows), same card
+// style. The 0.7s tick re-asserts visibility, so
+// flipping a switch off hides existing dots /
+// version labels on the next tick.
+//
 // LCSetGo 1.16.1 — running dot bigger + tucked
 // in (Jonny: 有一点点小、偏左上悬空): diameter
 // 12 -> 18 (1.5x), center pressed onto the icon's
@@ -309,7 +320,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.16.1"
+    static let version = "1.17.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -673,6 +684,29 @@ final class LCSetGoGuestLights {
     }
 }
 
+// MARK: - App-grid decoration switches (1.17.0)
+//
+// 多任务标识 (running green dot) + 软件版本
+// (version under the name). Standard defaults,
+// default ON: an unset key reads as on, matching
+// the 1.16.x always-on behavior.
+enum LCSetGoGridDecor {
+    static let dotDefaultsKey = "LCSetGoRunningDot"
+    static let versionDefaultsKey = "LCSetGoAppVersion"
+
+    static var dotEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: dotDefaultsKey) == nil
+            || defaults.bool(forKey: dotDefaultsKey)
+    }
+
+    static var versionEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: versionDefaultsKey) == nil
+            || defaults.bool(forKey: versionDefaultsKey)
+    }
+}
+
 // MARK: - Capsule on the App page
 
 final class LCSetGoCapsuleController: NSObject {
@@ -963,6 +997,10 @@ final class LCSetGoCapsuleController: NSObject {
             return nil
         }
         guard let collection = findCollection(appList.view) else { return }
+        // 1.17.0 switches (default on): off hides the
+        // existing subviews on this tick, no rescan.
+        let showDot = LCSetGoGridDecor.dotEnabled
+        let showVersion = LCSetGoGridDecor.versionEnabled
         let running = LCSetGoQuickDock.runningNames
         var decorated = 0
         var dotted = 0
@@ -1007,7 +1045,8 @@ final class LCSetGoCapsuleController: NSObject {
             versionLabel.frame = CGRect(
                 x: 1, y: icon.frame.maxY + 21,
                 width: content.bounds.width - 2, height: 12)
-            if let version = versionForApp(named: name) {
+            if showVersion,
+               let version = versionForApp(named: name) {
                 versionLabel.text = version
                 versionLabel.isHidden = false
                 versioned += 1
@@ -1037,13 +1076,15 @@ final class LCSetGoCapsuleController: NSObject {
             dot.frame = CGRect(
                 x: icon.frame.minX - 4, y: icon.frame.minY - 4,
                 width: 18, height: 18)
-            dot.isHidden = !running.contains(name)
+            dot.isHidden = !showDot || !running.contains(name)
             if !dot.isHidden { dotted += 1 }
             content.bringSubviewToFront(versionLabel)
             content.bringSubviewToFront(dot)
         }
         let state = "cells=\(decorated) running=\(dotted) "
-            + "versioned=\(versioned) runningNames=\(running.sorted())"
+            + "versioned=\(versioned) dotSwitch=\(showDot) "
+            + "versionSwitch=\(showVersion) "
+            + "runningNames=\(running.sorted())"
         if state != lastGridDecorLog {
             lastGridDecorLog = state
             lcSetGoLog("app grid decor \(state)")
@@ -2938,6 +2979,28 @@ final class LCSetGoPanelViewController: UIViewController {
             LCSetGoTrafficLights.switchFlipped()
         }, for: .valueChanged)
 
+        // 1.17.0 (Jonny): 多任务标识 + 软件版本
+        // switches for the App-grid decorations,
+        // both default on; the 0.7s tick hides the
+        // dots / version labels when flipped off.
+        let dotSwitch = UISwitch()
+        dotSwitch.isOn = LCSetGoGridDecor.dotEnabled
+        dotSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoGridDecor.dotDefaultsKey)
+            lcSetGoLog("running dot switch=\(toggle.isOn)")
+        }, for: .valueChanged)
+
+        let versionSwitch = UISwitch()
+        versionSwitch.isOn = LCSetGoGridDecor.versionEnabled
+        versionSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoGridDecor.versionDefaultsKey)
+            lcSetGoLog("app version switch=\(toggle.isOn)")
+        }, for: .valueChanged)
+
         // 1.9.0: global copy install. 1.9.2 (Jonny):
         // 安装 (blue) / 已安装 (green) / 卸载 (red)
         // capsules in the 检查更新 style, below the
@@ -2978,9 +3041,17 @@ final class LCSetGoPanelViewController: UIViewController {
             makeCard(title: "窗口控制按钮（单窗口）",
                      symbol: "rectangle",
                      control: globalButtons))
+        // 1.17.0: third row, six cards total.
+        let gridRow3 = makeRow(
+            makeCard(title: "多任务标识",
+                     symbol: "circle.fill",
+                     control: dotSwitch),
+            makeCard(title: "软件版本",
+                     symbol: "tag",
+                     control: versionSwitch))
 
         let stack = UIStackView(arrangedSubviews: [
-            versionRow, gridRow1, gridRow2,
+            versionRow, gridRow1, gridRow2, gridRow3,
         ])
         stack.axis = .vertical
         stack.spacing = 10
