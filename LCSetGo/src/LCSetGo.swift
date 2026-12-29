@@ -1,4 +1,27 @@
-// LCSetGo 1.19.0 — 5-tap hidden toggle +
+// LCSetGo 1.19.1 — version flicker, round 2
+// (Jonny device 1.19.0: 显示隐藏app时，版本号
+// 还是会闪一下). Root: unlock flip makes the
+// host reloadData (animateChanges is false when
+// unlocked changes, LCAppListView.update), so
+// every cell is re-dequeued; prepareForReuse
+// (ours, 1.19.0) clears the version text, and
+// the earliest burst redecorate is 0.05s later
+// — at least one rendered frame with no version,
+// then it pops back = the flash. Fix: decorate
+// synchronously inside the cell's OWN
+// layoutSubviews (upstream overrides it; hook
+// subclass-only like prepareForReuse). Order on
+// reload: dequeue -> prepareForReuse -> host
+// configure (name/icon set, setNeedsLayout) ->
+// layoutSubviews (host sets icon/name frames,
+// then we set version/dot) -> first render.
+// Version is present in the first frame, no
+// blank frame, no pop-in. Tick/burst stay as
+// backstop. Layout path reads the cached
+// version map only (no Info.plist scan inside
+// layout); the 0.7s tick keeps the cache fresh.
+//
+//// LCSetGo 1.19.0 — 5-tap hidden toggle +
 // version-label flicker fix (Jonny device video:
 // 都改成5下吧，感觉3下隐私性不高；显示/隐藏时
 // 版本号刷新重影). Blank AND footer now need 5
@@ -413,7 +436,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.19.0"
+    static let version = "1.19.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -1381,108 +1404,14 @@ final class LCSetGoCapsuleController: NSObject,
         for cell in collection.visibleCells
         where NSStringFromClass(type(of: cell))
             .hasSuffix("LCAppIconCell") {
-            let content = cell.contentView
-            guard let nameLabel = content.subviews
-                    .compactMap({ $0 as? UILabel })
-                    .first(where: {
-                        $0.tag != Self.versionLabelTag
-                            && !($0.text ?? "").isEmpty
-                    }),
-                  let name = nameLabel.text,
-                  let icon = content.subviews
-                    .compactMap({ $0 as? UIImageView })
-                    .max(by: {
-                        $0.bounds.width * $0.bounds.height
-                            < $1.bounds.width * $1.bounds.height
-                    }),
-                  icon.bounds.width > 20
+            guard let result = decorateCell(
+                cell, showDot: showDot,
+                showVersion: showVersion,
+                running: running, cachedOnly: false)
             else { continue }
             decorated += 1
-            installReuseClearHook(on: type(of: cell))
-            // 1.19.0: no implicit layer animation
-            // while the host batch-updates show/hide.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            defer { CATransaction.commit() }
-            // Dedupe: a reused cell must never carry
-            // two of our labels/dots (ghost overlap).
-            for tag in [Self.versionLabelTag,
-                        Self.runningDotTag] {
-                let tagged = content.subviews.filter {
-                    $0.tag == tag
-                }
-                for extra in tagged.dropFirst() {
-                    extra.removeFromSuperview()
-                }
-            }
-
-            // Version under the name.
-            let versionLabel: UILabel
-            if let existing = content.viewWithTag(
-                Self.versionLabelTag) as? UILabel {
-                versionLabel = existing
-            } else {
-                versionLabel = UILabel()
-                versionLabel.tag = Self.versionLabelTag
-                versionLabel.textAlignment = .center
-                versionLabel.font = .systemFont(ofSize: 10)
-                versionLabel.textColor = .secondaryLabel
-                versionLabel.adjustsFontSizeToFitWidth = true
-                versionLabel.minimumScaleFactor = 0.8
-                versionLabel.isUserInteractionEnabled = false
-                content.addSubview(versionLabel)
-            }
-            let versionFrame = CGRect(
-                x: 1, y: icon.frame.maxY + 21,
-                width: content.bounds.width - 2, height: 12)
-            if versionLabel.frame != versionFrame {
-                versionLabel.frame = versionFrame
-            }
-            // Change-only mutation (1.19.0): setting
-            // the same text/visibility every tick
-            // redraws mid host-animation = flicker.
-            let wantedText = showVersion
-                ? versionForApp(named: name) : nil
-            if versionLabel.text != wantedText {
-                versionLabel.text = wantedText
-            }
-            let versionHidden = wantedText == nil
-            if versionLabel.isHidden != versionHidden {
-                versionLabel.isHidden = versionHidden
-            }
-            if !versionHidden { versioned += 1 }
-
-            // Running dot, icon top-left.
-            let dot: UIView
-            if let existing = content.viewWithTag(
-                Self.runningDotTag) {
-                dot = existing
-            } else {
-                dot = UIView()
-                dot.tag = Self.runningDotTag
-                dot.backgroundColor = .systemGreen
-                dot.layer.borderColor = UIColor.white.cgColor
-                dot.layer.borderWidth = 2.5
-                dot.layer.cornerRadius = 9
-                dot.isUserInteractionEnabled = false
-                content.addSubview(dot)
-            }
-            // 18pt (1.5x), center on the icon's
-            // top-left rounded corner (min + 5),
-            // tucked in instead of floating out.
-            let dotFrame = CGRect(
-                x: icon.frame.minX - 4, y: icon.frame.minY - 4,
-                width: 18, height: 18)
-            if dot.frame != dotFrame { dot.frame = dotFrame }
-            let dotHidden = !showDot || !running.contains(name)
-            if dot.isHidden != dotHidden {
-                dot.isHidden = dotHidden
-            }
-            if !dot.isHidden { dotted += 1 }
-            if content.subviews.last !== dot {
-                content.bringSubviewToFront(versionLabel)
-                content.bringSubviewToFront(dot)
-            }
+            if result.dotted { dotted += 1 }
+            if result.versioned { versioned += 1 }
         }
         let state = "cells=\(decorated) running=\(dotted) "
             + "versioned=\(versioned) dotSwitch=\(showDot) "
@@ -1502,6 +1431,122 @@ final class LCSetGoCapsuleController: NSObject,
             lastUnlockedForDecor = unlocked
             if !first { scheduleDecorBurst() }
         }
+    }
+
+
+    /// Single-cell decoration, shared by the tick
+    /// and the layoutSubviews hook (1.19.1).
+    /// Returns nil when the cell doesn't look like
+    /// a configured app cell (fail-closed).
+    @discardableResult
+    private func decorateCell(
+        _ cell: UICollectionViewCell,
+        showDot: Bool, showVersion: Bool,
+        running: Set<String>, cachedOnly: Bool
+    ) -> (dotted: Bool, versioned: Bool)? {
+        let content = cell.contentView
+        guard let nameLabel = content.subviews
+                .compactMap({ $0 as? UILabel })
+                .first(where: {
+                    $0.tag != Self.versionLabelTag
+                        && !($0.text ?? "").isEmpty
+                }),
+              let name = nameLabel.text,
+              let icon = content.subviews
+                .compactMap({ $0 as? UIImageView })
+                .max(by: {
+                    $0.bounds.width * $0.bounds.height
+                        < $1.bounds.width * $1.bounds.height
+                }),
+              icon.bounds.width > 20
+        else { return nil }
+        installReuseClearHook(on: type(of: cell))
+        installCellLayoutHook(on: type(of: cell))
+        // 1.19.0: no implicit layer animation
+        // while the host batch-updates show/hide.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        // Dedupe: a reused cell must never carry
+        // two of our labels/dots (ghost overlap).
+        for tag in [Self.versionLabelTag,
+                    Self.runningDotTag] {
+            let tagged = content.subviews.filter {
+                $0.tag == tag
+            }
+            for extra in tagged.dropFirst() {
+                extra.removeFromSuperview()
+            }
+        }
+
+        // Version under the name.
+        let versionLabel: UILabel
+        if let existing = content.viewWithTag(
+            Self.versionLabelTag) as? UILabel {
+            versionLabel = existing
+        } else {
+            versionLabel = UILabel()
+            versionLabel.tag = Self.versionLabelTag
+            versionLabel.textAlignment = .center
+            versionLabel.font = .systemFont(ofSize: 10)
+            versionLabel.textColor = .secondaryLabel
+            versionLabel.adjustsFontSizeToFitWidth = true
+            versionLabel.minimumScaleFactor = 0.8
+            versionLabel.isUserInteractionEnabled = false
+            content.addSubview(versionLabel)
+        }
+        let versionFrame = CGRect(
+            x: 1, y: icon.frame.maxY + 21,
+            width: content.bounds.width - 2, height: 12)
+        if versionLabel.frame != versionFrame {
+            versionLabel.frame = versionFrame
+        }
+        // Change-only mutation (1.19.0): setting
+        // the same text/visibility every tick
+        // redraws mid host-animation = flicker.
+        let wantedText = showVersion
+            ? versionForApp(named: name,
+                          cachedOnly: cachedOnly) : nil
+        if versionLabel.text != wantedText {
+            versionLabel.text = wantedText
+        }
+        let versionHidden = wantedText == nil
+        if versionLabel.isHidden != versionHidden {
+            versionLabel.isHidden = versionHidden
+        }
+
+        // Running dot, icon top-left.
+        let dot: UIView
+        if let existing = content.viewWithTag(
+            Self.runningDotTag) {
+            dot = existing
+        } else {
+            dot = UIView()
+            dot.tag = Self.runningDotTag
+            dot.backgroundColor = .systemGreen
+            dot.layer.borderColor = UIColor.white.cgColor
+            dot.layer.borderWidth = 2.5
+            dot.layer.cornerRadius = 9
+            dot.isUserInteractionEnabled = false
+            content.addSubview(dot)
+        }
+        // 18pt (1.5x), center on the icon's
+        // top-left rounded corner (min + 5),
+        // tucked in instead of floating out.
+        let dotFrame = CGRect(
+            x: icon.frame.minX - 4, y: icon.frame.minY - 4,
+            width: 18, height: 18)
+        if dot.frame != dotFrame { dot.frame = dotFrame }
+        let dotHidden = !showDot || !running.contains(name)
+        if dot.isHidden != dotHidden {
+            dot.isHidden = dotHidden
+        }
+        if content.subviews.last !== dot {
+            content.bringSubviewToFront(versionLabel)
+            content.bringSubviewToFront(dot)
+        }
+        return (dotted: !dot.isHidden,
+                versioned: !versionHidden)
     }
 
     private var lastUnlockedForDecor: Bool?
@@ -1564,6 +1609,70 @@ final class LCSetGoCapsuleController: NSObject,
         } else {
             lcSetGoLog("grid reuse hook skipped (add failed)")
         }
+    }
+
+
+    private var layoutHookInstalled = false
+    private var inLayoutDecor = false
+
+    /// 1.19.1: synchronous decoration in the
+    /// cell's OWN layoutSubviews (upstream
+    /// overrides it; subclass-only, fail-closed,
+    /// same pattern as prepareForReuse). Runs
+    /// after host configure + host layout, before
+    /// the cell's first render after reloadData,
+    /// so the version never blanks/pops on
+    /// show/hide. Change-only mutation inside
+    /// decorateCell keeps repeat layouts cheap;
+    /// reentrancy guard for safety.
+    private func installCellLayoutHook(on cls: AnyClass) {
+        guard !layoutHookInstalled else { return }
+        layoutHookInstalled = true
+        let sel = #selector(UIView.layoutSubviews)
+        guard let method = class_getInstanceMethod(
+            cls, sel) else {
+            lcSetGoLog("grid layout hook skipped: "
+                + "layoutSubviews not found")
+            return
+        }
+        var count: UInt32 = 0
+        let methods = class_copyMethodList(cls, &count)
+        var own = false
+        if let methods {
+            for i in 0..<Int(count)
+            where method_getName(methods[i]) == sel {
+                own = true
+            }
+            free(methods)
+        }
+        guard own else {
+            lcSetGoLog("grid layout hook skipped: "
+                + "not own layoutSubviews")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c)
+            (NSObject, Selector) -> Void
+        let block: @convention(block) (NSObject) -> Void = {
+            [weak self] obj in
+            unsafeBitCast(original, to: Fn.self)(obj, sel)
+            guard let self, !self.inLayoutDecor,
+                  let cell = obj as? UICollectionViewCell,
+                  cell.window != nil
+            else { return }
+            self.inLayoutDecor = true
+            defer { self.inLayoutDecor = false }
+            self.decorateCell(
+                cell,
+                showDot: LCSetGoGridDecor.dotEnabled,
+                showVersion: LCSetGoGridDecor.versionEnabled,
+                running: LCSetGoQuickDock.runningNames,
+                cachedOnly: true)
+        }
+        method_setImplementation(
+            method, imp_implementationWithBlock(block))
+        lcSetGoLog("grid layout hook installed "
+            + "(own layoutSubviews)")
     }
 
     private func scheduleDecorBurst() {
@@ -1768,8 +1877,15 @@ final class LCSetGoCapsuleController: NSObject,
     /// install's version appears within that).
     /// Duplicate names with differing versions are
     /// ambiguous: no version rather than a wrong one.
-    private func versionForApp(named name: String) -> String? {
-        if Date().timeIntervalSince(versionScanAt) > 15 {
+    private func versionForApp(
+        named name: String, cachedOnly: Bool = false
+    ) -> String? {
+        // Layout path (1.19.1) never scans plists;
+        // the tick keeps the cache fresh. Empty
+        // cache (first layout before any tick)
+        // scans once so versions aren't blank.
+        if !cachedOnly || versionByName.isEmpty,
+           Date().timeIntervalSince(versionScanAt) > 15 {
             scanAppVersions()
         }
         return versionByName[name]
