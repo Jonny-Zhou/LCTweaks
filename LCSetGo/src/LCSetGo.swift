@@ -1,4 +1,4 @@
-// LCSetGo 1.0.2 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.3 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.2"
+    static let version = "1.0.3"
     static let buildDate = "2026-12-29"
     static let versionJSONURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
@@ -58,13 +58,27 @@ final class LCSetGoCapsuleController: NSObject {
     private var scrollObservation: NSKeyValueObservation?
     private weak var observedScrollView: UIScrollView?
     /// Capsule centerY on the large-title row (scroll distance 0)
-    /// and at the top button row (fully pushed up). Scroll moves
-    /// the capsule 1:1 between the two, like the large title
-    /// being pushed up by the search bar (1.0.2).
+    /// and at the top button row (fully pushed up). 1.0.3: the
+    /// capsule no longer derives its position from the scroll
+    /// offset formula — it copies the large-title label's actual
+    /// centerY and effective alpha every KVO tick, so it moves
+    /// exactly like "App" being pushed up by the search bar.
+    /// The offset formula only remains as a fallback for when
+    /// the label cannot be found at all.
     private var baseCenterY: CGFloat = 120
+    private var baseSampled = false
     private var topCenterY: CGFloat = 70
     private var topDistance: CGFloat = 0
-    private var loggedFrame = ""
+    private weak var appListVC: UIViewController?
+    private weak var largeTitleLabelRef: UILabel?
+    /// Last label sighting, to extrapolate if the system hides
+    /// or removes the label once fully collapsed.
+    private var lastLabelCenterY: CGFloat = 0
+    private var lastLabelAlpha: CGFloat = 1
+    private var lastLabelTopDistance: CGFloat = 0
+    private var hasLastLabel = false
+    private var lastSyncLogTime: TimeInterval = 0
+    private var lastLoggedCenterY: CGFloat = -999
     private var timer: Timer?
     private var started = false
 
@@ -143,14 +157,15 @@ final class LCSetGoCapsuleController: NSObject {
             capsule?.isHidden = true
             return
         }
+        appListVC = appList
         if hostView !== navView || capsule?.superview !== navView {
             attach(to: appList, navView: navView)
         }
-        positionCapsule(appList: appList, navView: navView)
         if let scroll = findScrollView(in: appList.view) {
+            topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
             if scroll !== observedScrollView { observe(scroll) }
-            else { scrollMoved(scroll) }
         }
+        syncCapsule()
     }
 
     /// The large title lives in the navigation bar, above the App
@@ -175,90 +190,155 @@ final class LCSetGoCapsuleController: NSObject {
         ])
         self.capsule = capsule
         hostView = navView
-        topDistance = 0
+        baseSampled = false
+        hasLastLabel = false
+        largeTitleLabelRef = nil
         lcSetGoLog("capsule attached to navigation view")
     }
 
-    /// Large-title label inside the navigation bar (big bold font),
-    /// nil while collapsed or if the host layout changed.
+    /// Large-title label inside the navigation bar (big bold
+    /// font). 1.0.3: do NOT filter on alpha/hidden — a fading
+    /// label is exactly what the capsule must track. Prefer a
+    /// visible candidate when several match.
     private func largeTitleLabel(in navBar: UINavigationBar) -> UILabel? {
+        if let cached = largeTitleLabelRef,
+           cached.window != nil, cached.superview != nil,
+           cached.font.pointSize >= 28 {
+            return cached
+        }
         var best: UILabel?
+        var bestScore: CGFloat = -1
         func walk(_ view: UIView) {
             if let label = view as? UILabel,
                label.font.pointSize >= 28,
                !(label.text ?? "").isEmpty,
-               label.alpha > 0.1, !label.isHidden,
                label.bounds.height > 20 {
-                if best == nil || label.font.pointSize > (best?.font.pointSize ?? 0) {
+                let score = label.font.pointSize
+                    + (label.alpha > 0.1 && !label.isHidden ? 100 : 0)
+                if score > bestScore {
+                    bestScore = score
                     best = label
                 }
             }
             for sub in view.subviews { walk(sub) }
         }
         walk(navBar)
+        largeTitleLabelRef = best
         return best
     }
 
-    private func positionCapsule(appList: UIViewController, navView: UIView) {
-        guard let capsule else { return }
-        navView.bringSubviewToFront(capsule)
-        // Top button row center: safe area top + half the 44pt bar.
-        topCenterY = navView.safeAreaInsets.top + 22
-        var source = "fallback"
-        if topDistance < 4,
-           let navBar = appList.navigationController?.navigationBar,
-           let label = largeTitleLabel(in: navBar) {
-            // Align with the large title row itself. Only sampled
-            // at the top: mid-scroll the label itself is moving,
-            // and the cached base row must stay put so the capsule
-            // can track the scroll 1:1 against it.
-            baseCenterY = label.convert(label.bounds, to: navView).midY
-            source = "largeTitle '\(label.text ?? "")'"
-        } else if topDistance < 4 {
-            // No label (layout changed): estimate the large-title
-            // row from the safe area — small bar (44) plus half
-            // the large-title row (~26) below it.
-            baseCenterY = navView.safeAreaInsets.top + 44 + 26
+    /// Alpha actually rendered: own alpha times every ancestor
+    /// up to (not including) the navigation controller's view,
+    /// 0 if any level is hidden.
+    private func effectiveAlpha(of view: UIView, upTo limit: UIView) -> CGFloat {
+        if view.isHidden { return 0 }
+        var alpha = view.alpha
+        var current = view.superview
+        while let ancestor = current, ancestor !== limit {
+            if ancestor.isHidden { return 0 }
+            alpha *= ancestor.alpha
+            current = ancestor.superview
         }
-        if baseCenterY < topCenterY + 20 {
-            baseCenterY = topCenterY + 52
-        }
-        applyScrollLinkage()
-        let frameDesc = "\(source) baseCenterY=\(Int(baseCenterY)) topCenterY=\(Int(topCenterY)) frame=\(capsule.frame)"
-        if frameDesc != loggedFrame {
-            loggedFrame = frameDesc
-            lcSetGoLog("capsule position \(frameDesc)")
-        }
+        return alpha
     }
 
-    /// Continuous scroll linkage (1.0.2): the capsule rides up
-    /// 1:1 with the grid's scroll distance, exactly like the
-    /// large title being pushed up by the search bar, and rides
-    /// back down on the way back — rubber-band included, since
-    /// with few apps the offset change IS the gesture. No
-    /// threshold jump. Alpha fades over the last stretch before
-    /// the top button row so it slips away under the bar instead
-    /// of popping.
-    private func applyScrollLinkage() {
-        guard let capsule, let centerYConstraint else { return }
-        let travel = max(baseCenterY - topCenterY, 1)
-        let pushed = min(max(topDistance, 0), travel)
-        centerYConstraint.constant = baseCenterY - pushed
-        // Fade over the final 24pt of travel, fully gone 8pt
-        // past the top row.
-        let fadeStart = travel - 24
-        let fadeEnd = travel + 8
-        let alpha: CGFloat
-        if topDistance <= fadeStart {
-            alpha = 1
-        } else if topDistance >= fadeEnd {
-            alpha = 0
-        } else {
-            alpha = 1 - (topDistance - fadeStart) / (fadeEnd - fadeStart)
+    /// Synchronous capsule sync (1.0.3), called from the KVO
+    /// callback and the watchdog refresh — no animation, no
+    /// delay: following the finger means copying the label in
+    /// the same tick. Position goes through `transform` so it
+    /// renders this frame without a layout pass over the whole
+    /// navigation view.
+    private func syncCapsule() {
+        guard let capsule, let navView = hostView,
+              let appList = appListVC,
+              let navBar = appList.navigationController?.navigationBar else { return }
+        if navView.subviews.last !== capsule {
+            navView.bringSubviewToFront(capsule)
         }
+        topCenterY = navView.safeAreaInsets.top + 22
+
+        var targetY: CGFloat
+        var alpha: CGFloat
+        var source: String
+        var labelFrameDesc = "none"
+
+        if let label = largeTitleLabel(in: navBar) {
+            // The label's real frame in nav-view coordinates,
+            // transforms in the bar hierarchy included.
+            let frame = label.convert(label.bounds, to: navView)
+            targetY = frame.midY
+            alpha = effectiveAlpha(of: label, upTo: navView)
+            // Clipped by the bar itself counts as fading too.
+            let barFrame = navBar.convert(navBar.bounds, to: navView)
+            if frame.height > 0 {
+                let visible = frame.intersection(barFrame).height
+                let fraction = min(max(visible / frame.height, 0), 1)
+                if fraction < 1 { alpha *= fraction }
+            }
+            labelFrameDesc = "\(frame)"
+            lastLabelCenterY = targetY
+            lastLabelAlpha = alpha
+            lastLabelTopDistance = topDistance
+            hasLastLabel = true
+            source = "label '\(label.text ?? "")'"
+            if !baseSampled || topDistance < 4 {
+                baseCenterY = targetY
+                baseSampled = true
+            }
+        } else if hasLastLabel {
+            // Label hidden/removed once collapsed: continue from
+            // its last position by the offset delta since then.
+            targetY = lastLabelCenterY - (topDistance - lastLabelTopDistance)
+            if targetY <= topCenterY {
+                alpha = 0
+            } else {
+                alpha = lastLabelAlpha
+                    * min(max((targetY - topCenterY) / 24, 0), 1)
+            }
+            source = "label-extrapolated"
+        } else {
+            // Never seen the label: 1.0.2 offset formula.
+            if !baseSampled {
+                baseCenterY = navView.safeAreaInsets.top + 44 + 26
+                baseSampled = true
+            }
+            if baseCenterY < topCenterY + 20 {
+                baseCenterY = topCenterY + 52
+            }
+            let travel = max(baseCenterY - topCenterY, 1)
+            targetY = baseCenterY - min(max(topDistance, 0), travel)
+            let fadeStart = travel - 24
+            let fadeEnd = travel + 8
+            if topDistance <= fadeStart {
+                alpha = 1
+            } else if topDistance >= fadeEnd {
+                alpha = 0
+            } else {
+                alpha = 1 - (topDistance - fadeStart) / (fadeEnd - fadeStart)
+            }
+            source = "offset-formula"
+        }
+
+        centerYConstraint?.constant = baseCenterY
+        capsule.transform = CGAffineTransform(
+            translationX: 0, y: targetY - baseCenterY)
+        alpha = min(max(alpha, 0), 1)
         capsule.alpha = alpha
         capsule.isHidden = alpha <= 0.01
         capsule.isUserInteractionEnabled = alpha > 0.5
+
+        // Throttled对照 log: label frame vs capsule centerY.
+        // Never file-IO every KVO tick — that would lag the
+        // very following this is meant to prove.
+        let now = Date().timeIntervalSince1970
+        if now - lastSyncLogTime >= 0.4,
+           abs(targetY - lastLoggedCenterY) >= 4 {
+            lastSyncLogTime = now
+            lastLoggedCenterY = targetY
+            lcSetGoLog("capsule sync source=\(source) labelFrame=\(labelFrameDesc) "
+                + "capsuleCenterY=\(Int(targetY)) alpha=\(String(format: "%.2f", alpha)) "
+                + "topDistance=\(Int(topDistance)) baseCenterY=\(Int(baseCenterY))")
+        }
     }
 
     private func makeCapsule() -> UIView {
@@ -306,7 +386,8 @@ final class LCSetGoCapsuleController: NSObject {
 
     private func scrollMoved(_ scroll: UIScrollView) {
         topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-        applyScrollLinkage()
+        // Same-tick label copy — no animation, no dispatch hop.
+        syncCapsule()
     }
 
     private func openPanel() {
