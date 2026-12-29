@@ -1,4 +1,4 @@
-// LCSetGo 1.0.12 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.13 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.12"
+    static let version = "1.0.13"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -79,13 +79,23 @@ final class LCSetGoCapsuleController: NSObject {
     /// quantity in the log: 0 at rest, 55-60 fully collapsed,
     /// negative on rubber-band pull-down.
     ///
-    ///   centerY = 138 - clamp(topDistance, 0, 44)
-    ///   alpha   = 1 - clamp((topDistance - 20) / 24, 0, 1)
+    /// 1.0.13 contact model (Jonny: "不是被搜索框顶走的，
+    /// 是到了图标上被顶走的"): at rest the capsule's
+    /// bottom edge is 156 (centerY 138 + radius 18) and the
+    /// search bar's top is 165 — a 9pt gap. Scrolling moves
+    /// the search bar up; it first closes the 9pt gap while
+    /// the capsule stays put, then touches the capsule's
+    /// bottom edge and pushes it up 1:1, fading as it goes.
+    /// Back to top runs the same formula in reverse.
     ///
-    /// 137 is the measured "App" glyph center at rest
-    /// (Jonny's screenshot), so rest alignment is exact.
-    /// Pull-down (negative) leaves the capsule put, same as
-    /// the large title. Fully hidden and untappable at 56.
+    ///   push    = clamp(topDistance - 9, 0, 44)
+    ///   centerY = 138 - push
+    ///   alpha   = 1 - clamp((push - 20) / 24, 0, 1)
+    ///
+    /// 138 is the measured "App" glyph center at rest
+    /// (Jonny confirmed rest position in 1.0.12). Pull-down
+    /// (negative) leaves the capsule put, same as the large
+    /// title. Fully hidden and untappable once pushed 44.
     private static let baseCenterY: CGFloat = 138
     private var topDistance: CGFloat = 0
     private var displayLink: CADisplayLink?
@@ -224,21 +234,24 @@ final class LCSetGoCapsuleController: NSObject {
         syncCapsule()
     }
 
-    /// Synchronous capsule sync (1.0.10), CADisplayLink-driven.
+    /// Synchronous capsule sync, CADisplayLink-driven.
     /// Single input: topDistance. No modes, no label, no
     /// search-bar or bar-height anchor — the device log
-    /// proved all of those jump or don't exist. Continuous
-    /// formula, no animation, no teleporting:
-    ///   centerY = 138 - clamp(topDistance, 0, 44)
-    ///   alpha   = 1 - clamp((topDistance - 20) / 24, 0, 1)
+    /// proved all of those jump or don't exist. 1.0.13
+    /// contact model: the search bar closes the 9pt gap to
+    /// the capsule's bottom edge first (capsule stays put),
+    /// then pushes it up 1:1 while it fades:
+    ///   push    = clamp(topDistance - 9, 0, 44)
+    ///   centerY = 138 - push
+    ///   alpha   = 1 - clamp((push - 20) / 24, 0, 1)
     private func syncCapsule() {
         guard let capsule, let navView = hostView else { return }
         if navView.subviews.last !== capsule {
             navView.bringSubviewToFront(capsule)
         }
-        let travel = min(max(topDistance, 0), 44)
-        let targetY = Self.baseCenterY - travel
-        let alpha = 1 - min(max((topDistance - 20) / 24, 0), 1)
+        let push = min(max(topDistance - 9, 0), 44)
+        let targetY = Self.baseCenterY - push
+        let alpha = 1 - min(max((push - 20) / 24, 0), 1)
         centerYConstraint?.constant = Self.baseCenterY
         capsule.transform = CGAffineTransform(
             translationX: 0, y: targetY - Self.baseCenterY)
