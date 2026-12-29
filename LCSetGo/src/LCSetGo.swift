@@ -852,8 +852,13 @@ enum LCSetGoTrafficLights {
     }
 
     static func isNativeWindow(_ vc: UIViewController) -> Bool {
-        NSStringFromClass(type(of: vc)) == "AppSceneViewController"
+        // Suffix match (1.8.1): a module-prefixed class
+        // name must not silently miss the native guest.
+        NSStringFromClass(type(of: vc))
+            .hasSuffix("AppSceneViewController")
     }
+
+    private static var lastScanSignature = ""
 
     /// All guest window VCs, hosting view first (its
     /// subview order is the window stacking order).
@@ -863,16 +868,17 @@ enum LCSetGoTrafficLights {
         func add(_ vc: UIViewController?) {
             guard let vc, seen.insert(ObjectIdentifier(vc)).inserted else { return }
             let name = NSStringFromClass(type(of: vc))
-            guard name == "DecoratedAppSceneViewController"
-                    || name == "AppSceneViewController" else { return }
+            guard name.hasSuffix("DecoratedAppSceneViewController")
+                    || name.hasSuffix("AppSceneViewController") else { return }
             // Virtual guests embed an AppSceneVC; only
             // count it standalone (native window), never
             // double-attach inside a Decorated shell.
-            if name == "AppSceneViewController" {
+            if name.hasSuffix("AppSceneViewController"),
+               !name.hasSuffix("DecoratedAppSceneViewController") {
                 var parent = vc.parent
                 while let p = parent {
                     if NSStringFromClass(type(of: p))
-                        == "DecoratedAppSceneViewController" { return }
+                        .hasSuffix("DecoratedAppSceneViewController") { return }
                     parent = p.parent
                 }
             }
@@ -906,7 +912,30 @@ enum LCSetGoTrafficLights {
             }
             for window in windowScene.windows {
                 if let root = window.rootViewController { collect(root) }
+                // 1.8.1: SwiftUI representable guests may
+                // not sit in the child-VC tree; scan the
+                // view tree for their delegate VC too.
+                func scanViews(_ view: UIView) {
+                    if view.responds(to: Selector(("_viewDelegate"))) {
+                        add(view.perform(Selector(("_viewDelegate")))?
+                            .takeUnretainedValue() as? UIViewController)
+                    }
+                    view.subviews.forEach(scanViews)
+                }
+                scanViews(window)
             }
+        }
+        // Diagnostic (1.8.1, native window missed on
+        // device): log only when the scan result changes.
+        let signature = "scenes=\(UIApplication.shared.connectedScenes.count) "
+            + "enabled=\(enabled) candidates=["
+            + found.map {
+                "\(NSStringFromClass(type(of: $0)))"
+                    + ":\(isVisible($0) ? "visible" : "hidden")"
+            }.joined(separator: ",") + "]"
+        if signature != lastScanSignature {
+            lastScanSignature = signature
+            lcSetGoLog("traffic lights scan \(signature)")
         }
         return found
     }
@@ -948,8 +977,11 @@ enum LCSetGoTrafficLights {
             if visible {
                 let capsule = attachIfNeeded(vc, state: state)
                 place(capsule, in: vc)
-                vc.viewIfLoaded?.bringSubviewToFront(capsule)
-                if !state.wasVisible {
+                capsule.superview?.bringSubviewToFront(capsule)
+                if !state.wasVisible || state.generation == 0 {
+                    // generation 0 = never revealed (missed
+                    // transition, e.g. native scene found
+                    // already visible): reveal once.
                     reveal(vc, why: "visible")
                 } else if vc === front && !state.wasFrontmost {
                     reveal(vc, why: "frontmost")
@@ -966,9 +998,17 @@ enum LCSetGoTrafficLights {
     private static func attachIfNeeded(
         _ vc: UIViewController, state: WindowState
     ) -> LCSetGoTrafficCapsule {
-        if let capsule = state.capsule, capsule.superview === vc.viewIfLoaded {
+        // Native guest: attach to its window top level
+        // (1.8.1) so guest presenter layers inside the
+        // VC view can never cover the capsule. Virtual
+        // guests keep attaching to the shell view.
+        let host: UIView? = isNativeWindow(vc)
+            ? (vc.viewIfLoaded?.window ?? vc.viewIfLoaded)
+            : vc.viewIfLoaded
+        if let capsule = state.capsule, capsule.superview === host {
             return capsule
         }
+        state.capsule?.removeFromSuperview()
         let capsule = LCSetGoTrafficCapsule(
             frame: CGRect(origin: .zero, size: metrics.size))
         capsule.isHidden = true
@@ -977,7 +1017,7 @@ enum LCSetGoTrafficLights {
             guard let vc else { return }
             dotTapped(index, in: vc)
         }
-        vc.viewIfLoaded?.addSubview(capsule)
+        host?.addSubview(capsule)
         state.capsule = capsule
         lcSetGoLog("traffic lights attached window=\(vc.title ?? "?")")
         return capsule
@@ -994,7 +1034,11 @@ enum LCSetGoTrafficLights {
         let m = metrics
         var frame = CGRect(origin: m.origin, size: m.size)
         if let window = view.window {
-            let originInWindow = view.convert(CGPoint.zero, to: window)
+            // Native capsule lives on the window itself:
+            // its frame is already in window coordinates.
+            let originInWindow = capsule.superview === window
+                ? CGPoint.zero
+                : view.convert(CGPoint.zero, to: window)
             // isMaximized exists only on the Decorated
             // shell; KVC for it on a native AppSceneVC
             // would throw.
@@ -1027,7 +1071,7 @@ enum LCSetGoTrafficLights {
         }()
         let capsule = attachIfNeeded(vc, state: state)
         place(capsule, in: vc)
-        vc.viewIfLoaded?.bringSubviewToFront(capsule)
+        capsule.superview?.bringSubviewToFront(capsule)
         state.generation += 1
         let generation = state.generation
         capsule.isHidden = false
