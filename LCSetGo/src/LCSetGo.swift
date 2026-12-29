@@ -1,3 +1,17 @@
+// LCSetGo 1.11.0 — panel three adjustments (Jonny):
+//   1. Auto update check on launch / entering the
+//      App page, throttled to once per 6 hours
+//      (last-check time in standard defaults); a
+//      newer version pops an update alert (version
+//      + notes + 安装更新 / 稍后), no update = silent.
+//   2. Tapping 检查更新 installs directly when a
+//      newer version exists (button carries state);
+//      no newer version = 已是最新.
+//   3. 隐藏LC快捷栏Dock renamed 隐藏快捷栏 and
+//      moved to second place: 隐藏窗口栏 /
+//      隐藏快捷栏 / 窗口控制按钮 /
+//      窗口控制按钮（非多任务）.
+//
 // LCSetGo 1.10.2 — 隐藏LC快捷栏Dock flash killed
 // (Jonny: 快捷栏 OK 80%，会闪一下再消失，不想
 // 看到). Upstream show sequence: addRunningApp ->
@@ -151,7 +165,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.10.2"
+    static let version = "1.11.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -540,6 +554,15 @@ final class LCSetGoCapsuleController: NSObject {
     private var lastLoggedAlpha: CGFloat = -999
     private var timer: Timer?
     private var started = false
+    // 1.11.0 auto update check (Jonny): throttled to
+    // once per 6 hours; a found update waits here
+    // until the App page is frontmost to pop the
+    // alert, and 稍后 suppresses that version for
+    // the rest of this launch.
+    private var autoCheckInFlight = false
+    private var autoCheckAttempted = false
+    private var pendingUpdate: (version: String, notes: String)?
+    private var dismissedUpdateVersion: String?
 
     func start() {
         guard !started else { return }
@@ -644,6 +667,86 @@ final class LCSetGoCapsuleController: NSObject {
             if scroll !== observedScrollView { observe(scroll) }
         }
         syncCapsule()
+        maybeAutoCheckUpdate()
+        presentPendingUpdateIfNeeded()
+    }
+
+    /// 1.11.0 (Jonny): auto-check on launch / entering
+    /// the App page, at most once per 6 hours so
+    /// GitHub is not hammered. Silent when up to
+    /// date or on failure (failure retries next
+    /// launch; the timestamp only moves on success).
+    private func maybeAutoCheckUpdate() {
+        guard !autoCheckInFlight, !autoCheckAttempted,
+              pendingUpdate == nil else { return }
+        let key = "LCSetGoLastAutoUpdateCheck"
+        let last = UserDefaults.standard.double(forKey: key)
+        guard Date().timeIntervalSince1970 - last >= 6 * 3600 else {
+            autoCheckAttempted = true
+            return
+        }
+        autoCheckInFlight = true
+        autoCheckAttempted = true
+        Task { @MainActor in
+            defer { autoCheckInFlight = false }
+            do {
+                let (data, route) = try await LCSetGoPanelViewController.fetch(
+                    api: LCSetGoInfo.apiVersionJSONURL,
+                    raw: LCSetGoInfo.versionJSONURL)
+                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let remote = object["version"] as? String else {
+                    lcSetGoLog("auto update check parse failed")
+                    return
+                }
+                UserDefaults.standard.set(
+                    Date().timeIntervalSince1970, forKey: key)
+                let notes = object["notes"] as? String ?? ""
+                lcSetGoLog("auto update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
+                if LCSetGoPanelViewController.isVersion(
+                    remote, newerThan: LCSetGoInfo.version),
+                   remote != dismissedUpdateVersion {
+                    pendingUpdate = (remote, notes)
+                    presentPendingUpdateIfNeeded()
+                }
+            } catch {
+                lcSetGoLog("auto update check failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Pop the update alert only while the App page
+    /// is frontmost (capsule visible, nothing else
+    /// presented); otherwise keep it pending for the
+    /// next refresh tick.
+    private func presentPendingUpdateIfNeeded() {
+        guard let pending = pendingUpdate,
+              let appList = appListVC,
+              appList.presentedViewController == nil,
+              let capsule, !capsule.isHidden, capsule.alpha > 0.5
+        else { return }
+        pendingUpdate = nil
+        var message = "版本 \(pending.version)"
+        if !pending.notes.isEmpty {
+            message += "\n\n更新内容：\(pending.notes)"
+        }
+        let alert = UIAlertController(
+            title: "LCSetGo 有新版本",
+            message: message,
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "稍后", style: .cancel) { [weak self] _ in
+            self?.dismissedUpdateVersion = pending.version
+            lcSetGoLog("auto update prompt dismissed version=\(pending.version)")
+        })
+        alert.addAction(UIAlertAction(title: "安装更新", style: .default) { [weak self] _ in
+            // The alert is still the presented VC here;
+            // open the panel only after it dismisses or
+            // openPanel's presented==nil guard drops it.
+            appList.dismiss(animated: true) {
+                self?.openPanel(autoInstall: pending)
+            }
+        })
+        appList.present(alert, animated: true)
+        lcSetGoLog("auto update prompt shown version=\(pending.version)")
     }
 
     /// The large title lives in the navigation bar, above the App
@@ -767,10 +870,13 @@ final class LCSetGoCapsuleController: NSObject {
         syncCapsule()
     }
 
-    private func openPanel() {
+    private func openPanel(
+        autoInstall: (version: String, notes: String)? = nil
+    ) {
         guard let appList = findAppListViewController(),
               appList.presentedViewController == nil else { return }
         let panel = LCSetGoPanelViewController()
+        panel.pendingAutoInstall = autoInstall
         let nav = UINavigationController(rootViewController: panel)
         nav.modalPresentationStyle = .pageSheet
         if let sheet = nav.sheetPresentationController {
@@ -2139,6 +2245,21 @@ final class LCSetGoPanelViewController: UIViewController {
     private var latestNotes = ""
     private var hasUpdate = false
     private var busy = false
+    /// 1.11.0: set when opened from the auto-check
+    /// alert's 安装更新; installs as soon as the
+    /// panel appears.
+    var pendingAutoInstall: (version: String, notes: String)?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let pending = pendingAutoInstall {
+            pendingAutoInstall = nil
+            latestVersion = pending.version
+            latestNotes = pending.notes
+            hasUpdate = true
+            performUpdate()
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -2203,7 +2324,35 @@ final class LCSetGoPanelViewController: UIViewController {
         hideBarNote.textColor = .tertiaryLabel
         hideBarNote.numberOfLines = 0
 
-        // 1.8.0: 窗口控制按钮 own switch below 隐藏窗口栏,
+        // 1.10.0: 隐藏快捷栏 own switch (Jonny
+        // reopened it); 1.11.0 renamed from
+        // 隐藏LC快捷栏Dock and moved to second
+        // place, below 隐藏窗口栏.
+        let quickDockLabel = UILabel()
+        quickDockLabel.text = "隐藏快捷栏"
+        quickDockLabel.font = .systemFont(ofSize: 16)
+        let quickDockSwitch = UISwitch()
+        quickDockSwitch.isOn = LCSetGoQuickDock.hideEnabled
+        quickDockSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoQuickDock.defaultsKey)
+            lcSetGoLog("hide quick dock switch=\(toggle.isOn)")
+            LCSetGoQuickDock.switchFlipped()
+        }, for: .valueChanged)
+        let quickDockRow = UIStackView(
+            arrangedSubviews: [quickDockLabel, quickDockSwitch])
+        quickDockRow.axis = .horizontal
+        quickDockRow.alignment = .center
+        quickDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let quickDockNote = UILabel()
+        quickDockNote.text = "多任务打开应用时隐藏快捷栏，关掉后恢复。"
+        quickDockNote.font = .systemFont(ofSize: 12)
+        quickDockNote.textColor = .tertiaryLabel
+        quickDockNote.numberOfLines = 0
+
+        // 1.8.0: 窗口控制按钮 own switch, third since 1.11.0,
         // unbound from it (Jonny).
         let controlsLabel = UILabel()
         controlsLabel.text = "窗口控制按钮"
@@ -2262,48 +2411,24 @@ final class LCSetGoPanelViewController: UIViewController {
         globalNote.textColor = .tertiaryLabel
         globalNote.numberOfLines = 0
 
-        // 1.10.0: 隐藏LC快捷栏Dock own switch
-        // (Jonny reopened it), below the global row.
-        let quickDockLabel = UILabel()
-        quickDockLabel.text = "隐藏LC快捷栏Dock"
-        quickDockLabel.font = .systemFont(ofSize: 16)
-        let quickDockSwitch = UISwitch()
-        quickDockSwitch.isOn = LCSetGoQuickDock.hideEnabled
-        quickDockSwitch.addAction(UIAction { action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(
-                toggle.isOn, forKey: LCSetGoQuickDock.defaultsKey)
-            lcSetGoLog("hide quick dock switch=\(toggle.isOn)")
-            LCSetGoQuickDock.switchFlipped()
-        }, for: .valueChanged)
-        let quickDockRow = UIStackView(
-            arrangedSubviews: [quickDockLabel, quickDockSwitch])
-        quickDockRow.axis = .horizontal
-        quickDockRow.alignment = .center
-        quickDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let quickDockNote = UILabel()
-        quickDockNote.text = "多任务打开应用时隐藏快捷栏，关掉后恢复。"
-        quickDockNote.font = .systemFont(ofSize: 12)
-        quickDockNote.textColor = .tertiaryLabel
-        quickDockNote.numberOfLines = 0
-
+        // 1.11.0 order (Jonny): 隐藏窗口栏 / 隐藏快捷栏 /
+        // 窗口控制按钮 / 窗口控制按钮（非多任务）.
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
+            quickDockRow, quickDockNote,
             controlsRow, controlsNote,
             globalRow, globalNote,
-            quickDockRow, quickDockNote,
         ])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(24, after: versionRow)
         stack.setCustomSpacing(6, after: hideBarRow)
         stack.setCustomSpacing(18, after: hideBarNote)
+        stack.setCustomSpacing(6, after: quickDockRow)
+        stack.setCustomSpacing(18, after: quickDockNote)
         stack.setCustomSpacing(6, after: controlsRow)
         stack.setCustomSpacing(18, after: controlsNote)
         stack.setCustomSpacing(6, after: globalRow)
-        stack.setCustomSpacing(18, after: globalNote)
-        stack.setCustomSpacing(6, after: quickDockRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -2345,7 +2470,7 @@ final class LCSetGoPanelViewController: UIViewController {
 
     /// API first, raw fallback. Returns data + which route
     /// served it ("api" / "raw") for the log.
-    private static func fetch(api: URL, raw: URL) async throws -> (Data, String) {
+    static func fetch(api: URL, raw: URL) async throws -> (Data, String) {
         do {
             let (data, response) = try await URLSession.shared.data(
                 for: apiRequest(api))
@@ -2468,8 +2593,15 @@ final class LCSetGoPanelViewController: UIViewController {
                 latestNotes = object["notes"] as? String ?? ""
                 latestVersion = remote
                 hasUpdate = Self.isVersion(remote, newerThan: LCSetGoInfo.version)
-                setButtonTitle(hasUpdate ? "更新到 \(remote)" : "已是最新")
                 lcSetGoLog("update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
+                // 1.11.0 (Jonny): a tap on 检查更新 with a
+                // newer version installs directly; the
+                // button carries 更新中… state.
+                if hasUpdate {
+                    performUpdate()
+                    return
+                }
+                setButtonTitle("已是最新")
             } catch {
                 hasUpdate = false
                 setButtonTitle("检查失败，重试")
