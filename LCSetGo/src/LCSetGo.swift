@@ -1,3 +1,10 @@
+// LCSetGo 1.21.0 — 模块自动签名 (Jonny: 面板加
+// 「模块自动签名」默认开): launch/foreground
+// recursive scan of Tweaks + app-group Tweaks,
+// invalid .dylib/.framework batch-signed via
+// LCUtils.signFilesWithURLs, restart prompt.
+// No certificate = skip (JIT mode needs none).
+//
 // LCSetGo 1.20.1 — 多任务标识改名多任务角标
 // LCSetGo 1.20.0 — 修复文件导入 + 多任务模式
 // master switches. 多任务模式 (Jonny: 开启后
@@ -472,7 +479,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.20.1"
+    static let version = "1.21.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -1227,6 +1234,529 @@ enum LCSetGoMultitaskMode {
     }
 }
 
+// MARK: - 模块自动签名 (1.21.0)
+//
+// Jonny: 面板加「模块自动签名」默认开，插件和
+// 模块自动签名，包含新添加/新导入的. Upstream
+// blind spot: signTweaks only signs one folder
+// non-recursively (guest launch signs the app's
+// folder + Tweaks root top level), so UIAddOns/
+// and global/ — subfolders — are never auto-
+// signed; a dylib dropped in via Files or left
+// signed by a previous certificate stays invalid
+// until someone manually taps 签名 per folder.
+// Fix: on launch (and foreground return, throttled)
+// recursively scan Documents/Tweaks + app-group
+// LiveContainer/Tweaks for .dylib and .framework
+// main binaries, keep only signature-invalid ones
+// (upstream checkCodeSignature semantics:
+// F_ADDFILESIGS_RETURN + F_CHECK_LV library
+// validation), batch-sign them through the host's
+// own LCUtils.signFilesWithURLs (the route Set
+// self-update already proves on device), then
+// prompt restart — TweakLoader dlopens before Set
+// runs, so this launch cannot be rescued, only
+// the next. No certificate (JIT mode) = skip with
+// a log line; that mode needs no signing at all.
+// Fail closed throughout: unknown layout, missing
+// signer, unreadable file = skip, never guess.
+enum LCSetGoAutoSign {
+    static let defaultsKey = "LCSetGoAutoSignModules"
+
+    /// Default ON: unset key reads as on (Jonny).
+    static var enabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: defaultsKey) == nil
+            || defaults.bool(forKey: defaultsKey)
+    }
+
+    private static var inFlight = false
+    private static var lastCheckAt = Date.distantPast
+    private static var observerInstalled = false
+    /// path -> "size-mtime" already signed this
+    /// launch; a file still invalid after signing
+    /// (same state) is not re-signed in a loop.
+    private static var signedState: [String: String] = [:]
+
+    static func install() {
+        if !observerInstalled {
+            observerInstalled = true
+            NotificationCenter.default.addObserver(
+                forName: UIApplication
+                    .didBecomeActiveNotification,
+                object: nil, queue: .main) { _ in
+                    checkIfEnabled(force: false)
+                }
+        }
+        // Let the host UI settle first; signing is
+        // async and the restart prompt needs a
+        // presenter anyway.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 2) {
+            checkIfEnabled(force: true)
+        }
+    }
+
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        lcSetGoLog("auto sign switch=\(on)")
+        if on { checkIfEnabled(force: true) }
+    }
+
+    private static func checkIfEnabled(force: Bool) {
+        guard enabled, !inFlight else { return }
+        if !force,
+           Date().timeIntervalSince(lastCheckAt) < 60 {
+            return
+        }
+        lastCheckAt = Date()
+        inFlight = true
+        DispatchQueue.global(qos: .utility).async {
+            let invalid = scanInvalidModules()
+            DispatchQueue.main.async {
+                guard let invalid else {
+                    inFlight = false
+                    return
+                }
+                if invalid.isEmpty {
+                    inFlight = false
+                    return
+                }
+                sign(invalid)
+            }
+        }
+    }
+
+    // MARK: Scan
+
+    /// nil = cannot check (no certificate / no
+    /// signer), already logged; [] = all valid.
+    private static func scanInvalidModules() -> [URL]? {
+        guard hasCertificate() else {
+            lcSetGoLog("auto sign skipped: no certificate "
+                + "(JIT mode, signing not needed)")
+            return nil
+        }
+        guard signerAvailable() else {
+            lcSetGoLog("auto sign skipped: "
+                + "LCUtils.signFilesWithURLs missing")
+            return nil
+        }
+        let candidates = moduleFiles()
+        var invalid: [URL] = []
+        var valid = 0, alreadySigned = 0
+        for url in candidates {
+            if signatureValid(url) {
+                valid += 1
+            } else if signedState[url.path]
+                        == fileState(url) {
+                alreadySigned += 1
+            } else {
+                invalid.append(url)
+            }
+        }
+        lcSetGoLog("auto sign scan total=\(candidates.count) "
+            + "valid=\(valid) invalid=\(invalid.count) "
+            + "alreadySigned=\(alreadySigned)")
+        for url in invalid {
+            lcSetGoLog("auto sign invalid: "
+                + url.path.replacingOccurrences(
+                    of: NSHomeDirectory(), with: "~"))
+        }
+        return invalid
+    }
+
+    private static func hasCertificate() -> Bool {
+        guard let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+              cls.responds(to: Selector(
+                ("certificatePassword"))),
+              let password = cls.perform(Selector(
+                ("certificatePassword")))?
+                  .takeUnretainedValue() as? String
+        else { return false }
+        return !password.isEmpty
+    }
+
+    private static func signerAvailable() -> Bool {
+        guard let cls = NSClassFromString("LCUtils")
+                as? NSObject.Type else { return false }
+        return cls.responds(to: Selector(
+            ("signFilesWithURLs:completionHandler:")))
+    }
+
+    private static func tweakRoots() -> [URL] {
+        let fm = FileManager.default
+        var roots: [URL] = []
+        if let docs = fm.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first {
+            roots.append(docs.appending(path: "Tweaks"))
+        }
+        if let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+           cls.responds(to: Selector(("appGroupID"))),
+           let gid = cls.perform(Selector(("appGroupID")))?
+               .takeUnretainedValue() as? String,
+           let group = fm.containerURL(
+               forSecurityApplicationGroupIdentifier: gid) {
+            roots.append(group.appending(
+                path: "LiveContainer/Tweaks"))
+        }
+        var seen = Set<String>()
+        return roots.filter {
+            seen.insert($0.standardizedFileURL.path).inserted
+        }
+    }
+
+    /// Recursive .dylib + .framework main binaries.
+    /// .disabled folders/files are skipped (not
+    /// loaded; re-enabling is caught next check),
+    /// framework internals are not descended into
+    /// (upstream signs the main binary only).
+    private static func moduleFiles() -> [URL] {
+        let fm = FileManager.default
+        var files: [URL] = []
+        var seen = Set<String>()
+        for root in tweakRoots() {
+            guard let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [
+                    .isDirectoryKey, .isRegularFileKey,
+                ],
+                options: [.skipsHiddenFiles])
+            else { continue }
+            for case let url as URL in enumerator {
+                let name = url.lastPathComponent
+                let values = try? url.resourceValues(
+                    forKeys: [.isDirectoryKey,
+                              .isRegularFileKey])
+                if values?.isDirectory == true {
+                    if name.hasSuffix(".disabled") {
+                        enumerator.skipDescendants()
+                    } else if name.hasSuffix(".framework") {
+                        enumerator.skipDescendants()
+                        if let executable = Bundle(url: url)?
+                            .executableURL,
+                           seen.insert(executable
+                               .standardizedFileURL.path)
+                               .inserted {
+                            files.append(executable)
+                        }
+                    }
+                } else if values?.isRegularFile == true,
+                          name.hasSuffix(".dylib"),
+                          seen.insert(url
+                              .standardizedFileURL.path)
+                              .inserted {
+                    files.append(url)
+                }
+            }
+        }
+        return files
+    }
+
+    private static func fileState(_ url: URL) -> String {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?
+            .int64Value ?? -1
+        let mtime = (attrs?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? -1
+        return "\(size)-\(mtime)"
+    }
+
+    // MARK: Signature validity (upstream semantics)
+
+    private typealias CheckFn =
+        @convention(c) (UnsafePointer<CChar>) -> Bool
+    private static var hostCheck: CheckFn? = {
+        let rtldDefault = UnsafeMutableRawPointer(
+            bitPattern: -2)
+        guard let sym = dlsym(
+            rtldDefault, "checkCodeSignature")
+        else { return nil }
+        return unsafeBitCast(sym, to: CheckFn.self)
+    }()
+
+    private static func signatureValid(_ url: URL) -> Bool {
+        if let hostCheck {
+            return url.path.withCString { hostCheck($0) }
+        }
+        return ownSignatureValid(url)
+    }
+
+    /// checkCodeSignature reimplemented: parse the
+    /// arm64 slice, find LC_CODE_SIGNATURE, then
+    /// F_ADDFILESIGS_RETURN + F_CHECK_LV exactly as
+    /// upstream LCMachOUtils does. Any parse miss =
+    /// invalid (it gets signed; signing a valid
+    /// file is harmless, skipping an invalid one
+    /// is the bug being fixed).
+    private static func ownSignatureValid(
+        _ url: URL
+    ) -> Bool {
+        guard let slice = arm64Slice(url),
+              let signature = codeSignature(
+                  url, sliceOffset: slice)
+        else { return false }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var siginfo = FSignatures(
+            fs_file_start: Int64(slice),
+            fs_blob_start: UnsafeMutableRawPointer(
+                bitPattern: UInt(signature.offset)),
+            fs_blob_size: signature.size)
+        let addResult = withUnsafeMutablePointer(
+            to: &siginfo) {
+            lcSetGoFcntl(fd, 97, UnsafeMutableRawPointer($0))
+        }
+        guard addResult != -1 else { return false }
+        var message = [CChar](repeating: 0, count: 512)
+        let checkResult = message.withUnsafeMutableBufferPointer {
+            buffer -> Int32 in
+            var checkInfo = FCheckLV(
+                lv_file_start: Int64(slice),
+                lv_error_message_size: buffer.count,
+                lv_error_message: UnsafeMutableRawPointer(
+                    buffer.baseAddress))
+            return withUnsafeMutablePointer(to: &checkInfo) {
+                lcSetGoFcntl(
+                    fd, 98, UnsafeMutableRawPointer($0))
+            }
+        }
+        return checkResult == 0
+    }
+
+    private struct FSignatures {
+        var fs_file_start: Int64
+        var fs_blob_start: UnsafeMutableRawPointer?
+        var fs_blob_size: Int
+    }
+
+    private struct FCheckLV {
+        var lv_file_start: Int64
+        var lv_error_message_size: Int
+        var lv_error_message: UnsafeMutableRawPointer?
+    }
+
+    private static func readBytes(
+        _ url: URL, offset: UInt64, count: Int
+    ) -> Data? {
+        guard let handle = try? FileHandle(
+            forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: offset)
+        return try? handle.read(upToCount: count)
+    }
+
+    /// Offset of the arm64 slice (0 for thin).
+    private static func arm64Slice(_ url: URL) -> UInt64? {
+        guard let head = readBytes(
+            url, offset: 0, count: 8), head.count == 8
+        else { return nil }
+        let magicBE = head.withUnsafeBytes {
+            $0.loadUnaligned(as: UInt32.self).bigEndian
+        }
+        if magicBE == 0xfeedfacf {
+            // Thin 64-bit; verify arm64 cputype.
+            let cputype = head.withUnsafeBytes {
+                $0.loadUnaligned(
+                    fromByteOffset: 4, as: UInt32.self)
+            }
+            return cputype == 0x0100_000c ? 0 : nil
+        }
+        guard magicBE == 0xcafebabe
+                || magicBE == 0xcafebabf else { return nil }
+        let is64 = magicBE == 0xcafebabf
+        let nfat = Int(head.withUnsafeBytes {
+            $0.loadUnaligned(
+                fromByteOffset: 4, as: UInt32.self).bigEndian
+        })
+        guard nfat > 0, nfat < 64 else { return nil }
+        let entrySize = is64 ? 32 : 20
+        guard let entries = readBytes(
+            url, offset: 8, count: nfat * entrySize),
+              entries.count == nfat * entrySize
+        else { return nil }
+        for index in 0..<nfat {
+            let base = index * entrySize
+            let cputype = entries.withUnsafeBytes {
+                $0.loadUnaligned(
+                    fromByteOffset: base,
+                    as: UInt32.self).bigEndian
+            }
+            guard cputype == 0x0100_000c else { continue }
+            if is64 {
+                return entries.withUnsafeBytes {
+                    $0.loadUnaligned(
+                        fromByteOffset: base + 8,
+                        as: UInt64.self).bigEndian
+                }
+            }
+            return UInt64(entries.withUnsafeBytes {
+                $0.loadUnaligned(
+                    fromByteOffset: base + 8,
+                    as: UInt32.self).bigEndian
+            })
+        }
+        return nil
+    }
+
+    private static func codeSignature(
+        _ url: URL, sliceOffset: UInt64
+    ) -> (offset: UInt32, size: Int)? {
+        guard let header = readBytes(
+            url, offset: sliceOffset, count: 32),
+              header.count == 32 else { return nil }
+        let ncmds = Int(header.withUnsafeBytes {
+            $0.loadUnaligned(
+                fromByteOffset: 16, as: UInt32.self)
+        })
+        let sizeofcmds = Int(header.withUnsafeBytes {
+            $0.loadUnaligned(
+                fromByteOffset: 20, as: UInt32.self)
+        })
+        guard ncmds > 0, ncmds < 512,
+              sizeofcmds > 0, sizeofcmds < 1_048_576,
+              let commands = readBytes(
+                  url, offset: sliceOffset + 32,
+                  count: sizeofcmds),
+              commands.count == sizeofcmds
+        else { return nil }
+        var offset = 0
+        for _ in 0..<ncmds {
+            guard offset + 8 <= commands.count else {
+                return nil
+            }
+            let cmd = commands.withUnsafeBytes {
+                $0.loadUnaligned(
+                    fromByteOffset: offset, as: UInt32.self)
+            }
+            let cmdsize = Int(commands.withUnsafeBytes {
+                $0.loadUnaligned(
+                    fromByteOffset: offset + 4,
+                    as: UInt32.self)
+            })
+            guard cmdsize >= 8,
+                  offset + cmdsize <= commands.count
+            else { return nil }
+            if cmd == 0x1d {  // LC_CODE_SIGNATURE
+                guard cmdsize >= 16 else { return nil }
+                let dataoff = commands.withUnsafeBytes {
+                    $0.loadUnaligned(
+                        fromByteOffset: offset + 8,
+                        as: UInt32.self)
+                }
+                let datasize = commands.withUnsafeBytes {
+                    $0.loadUnaligned(
+                        fromByteOffset: offset + 12,
+                        as: UInt32.self)
+                }
+                guard datasize > 0 else { return nil }
+                return (dataoff, Int(datasize))
+            }
+            offset += cmdsize
+        }
+        return nil
+    }
+
+    // MARK: Batch sign + restart prompt
+
+    private static func sign(_ urls: [URL]) {
+        guard let cls = NSClassFromString("LCUtils")
+                as? NSObject.Type else {
+            inFlight = false
+            return
+        }
+        lcSetGoLog("auto sign signing count=\(urls.count)")
+        let block: @convention(block)
+            (Bool, NSError?) -> Void = { success, error in
+            DispatchQueue.main.async {
+                inFlight = false
+                if success {
+                    for url in urls {
+                        signedState[url.path] =
+                            fileState(url)
+                    }
+                    lcSetGoLog("auto sign done "
+                        + "count=\(urls.count)")
+                    presentRestartPrompt(count: urls.count)
+                } else {
+                    lcSetGoLog("auto sign failed: "
+                        + (error?.localizedDescription
+                           ?? "unknown"))
+                }
+            }
+        }
+        _ = cls.perform(
+            Selector(("signFilesWithURLs:completionHandler:")),
+            with: urls as NSArray, with: block)
+    }
+
+    private static func presentRestartPrompt(
+        count: Int, attempt: Int = 0
+    ) {
+        guard let presenter = topPresenter() else {
+            if attempt < 15 {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1) {
+                    presentRestartPrompt(
+                        count: count, attempt: attempt + 1)
+                }
+            } else {
+                lcSetGoLog("auto sign prompt dropped: "
+                    + "no presenter")
+            }
+            return
+        }
+        let alert = UIAlertController(
+            title: "模块自动签名完成",
+            message: "已签名 \(count) 个模块，"
+                + "重启 LiveContainer 生效",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(
+            title: "稍后重启", style: .cancel) { _ in
+            lcSetGoLog("auto sign restart dismissed")
+        })
+        alert.addAction(UIAlertAction(
+            title: "立即重启", style: .default) { _ in
+            LCSetGoPanelViewController.relaunchHost()
+        })
+        presenter.present(alert, animated: true)
+        lcSetGoLog("auto sign prompt shown count=\(count)")
+    }
+
+    private static func topPresenter()
+        -> UIViewController? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene,
+                  scene.activationState == .foregroundActive
+            else { continue }
+            let window = windowScene.windows.first(
+                where: { $0.isKeyWindow })
+                ?? windowScene.windows.first
+            guard var top = window?.rootViewController
+            else { continue }
+            while let presented = top.presentedViewController {
+                if presented is UIAlertController {
+                    return nil
+                }
+                top = presented
+            }
+            return top
+        }
+        return nil
+    }
+}
+
+@_silgen_name("fcntl")
+private func lcSetGoFcntl(
+    _ fd: Int32, _ cmd: Int32,
+    _ arg: UnsafeMutableRawPointer
+) -> Int32
+
 // MARK: - Re-hide hidden apps (1.18.2)
 //
 // 1.18.0/1.18.1 flipped SharedModel.
@@ -1559,6 +2089,8 @@ final class LCSetGoCapsuleController: NSObject,
         lcSetGoLog("start step fixfileimport done")
         LCSetGoMultitaskMode.install()
         lcSetGoLog("start step multitaskmode done")
+        LCSetGoAutoSign.install()
+        lcSetGoLog("start step autosign done")
         installGearHooks()
         lcSetGoLog("start step gearbar done")
         NotificationCenter.default.addObserver(
@@ -4297,9 +4829,25 @@ final class LCSetGoPanelViewController: UIViewController {
                      symbol: "rectangle.3.group",
                      control: multitaskSwitch))
 
+        // 1.21.0 (Jonny): 模块自动签名 switch,
+        // ninth card, default on; launch scan
+        // batch-signs invalid modules/plugins.
+        let autoSignSwitch = UISwitch()
+        autoSignSwitch.isOn = LCSetGoAutoSign.enabled
+        autoSignSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoAutoSign.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        let gridRow5 = makeRow(
+            makeCard(title: "模块自动签名",
+                     symbol: "signature",
+                     control: autoSignSwitch),
+            UIView())
+
         let stack = UIStackView(arrangedSubviews: [
             versionRow, gridRow1, gridRow2, gridRow3,
-            gridRow4,
+            gridRow4, gridRow5,
         ])
         stack.axis = .vertical
         stack.spacing = 10
@@ -4649,7 +5197,7 @@ final class LCSetGoPanelViewController: UIViewController {
     /// LC's own proven relaunch route (via SourceBox 1.0.114):
     /// LSApplicationWorkspace open own bundle ID, kill in the
     /// completion; livecontainer:// as fallback.
-    private static func relaunchHost() {
+    static func relaunchHost() {
         func terminate() {
             lcSetGoLog("restart: terminating pid=\(getpid())")
             raise(SIGKILL); kill(getpid(), SIGKILL); _exit(0)
