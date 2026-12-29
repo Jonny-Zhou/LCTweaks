@@ -1,3 +1,27 @@
+// LCSetGo 1.10.1 — two device bugs (Jonny):
+//   1. Classic-guest lights never reappeared on a
+//      clock tap: the guest side had NO status-bar
+//      tap hook at all (only didBecomeActive). The
+//      host route (LCStatusBarManager) cannot exist
+//      in a classic guest — LiveContainerSwiftUI is
+//      dlopened only in the host-UI branch of
+//      LCBootstrap, so the guest's status bar manager
+//      is stock UIStatusBarManager. Guest side now
+//      hooks its handleTapAction: (leading half
+//      reveals + consumes, rest passes to original).
+//   2. 隐藏LC快捷栏Dock did nothing: the manager
+//      class lookup used the bare name
+//      "MultitaskDockManager", but a Swift @objc
+//      class's runtime name is module-qualified
+//      ("LiveContainerSwiftUI.MultitaskDockManager")
+//      — same miss as the 1.2.0/1.5.0 device log
+//      ("manager class not found"). Lookup now tries
+//      the qualified name first. The two older sweep
+//      sites with the same bare lookup now use the
+//      manager captured by the add/remove hooks
+//      instead of performing `shared` (creating it
+//      early force-unwraps the key window).
+//
 // LCSetGo 1.10.0 — 隐藏LC快捷栏Dock reopened
 // (Jonny), new route: hook the two MultitaskDock-
 // Manager entry points the host itself calls from
@@ -109,8 +133,8 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.10.0"
-    static let buildDate = "2026-12-29"
+    static let version = "1.10.1"
+    static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
     // behind a 5-minute CDN cache that ignores query strings,
@@ -252,12 +276,63 @@ final class LCSetGoGuestLights {
             return
         }
         lcSetGoGuestLog("lights start enabled=true")
+        installStatusBarTapHook()
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { _ in reveal() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.7,
                                      repeats: true) { _ in tick() }
         tick()
+    }
+
+    /// Clock tap reveals (1.10.1). A classic guest has
+    /// no LCStatusBarManager — LiveContainerSwiftUI is
+    /// dlopened only in LCBootstrap's host-UI branch —
+    /// so the scene's status bar manager is the stock
+    /// private UIStatusBarManager and its
+    /// handleTapAction: is the tap entry (the method
+    /// LC's subclass overrides in the host). Hook it
+    /// in the guest process only: leading (clock) half
+    /// reveals and consumes, the other half (or switch
+    /// off) goes to the original so the guest still
+    /// scrolls to top. Fail closed if class/method is
+    /// missing. Class-level, so it applies whenever
+    /// the scene creates its manager.
+    private static var tapHookInstalled = false
+
+    private static func installStatusBarTapHook() {
+        guard !tapHookInstalled else { return }
+        let sel = Selector(("handleTapAction:"))
+        guard let cls = NSClassFromString("UIStatusBarManager"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoGuestLog("lights status bar tap hook skipped: UIStatusBarManager/handleTapAction: not found")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (NSObject, Selector, UIAction) -> Void
+        let block: @convention(block) (NSObject, UIAction) -> Void = { obj, action in
+            if LCSetGoTrafficLights.enabled {
+                // xPosition is private; without it, any
+                // tap reveals (ZC's fallback).
+                var leading = true
+                var xText = "?"
+                if action.responds(to: Selector(("xPosition"))),
+                   let x = action.value(forKey: "xPosition") as? NSNumber,
+                   let width = keyWindow()?.bounds.width {
+                    xText = "\(x.doubleValue)/\(width)"
+                    leading = x.doubleValue < Double(width) / 2
+                }
+                lcSetGoGuestLog("lights status bar tap x=\(xText) leading=\(leading)")
+                if leading {
+                    reveal()
+                    return
+                }
+            }
+            unsafeBitCast(original, to: Fn.self)(obj, sel, action)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+        tapHookInstalled = true
+        lcSetGoGuestLog("lights status bar tap hook installed on UIStatusBarManager")
     }
 
     private static func keyWindow() -> UIWindow? {
@@ -847,10 +922,11 @@ enum LCSetGoWindowBar {
         // Guest windows also live under the Dock manager's
         // hosting view; sweep it via _viewDelegate in case a
         // window VC is not reachable from the root hierarchy.
-        if let managerClass = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
-           managerClass.responds(to: Selector(("shared"))),
-           let manager = managerClass.perform(Selector(("shared")))?
-               .takeUnretainedValue() as? NSObject,
+        // Captured manager only (1.10.1): the bare-name
+        // lookup never resolved, and performing `shared`
+        // would create it early (init force-unwraps the
+        // key window).
+        if let manager = LCSetGoQuickDock.capturedManager,
            let hosting = manager.value(forKey: "windowHostingView") as? UIView {
             for sub in hosting.subviews {
                 if let vc = sub.perform(Selector(("_viewDelegate")))?
@@ -948,6 +1024,22 @@ enum LCSetGoQuickDock {
 
     private static var installed = false
     private static weak var manager: NSObject?
+
+    /// Manager captured from the add/remove hooks, for
+    /// the window sweeps. Never perform `shared`:
+    /// creating it early force-unwraps the key window
+    /// (its init), and the bare-name lookup those
+    /// sweeps used never resolved anyway (1.10.1).
+    static var capturedManager: NSObject? { manager }
+
+    /// Swift @objc class runtime name is module-
+    /// qualified; the bare name never resolves (the
+    /// 1.2.0/1.5.0 "manager class not found" device
+    /// log, repeated in 1.10.0). Qualified first.
+    static func managerClass() -> AnyClass? {
+        NSClassFromString("LiveContainerSwiftUI.MultitaskDockManager")
+            ?? NSClassFromString("MultitaskDockManager")
+    }
     private static var runningUUIDs = Set<String>()
     private static var originalAddIMP: IMP?
     private static var originalRemoveIMP: IMP?
@@ -967,7 +1059,7 @@ enum LCSetGoQuickDock {
         guard !installed else { return }
         // All-or-nothing: verify the class and every
         // method before replacing any implementation.
-        guard let cls = NSClassFromString("MultitaskDockManager"),
+        guard let cls = managerClass(),
               let addMethod = class_getInstanceMethod(cls, addSel),
               let removeMethod = class_getInstanceMethod(cls, removeSel),
               let showMethod = class_getInstanceMethod(cls, showSel),
@@ -975,7 +1067,7 @@ enum LCSetGoQuickDock {
               let showFromHiddenMethod = class_getInstanceMethod(cls, showFromHiddenSel),
               let toggleMethod = class_getInstanceMethod(cls, toggleVisibilitySel)
         else {
-            lcSetGoLog("quick dock hook skipped: host class/method not found")
+            lcSetGoLog("quick dock hook skipped: class=\(managerClass().map { NSStringFromClass($0) } ?? "nil") method missing")
             return
         }
         originalAddIMP = method_getImplementation(addMethod)
@@ -988,6 +1080,7 @@ enum LCSetGoQuickDock {
         let addBlock: @convention(block) (NSObject, NSString, NSString, UIView?) -> Void = { dock, name, uuid, view in
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
+            lcSetGoLog("quick dock add captured running=\(LCSetGoQuickDock.runningUUIDs.count) hide=\(LCSetGoQuickDock.hideEnabled)")
             LCSetGoQuickDock.callOriginalAdd(dock, name: name, uuid: uuid, view: view)
             if LCSetGoQuickDock.hideEnabled {
                 LCSetGoQuickDock.reassertHide(dock, why: "add")
@@ -1041,7 +1134,7 @@ enum LCSetGoQuickDock {
         method_setImplementation(toggleMethod, imp_implementationWithBlock(toggleBlock))
 
         installed = true
-        lcSetGoLog("quick dock hook installed hide=\(hideEnabled)")
+        lcSetGoLog("quick dock hook installed class=\(NSStringFromClass(cls)) hide=\(hideEnabled)")
     }
 
     /// The host's show path is two main-queue hops
@@ -1056,6 +1149,16 @@ enum LCSetGoQuickDock {
                 lcSetGoLog("quick dock hide reassert why=\(why) running=\(runningUUIDs.count)")
                 callOriginalHide(dock)
             }
+        }
+        // Belt for the show/hide animation race (both
+        // animate alpha over 0.3s; hideDock's isVisible
+        // guard makes this a no-op once settled, and
+        // hideEnabled is re-checked so flipping the
+        // switch off inside the window wins).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak dock] in
+            guard let dock, hideEnabled, !runningUUIDs.isEmpty else { return }
+            lcSetGoLog("quick dock hide reassert delayed why=\(why) running=\(runningUUIDs.count)")
+            callOriginalHide(dock)
         }
     }
 
@@ -1550,10 +1653,9 @@ enum LCSetGoTrafficLights {
             }
             found.append(vc)
         }
-        if let managerClass = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
-           managerClass.responds(to: Selector(("shared"))),
-           let manager = managerClass.perform(Selector(("shared")))?
-               .takeUnretainedValue() as? NSObject,
+        // Captured manager only (1.10.1, see window-bar
+        // sweep): never perform `shared`.
+        if let manager = LCSetGoQuickDock.capturedManager,
            let hosting = manager.value(forKey: "windowHostingView") as? UIView {
             for sub in hosting.subviews {
                 add(sub.perform(Selector(("_viewDelegate")))?
