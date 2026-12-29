@@ -1,4 +1,4 @@
-// LCSetGo 1.0.5 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.6 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.5"
+    static let version = "1.0.6"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -94,6 +94,7 @@ final class LCSetGoCapsuleController: NSObject {
     private weak var largeTitleLabelRef: UILabel?
     private var lastSyncLogTime: TimeInterval = 0
     private var lastLoggedCenterY: CGFloat = -999
+    private var lastLoggedAlpha: CGFloat = -999
     private var timer: Timer?
     private var started = false
 
@@ -272,12 +273,32 @@ final class LCSetGoCapsuleController: NSObject {
         return "\(bar.convert(bar.bounds, to: navView))"
     }
 
-    /// Synchronous capsule sync (1.0.5), driven by CADisplayLink
-    /// every rendered frame plus the watchdog refresh — no
-    /// animation, no delay. Anchor = navigation bar height
-    /// shrink (see state comment). The large-title label is
-    /// only sampled at rest to place the capsule exactly on
-    /// the "App" row, and logged for对照.
+    /// Effective on-screen alpha of a view: its own alpha times
+    /// every ancestor's, 0 if any level is hidden. The large
+    /// title may fade via a container, not the label itself.
+    private func effectiveAlpha(of view: UIView) -> CGFloat {
+        var alpha: CGFloat = 1
+        var current: UIView? = view
+        while let v = current {
+            if v.isHidden { return 0 }
+            alpha *= v.alpha
+            current = v.superview
+        }
+        return alpha
+    }
+
+    /// Synchronous capsule sync (1.0.6: bind both — Jonny's
+    /// idea), driven by CADisplayLink every rendered frame
+    /// plus the watchdog refresh — no animation, no delay.
+    /// Position anchor = navigation bar height shrink (1.0.5,
+    /// kept). Opacity anchor = the large-title label's actual
+    /// effective alpha: label fades X, capsule fades X. 1.0.5
+    /// derived alpha from position and the fade pace visibly
+    /// disagreed with "App". If the label is missing, or its
+    /// alpha never moves deep into the collapse (system fades
+    /// some other way), fall back to the 1.0.5 position alpha.
+    /// The label is also sampled at rest to place the capsule
+    /// exactly on the "App" row.
     private func syncCapsule() {
         guard let capsule, let navView = hostView,
               let appList = appListVC,
@@ -322,10 +343,38 @@ final class LCSetGoCapsuleController: NSObject {
 
         let travel = max(baseCenterY - topCenterY, 1)
         let collapse = min(max(expandedBarHeight - barHeight, 0), travel)
-        let targetY = baseCenterY - collapse
-        // Fade over the last 20pt before the top button row,
-        // matching the large title's own fade-out pace.
-        let alpha = min(max((targetY - topCenterY - 4) / 20, 0), 1)
+        // Position calibration (1.0.6, frame-measured from
+        // Jonny's recording): the large title does NOT travel
+        // up to the top row — it shrinks/fades almost in place
+        // (visual center moves only ~1/4 of the bar shrink)
+        // while the small title fades in at center. 1.0.5 moved
+        // the capsule the full collapse, so it dove behind the
+        // top-right button group and vanished while "App" was
+        // still visible. Move only k of the collapse, staying
+        // on the title row, and let label alpha do the hiding.
+        let collapseCoefficient: CGFloat = 0.25
+        let targetY = baseCenterY - collapse * collapseCoefficient
+        // Opacity binds the large-title label (1.0.6). Fall
+        // back to the 1.0.5 position-derived fade only when
+        // the label is unreadable, or when collapse is nearly
+        // complete yet labelAlpha still has not moved at all
+        // (alpha curve logged either way for对照).
+        // Fallback fade over the second half of the collapse
+        // (position no longer travels to the top row, so the
+        // old targetY-based fade would never trigger).
+        let positionAlpha = min(max(1 - (collapse / travel - 0.5) * 2, 0), 1)
+        let label = largeTitleLabel(in: navBar)
+        let labelAlpha = label.map { effectiveAlpha(of: $0) }
+        let alpha: CGFloat
+        let alphaSource: String
+        if let labelAlpha,
+           !(collapse > travel * 0.85 && labelAlpha > 0.98) {
+            alpha = min(max(labelAlpha, 0), 1)
+            alphaSource = "label"
+        } else {
+            alpha = positionAlpha
+            alphaSource = labelAlpha == nil ? "position-nolabel" : "position-labelstatic"
+        }
 
         centerYConstraint?.constant = baseCenterY
         capsule.transform = CGAffineTransform(
@@ -339,17 +388,27 @@ final class LCSetGoCapsuleController: NSObject {
         // the capsule actually followed.
         let now = Date().timeIntervalSince1970
         if now - lastSyncLogTime >= 0.4,
-           abs(targetY - lastLoggedCenterY) >= 4 {
+           abs(targetY - lastLoggedCenterY) >= 4
+            || abs(alpha - lastLoggedAlpha) >= 0.1 {
             lastSyncLogTime = now
             lastLoggedCenterY = targetY
-            let labelDesc = largeTitleLabel(in: navBar).map {
+            lastLoggedAlpha = alpha
+            let labelDesc = label.map {
                 "\($0.convert($0.bounds, to: navView))"
             } ?? "none"
-            lcSetGoLog("capsule sync anchor=barHeight barFrame=\(barFrame) "
+            let labelAlphaDesc = labelAlpha.map {
+                String(format: "%.2f", $0)
+            } ?? "none"
+            let labelScale = label.map {
+                String(format: "%.2f", $0.transform.a)
+            } ?? "none"
+            lcSetGoLog("capsule sync anchor=barHeight+labelAlpha barFrame=\(barFrame) "
                 + "expandedBar=\(Int(expandedBarHeight)) collapse=\(Int(collapse)) "
+                + "collapseK=\(collapseCoefficient) labelScale=\(labelScale) "
                 + "searchFrame=\(searchBarFrame(in: navBar, navView: navView)) "
-                + "labelFrame=\(labelDesc) "
-                + "capsuleCenterY=\(Int(targetY)) alpha=\(String(format: "%.2f", alpha)) "
+                + "labelFrame=\(labelDesc) labelAlpha=\(labelAlphaDesc) "
+                + "capsuleCenterY=\(Int(targetY)) "
+                + "capsuleAlpha=\(String(format: "%.2f", alpha)) alphaSource=\(alphaSource) "
                 + "topDistance=\(Int(topDistance)) baseCenterY=\(Int(baseCenterY))")
         }
     }
