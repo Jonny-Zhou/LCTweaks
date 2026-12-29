@@ -10,7 +10,13 @@
 // creates it. Fix: manager route deleted outright
 // (geometry locate only, never touch host singletons),
 // Dock hide/fold apply deferred 2s past start, and a
-// log line brackets every install step.
+// log line brackets every install step. Jonny also
+// cut BOTH Dock features entirely in 1.6.1 （隐藏
+// 快捷栏 + 折叠底部： switches, gestures, geometry
+// locate, host-key forcing all deleted; shortcut bar
+// and bottom bar left exactly as the host draws them,
+// host LCHideCollapsedDock restored once). Remaining:
+// capsule, 隐藏窗口栏， 红绿灯， update button.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -132,12 +138,6 @@ func lcSetGoLog(_ message: String) {
     }
 }
 
-/// 1.6.1 crash guard: Dock hide/fold must not touch
-/// host views during launch. Their apply() no-ops
-/// until this deadline (start + 2s); the 0.7s tick
-/// picks them up right after.
-var lcSetGoDockReadyAt = Date.distantFuture
-
 @_cdecl("LCSetGoStart")
 public func lcSetGoStart() {
     DispatchQueue.main.async {
@@ -192,11 +192,10 @@ final class LCSetGoCapsuleController: NSObject {
         guard !started else { return }
         started = true
         lcSetGoLog("capsule controller started")
-        lcSetGoDockReadyAt = Date().addingTimeInterval(2)
         LCSetGoWindowBar.install()
         lcSetGoLog("start step windowbar done")
-        LCSetGoDockHide.install()
-        lcSetGoLog("start step dockhide done")
+        LCSetGoDockCleanup.runOnce()
+        lcSetGoLog("start step dockcleanup done")
         LCSetGoTrafficLights.install()
         lcSetGoLog("start step traffic done")
         NotificationCenter.default.addObserver(
@@ -263,8 +262,6 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     private func refresh() {
-        LCSetGoDockHide.apply()
-        LCSetGoDockFold.apply()
         LCSetGoTrafficLights.tick()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
@@ -609,556 +606,34 @@ enum LCSetGoWindowBar {
 }
 
 
-// MARK: - 隐藏快捷栏 Dock (1.2.0, fixed 1.6.0)
+// MARK: - Dock 功能清理 (1.6.1)
 //
-// 1.5.0 device log proved the manager route dead:
-// "dock hide: manager class not found" — the host class
-// is a Swift class whose runtime name carries the module
-// prefix, so NSClassFromString("MultitaskDockManager")
-// never matched and the whole chain no-oped.
-//
-// 1.6.0 locates the Dock view itself, no class names:
-// upstream adds hostingController.view directly to the
-// key window (MultitaskDockView.swift showDock), a
-// narrow vertical strip (width = LCDockWidth, 50-110)
-// hugging the left or right edge. A direct window
-// subview with that geometry is the Dock. Class-name
-// enumeration (any class containing "MultitaskDock")
-// is tried first as a bonus; geometry is the fallback
-// that does not depend on names at all. If neither
-// finds it, the log dumps window subview candidates.
-//
-// Behavior (Jonny: 开开关即藏):
-//   switch on -> Dock view isHidden at once, expanded
-//     or not. Our own screen-edge pan (left/right,
-//     30pt inward) wakes it; while awake it stays.
-//   awake + user collapses it (height shrinks to the
-//     collapsed capsule) -> hide again.
-//   Dock gone (alpha 0 / removed, apps empty) -> reset
-//     wake state so the next Dock starts hidden.
-//   switch off -> unhide, host key restored.
-enum LCSetGoDockHide {
-    static let defaultsKey = "LCSetGoHideDock"
-
-    static var hideEnabled: Bool {
-        UserDefaults.standard.bool(forKey: defaultsKey)
-    }
-
-    private static var installed = false
-    private static weak var dockView: UIView?
-    private static var didForceHide = false
-    private static var userWoke = false
-    private static var awakeExpandedHeight: CGFloat = 0
-    private static var lastLoggedState = ""
-    private static var hostKeyEnsured = false
-    private static let savedHostKey = "LCSetGoSavedLCHideCollapsedDock"
-    private static let hasSavedHostKey = "LCSetGoHasSavedLCHideCollapsedDock"
-    private static var edgeTarget: LCSetGoDockEdgeTarget?
-    private static var gestureWindows: [ObjectIdentifier: WeakView] = [:]
-
-    private final class WeakView {
-        weak var view: UIView?
-        init(_ view: UIView) { self.view = view }
-    }
-
-    static func install() {
-        guard !installed else { return }
-        installed = true
-        if hideEnabled { ensureHostKey() }
-        lcSetGoLog("dock hide installed (geometry) hide=\(hideEnabled)")
-        apply()
-    }
-
-    // MARK: Locate the Dock view
-
-    private static func findDockView() -> UIView? {
-        if let dockView, dockView.window != nil,
-           dockView.superview != nil {
-            return dockView
-        }
-        // 1.6.1: NO manager route. 1.6.0 enumerated
-        // classes and perform()ed "shared" on the host
-        // MultitaskDockManager during plugin start,
-        // forcing the singleton (and its
-        // VirtualWindowsHostView) into existence before
-        // the host creates it — launch crash loop.
-        // Geometry only; never touch host singletons.
-        // Geometry route: direct window subview, narrow
-        // vertical strip at an edge.
-        var candidates: [String] = []
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows where !window.isHidden {
-                let screenW = window.bounds.width
-                for sub in window.subviews {
-                    let f = sub.frame
-                    candidates.append(
-                        "\(NSStringFromClass(type(of: sub))) "
-                        + "\(Int(f.minX)),\(Int(f.minY)) "
-                        + "\(Int(f.width))x\(Int(f.height)) a=\(sub.alpha)")
-                    guard f.width >= 40, f.width <= 120,
-                          f.height >= 60,
-                          f.height > f.width,
-                          sub.alpha > 0.05,
-                          f.minX <= 24 || f.maxX >= screenW - 24
-                    else { continue }
-                    // Not our own capsule/panel pieces:
-                    // Dock strip sits mid-height, not top.
-                    guard f.minY > 80 else { continue }
-                    dockView = sub
-                    lcSetGoLog("dock hide located geometry "
-                        + "\(NSStringFromClass(type(of: sub))) "
-                        + "frame=\(Int(f.minX)),\(Int(f.minY)) "
-                        + "\(Int(f.width))x\(Int(f.height))")
-                    return sub
-                }
-            }
-        }
-        logOnce("notfound on=\(hideEnabled) candidates=["
-            + candidates.joined(separator: "; ") + "]")
-        return nil
-    }
-
-    // MARK: Edge wake gestures
-
-    private static func ensureEdgeGestures() {
-        guard hideEnabled else { return }
-        if edgeTarget == nil { edgeTarget = LCSetGoDockEdgeTarget() }
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows where !window.isHidden {
-                let id = ObjectIdentifier(window)
-                if gestureWindows[id]?.view === window { continue }
-                for edge in [UIRectEdge.left, UIRectEdge.right] {
-                    let pan = UIScreenEdgePanGestureRecognizer(
-                        target: edgeTarget,
-                        action: #selector(LCSetGoDockEdgeTarget.edgePan(_:)))
-                    pan.edges = edge
-                    pan.cancelsTouchesInView = false
-                    pan.delegate = edgeTarget
-                    window.addGestureRecognizer(pan)
-                }
-                gestureWindows[id] = WeakView(window)
-                lcSetGoLog("dock hide edge gestures installed")
-            }
-        }
-    }
-
-    static func edgeWake() {
-        guard hideEnabled, didForceHide else { return }
-        userWoke = true
-        awakeExpandedHeight = 0
-        if let dock = findDockView() {
-            dock.isHidden = false
-            didForceHide = false
-            lcSetGoLog("dock hide wake via edge, frame="
-                + "\(Int(dock.frame.width))x\(Int(dock.frame.height))")
-        }
-    }
-
-    // MARK: Apply
-
-    static func switchFlipped() {
-        if hideEnabled {
-            ensureHostKey()
-            userWoke = false
-            awakeExpandedHeight = 0
-        } else {
-            restoreHostKey()
-            userWoke = false
-            if let dock = findDockView(), didForceHide {
-                dock.isHidden = false
-            }
-            didForceHide = false
-        }
-        lcSetGoLog("dock hide switch=\(hideEnabled)")
-        apply()
-    }
-
-    static func apply() {
-        guard Date() >= lcSetGoDockReadyAt else { return }
-        ensureEdgeGestures()
-        guard let dock = findDockView() else { return }
-        // Dock faded out / removed (apps empty): reset so
-        // the next appearance starts hidden again.
-        if dock.alpha < 0.05 {
-            if didForceHide { dock.isHidden = false }
-            didForceHide = false
-            userWoke = false
-            awakeExpandedHeight = 0
-            logOnce("on=\(hideEnabled) dockAlpha0")
-            return
-        }
-        if !hideEnabled {
-            if didForceHide {
-                dock.isHidden = false
-                didForceHide = false
-            }
-            logOnce("on=false frame=\(Int(dock.frame.width))x"
-                + "\(Int(dock.frame.height))")
-            return
-        }
-        if userWoke {
-            // Awake: track expanded height; collapsing
-            // (∨ tap shrinks height to the capsule)
-            // re-hides.
-            awakeExpandedHeight = max(awakeExpandedHeight,
-                                      dock.frame.height)
-            if awakeExpandedHeight > 130,
-               dock.frame.height < 120, !dock.isHidden {
-                dock.isHidden = true
-                didForceHide = true
-                userWoke = false
-                awakeExpandedHeight = 0
-                lcSetGoLog("dock hide re-hide after collapse")
-            }
-            logOnce("on=true woke=true hidden=\(dock.isHidden) "
-                + "frame=\(Int(dock.frame.width))x"
-                + "\(Int(dock.frame.height))")
-            return
-        }
-        if !dock.isHidden {
-            dock.isHidden = true
-            didForceHide = true
-            lcSetGoLog("dock hide hidden frame="
-                + "\(Int(dock.frame.minX)),\(Int(dock.frame.minY)) "
-                + "\(Int(dock.frame.width))x\(Int(dock.frame.height))")
-        }
-        logOnce("on=true hidden=true frame="
-            + "\(Int(dock.frame.width))x\(Int(dock.frame.height))")
-    }
-
-    private static func logOnce(_ summary: String) {
-        guard summary != lastLoggedState else { return }
-        lastLoggedState = summary
-        lcSetGoLog("dock hide apply \(summary)")
-    }
-
-    // MARK: Host key sync (unchanged from 1.5.0)
-
-    private static func sharedDefaults() -> UserDefaults? {
+// Jonny cut both Dock features (隐藏快捷栏 Dock +
+// 折叠底部 Dock) in 1.6.1. All switch/gesture/locate
+// code is deleted; the shortcut bar and bottom bar are
+// left exactly as the host draws them. One cleanup
+// remains: 1.5.0/1.6.0 forced the host
+// LCHideCollapsedDock key on and saved its original
+// value — restore it once, then drop our keys.
+enum LCSetGoDockCleanup {
+    static func runOnce() {
+        let standard = UserDefaults.standard
+        let savedKey = "LCSetGoSavedLCHideCollapsedDock"
+        let hasSavedKey = "LCSetGoHasSavedLCHideCollapsedDock"
+        guard standard.bool(forKey: hasSavedKey) else { return }
         let sel = Selector(("lcSharedDefaults"))
-        guard UserDefaults.responds(to: sel) else { return nil }
-        return UserDefaults.perform(sel)?.takeUnretainedValue() as? UserDefaults
+        if UserDefaults.responds(to: sel),
+           let shared = UserDefaults.perform(sel)?
+               .takeUnretainedValue() as? UserDefaults {
+            let original = standard.bool(forKey: savedKey)
+            shared.set(original, forKey: "LCHideCollapsedDock")
+            lcSetGoLog("dock cleanup host LCHideCollapsedDock restored=\(original)")
+        }
+        standard.removeObject(forKey: savedKey)
+        standard.removeObject(forKey: hasSavedKey)
+        standard.removeObject(forKey: "LCSetGoHideDock")
+        standard.removeObject(forKey: "lcTabBarMinimizeOnScroll")
     }
-
-    private static func ensureHostKey() {
-        guard !hostKeyEnsured, let shared = sharedDefaults() else { return }
-        hostKeyEnsured = true
-        if !UserDefaults.standard.bool(forKey: hasSavedHostKey) {
-            UserDefaults.standard.set(
-                shared.bool(forKey: "LCHideCollapsedDock"),
-                forKey: savedHostKey)
-            UserDefaults.standard.set(true, forKey: hasSavedHostKey)
-        }
-        if !shared.bool(forKey: "LCHideCollapsedDock") {
-            shared.set(true, forKey: "LCHideCollapsedDock")
-            lcSetGoLog("dock hide host LCHideCollapsedDock -> on")
-        }
-    }
-
-    private static func restoreHostKey() {
-        hostKeyEnsured = false
-        guard UserDefaults.standard.bool(forKey: hasSavedHostKey),
-              let shared = sharedDefaults() else { return }
-        let original = UserDefaults.standard.bool(forKey: savedHostKey)
-        shared.set(original, forKey: "LCHideCollapsedDock")
-        UserDefaults.standard.removeObject(forKey: savedHostKey)
-        UserDefaults.standard.removeObject(forKey: hasSavedHostKey)
-        lcSetGoLog("dock hide host LCHideCollapsedDock restored=\(original)")
-    }
-}
-
-/// Edge-pan target/delegate for Dock wake. Simultaneous
-/// with everything, never cancels touches: guest edge
-/// gestures keep working, we only observe.
-final class LCSetGoDockEdgeTarget: NSObject,
-    UIGestureRecognizerDelegate {
-    @objc func edgePan(_ pan: UIScreenEdgePanGestureRecognizer) {
-        guard pan.state == .changed || pan.state == .ended,
-              let view = pan.view else { return }
-        let t = pan.translation(in: view)
-        let inward = pan.edges.contains(.left) ? t.x : -t.x
-        if inward > 30 {
-            LCSetGoDockHide.edgeWake()
-        }
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { true }
-}
-
-// MARK: - 折叠底部 Dock (1.3.0, fixed 1.6.0)
-//
-// 1.5.0 device log proved the system route dead twice
-// over: changed=1/0 alternating every tick (SwiftUI
-// resets tabBarMinimizeBehavior constantly), and the
-// App page holds 9 apps — content does not fill the
-// screen, topDistance maxed at 15, so no scroll amount
-// ever triggers system minimize or a contentOffset
-// threshold.
-//
-// 1.6.0 is fully manual and gesture-driven:
-//   - A pan recognizer on the selected tab's view
-//     (simultaneous, never cancels touches) watches
-//     finger translation: swipe up > 40pt folds, swipe
-//     down > 40pt unfolds. Works whether or not the
-//     content can scroll.
-//   - Folded: the real tab bar fades/slides away and
-//     a Ø68 glass circle at bottom-left (SourceBox
-//     fold shape) shows the current tab's icon. Tap
-//     it or swipe down to expand.
-//   - Switch off: bar restored, circle removed, pan
-//     detached. System minimize property untouched.
-enum LCSetGoDockFold {
-    static let defaultsKey = "lcTabBarMinimizeOnScroll"
-
-    static var foldEnabled: Bool {
-        UserDefaults.standard.bool(forKey: defaultsKey)
-    }
-
-    private static var folded = false
-    private static weak var tabBar: UITabBar?
-    private static weak var hostView: UIView?
-    private static var circle: UIButton?
-    private static weak var panView: UIView?
-    private static var panTarget: LCSetGoFoldPanTarget?
-    private static var lastLoggedState = ""
-
-    static func apply() {
-        guard Date() >= lcSetGoDockReadyAt else { return }
-        guard let controller = findTabBarControllers().first else {
-            logOnce("on=\(foldEnabled) tabBarController=none")
-            return
-        }
-        tabBar = controller.tabBar
-        hostView = controller.view
-        if !foldEnabled {
-            if folded { setFolded(false, why: "switchOff") }
-            detachPan()
-            removeCircle()
-            if controller.tabBar.alpha < 1 {
-                controller.tabBar.alpha = 1
-                controller.tabBar.transform = .identity
-            }
-            logOnce("on=false")
-            return
-        }
-        attachPan(to: controller)
-        if folded {
-            // Keep the bar away and the circle current
-            // (SwiftUI may rebuild either).
-            if controller.tabBar.alpha > 0.05 {
-                controller.tabBar.alpha = 0
-            }
-            showCircle(in: controller)
-            updateCircleIcon(controller)
-        }
-        logOnce("on=true folded=\(folded) "
-            + "barWidth=\(Int(controller.tabBar.frame.width)) "
-            + "selected=\(controller.selectedIndex)")
-    }
-
-    // MARK: Pan
-
-    private static func attachPan(to controller: UITabBarController) {
-        guard let selected = controller.selectedViewController else {
-            return
-        }
-        guard let view = selected.view else { return }
-        guard panView !== view else { return }
-        detachPan()
-        if panTarget == nil { panTarget = LCSetGoFoldPanTarget() }
-        let pan = UIPanGestureRecognizer(
-            target: panTarget,
-            action: #selector(LCSetGoFoldPanTarget.pan(_:)))
-        pan.cancelsTouchesInView = false
-        pan.delaysTouchesBegan = false
-        pan.delaysTouchesEnded = false
-        pan.delegate = panTarget
-        view.addGestureRecognizer(pan)
-        panView = view
-        lcSetGoLog("dock fold pan attached to "
-            + NSStringFromClass(type(of: selected)))
-    }
-
-    private static func detachPan() {
-        guard let panView, let panTarget else { return }
-        for recognizer in panView.gestureRecognizers ?? []
-        where recognizer.delegate === panTarget {
-            panView.removeGestureRecognizer(recognizer)
-        }
-        self.panView = nil
-    }
-
-    static func panMoved(translationY: CGFloat) {
-        guard foldEnabled else { return }
-        if !folded, translationY < -40 {
-            setFolded(true, why: "swipeUp \(Int(translationY))")
-        } else if folded, translationY > 40 {
-            setFolded(false, why: "swipeDown \(Int(translationY))")
-        }
-    }
-
-    // MARK: Fold state
-
-    private static func setFolded(_ fold: Bool, why: String) {
-        guard folded != fold else { return }
-        folded = fold
-        guard let controller = findTabBarControllers().first else {
-            return
-        }
-        let bar = controller.tabBar
-        if fold {
-            showCircle(in: controller)
-            updateCircleIcon(controller)
-            circle?.alpha = 0
-            circle?.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
-            UIView.animate(withDuration: 0.32, delay: 0,
-                           usingSpringWithDamping: 0.86,
-                           initialSpringVelocity: 0) {
-                bar.alpha = 0
-                bar.transform = CGAffineTransform(
-                    translationX: -bar.bounds.width / 3, y: 24)
-                    .scaledBy(x: 0.4, y: 0.9)
-                circle?.alpha = 1
-                circle?.transform = .identity
-            }
-        } else {
-            UIView.animate(withDuration: 0.32, delay: 0,
-                           usingSpringWithDamping: 0.86,
-                           initialSpringVelocity: 0) {
-                bar.alpha = 1
-                bar.transform = .identity
-                circle?.alpha = 0
-                circle?.transform = CGAffineTransform(
-                    scaleX: 0.6, y: 0.6)
-            } completion: { _ in
-                if !folded { removeCircle() }
-            }
-        }
-        lcSetGoLog("dock fold folded=\(fold) why=\(why)")
-        lastLoggedState = ""
-    }
-
-    // MARK: Ø68 circle
-
-    private static func showCircle(in controller: UITabBarController) {
-        if let circle, circle.superview === controller.view {
-            controller.view.bringSubviewToFront(circle)
-            return
-        }
-        removeCircle()
-        let button = UIButton(type: .custom)
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.layer.cornerRadius = 34
-        button.clipsToBounds = true
-        button.tintColor = .label
-        if #available(iOS 26.0, *) {
-            let glass = UIVisualEffectView(
-                effect: UIGlassEffect(style: .regular))
-            glass.isUserInteractionEnabled = false
-            glass.translatesAutoresizingMaskIntoConstraints = false
-            button.insertSubview(glass, at: 0)
-            NSLayoutConstraint.activate([
-                glass.leadingAnchor.constraint(
-                    equalTo: button.leadingAnchor),
-                glass.trailingAnchor.constraint(
-                    equalTo: button.trailingAnchor),
-                glass.topAnchor.constraint(equalTo: button.topAnchor),
-                glass.bottomAnchor.constraint(
-                    equalTo: button.bottomAnchor),
-            ])
-        } else {
-            button.backgroundColor = UIColor.secondarySystemBackground
-                .withAlphaComponent(0.85)
-        }
-        button.addAction(UIAction { _ in
-            setFolded(false, why: "circleTap")
-        }, for: .touchUpInside)
-        controller.view.addSubview(button)
-        let guide = controller.view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 68),
-            button.heightAnchor.constraint(equalToConstant: 68),
-            button.leadingAnchor.constraint(
-                equalTo: guide.leadingAnchor, constant: 16),
-            button.bottomAnchor.constraint(
-                equalTo: guide.bottomAnchor, constant: -8),
-        ])
-        circle = button
-        lcSetGoLog("dock fold circle shown")
-    }
-
-    private static func updateCircleIcon(
-        _ controller: UITabBarController
-    ) {
-        guard let circle else { return }
-        let item = controller.tabBar.selectedItem
-            ?? controller.tabBar.items?.first
-        if let image = item?.selectedImage ?? item?.image {
-            circle.setImage(image, for: .normal)
-            circle.setTitle(nil, for: .normal)
-        } else if let title = item?.title {
-            circle.setImage(nil, for: .normal)
-            circle.setTitle(String(title.prefix(1)), for: .normal)
-            circle.setTitleColor(.label, for: .normal)
-            circle.titleLabel?.font = .systemFont(
-                ofSize: 22, weight: .semibold)
-        }
-    }
-
-    private static func removeCircle() {
-        circle?.removeFromSuperview()
-        circle = nil
-    }
-
-    private static func logOnce(_ summary: String) {
-        guard summary != lastLoggedState else { return }
-        lastLoggedState = summary
-        lcSetGoLog("dock fold apply \(summary)")
-    }
-
-    private static func findTabBarControllers() -> [UITabBarController] {
-        var found: [UITabBarController] = []
-        func search(_ vc: UIViewController) {
-            if let tab = vc as? UITabBarController,
-               !found.contains(where: { $0 === tab }) {
-                found.append(tab)
-            }
-            for child in vc.children { search(child) }
-            if let presented = vc.presentedViewController {
-                search(presented)
-            }
-        }
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
-                if let root = window.rootViewController { search(root) }
-            }
-        }
-        return found
-    }
-}
-
-/// Pan target/delegate for bottom fold. Simultaneous
-/// with scroll pans, observes translation only.
-final class LCSetGoFoldPanTarget: NSObject,
-    UIGestureRecognizerDelegate {
-    @objc func pan(_ pan: UIPanGestureRecognizer) {
-        guard pan.state == .changed, let view = pan.view else {
-            return
-        }
-        LCSetGoDockFold.panMoved(
-            translationY: pan.translation(in: view).y)
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { true }
 }
 
 // MARK: - 红绿灯 (1.4.0)
@@ -1681,55 +1156,6 @@ final class LCSetGoPanelViewController: UIViewController {
         hideBarNote.textColor = .tertiaryLabel
         hideBarNote.numberOfLines = 0
 
-        // 1.2.0 second setting: 隐藏 Dock. Independent Set
-        // key; host LCHideCollapsedDock semantics untouched.
-        let hideDockLabel = UILabel()
-        hideDockLabel.text = "隐藏快捷栏 Dock"
-        hideDockLabel.font = .systemFont(ofSize: 16)
-        let hideDockSwitch = UISwitch()
-        hideDockSwitch.isOn = LCSetGoDockHide.hideEnabled
-        hideDockSwitch.addAction(UIAction { action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(
-                toggle.isOn, forKey: LCSetGoDockHide.defaultsKey)
-            LCSetGoDockHide.switchFlipped()
-        }, for: .valueChanged)
-        let hideDockRow = UIStackView(arrangedSubviews: [hideDockLabel, hideDockSwitch])
-        hideDockRow.axis = .horizontal
-        hideDockRow.alignment = .center
-        hideDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let hideDockNote = UILabel()
-        hideDockNote.text = "开启后快捷栏 Dock 立即隐藏；从屏幕左/右边缘向内滑找回，点 ∨ 收起后再次隐藏"
-        hideDockNote.font = .systemFont(ofSize: 12)
-        hideDockNote.textColor = .tertiaryLabel
-        hideDockNote.numberOfLines = 0
-
-        // 1.3.0 third setting: 折叠 Dock. LinkPass key;
-        // iOS 26+ native tab bar minimize on scroll down.
-        let foldDockLabel = UILabel()
-        foldDockLabel.text = "折叠底部 Dock"
-        foldDockLabel.font = .systemFont(ofSize: 16)
-        let foldDockSwitch = UISwitch()
-        foldDockSwitch.isOn = LCSetGoDockFold.foldEnabled
-        foldDockSwitch.addAction(UIAction { action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(
-                toggle.isOn, forKey: LCSetGoDockFold.defaultsKey)
-            lcSetGoLog("fold dock switch=\(toggle.isOn)")
-            LCSetGoDockFold.apply()
-        }, for: .valueChanged)
-        let foldDockRow = UIStackView(arrangedSubviews: [foldDockLabel, foldDockSwitch])
-        foldDockRow.axis = .horizontal
-        foldDockRow.alignment = .center
-        foldDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let foldDockNote = UILabel()
-        foldDockNote.text = "LC 底部标签栏：上滑时折叠成左下小胶囊，下滑恢复展开"
-        foldDockNote.font = .systemFont(ofSize: 12)
-        foldDockNote.textColor = .tertiaryLabel
-        foldDockNote.numberOfLines = 0
-
         // 1.4.0 fourth setting: 红绿灯. Default on;
         // red closes the guest, yellow/green pending.
         let lightsLabel = UILabel()
@@ -1756,7 +1182,6 @@ final class LCSetGoPanelViewController: UIViewController {
 
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
-            hideDockRow, hideDockNote, foldDockRow, foldDockNote,
             lightsRow, lightsNote,
         ])
         stack.axis = .vertical
@@ -1764,10 +1189,6 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(24, after: versionRow)
         stack.setCustomSpacing(6, after: hideBarRow)
         stack.setCustomSpacing(14, after: hideBarNote)
-        stack.setCustomSpacing(6, after: hideDockRow)
-        stack.setCustomSpacing(14, after: hideDockNote)
-        stack.setCustomSpacing(6, after: foldDockRow)
-        stack.setCustomSpacing(14, after: foldDockNote)
         stack.setCustomSpacing(6, after: lightsRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
