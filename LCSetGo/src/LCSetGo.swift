@@ -1,3 +1,14 @@
+// LCSetGo 1.23.0 — 隐藏按钮 (Jonny: 在隐藏App
+// 右侧加个「隐藏」，随隐藏App出现，点击「隐藏」
+// 等同于连点5下空白处). Upstream hidden section
+// header is section 1's LCAppGridLabel supplementary
+// (configure header:true, interaction disabled);
+// we add a 「隐藏」 button at its trailing side,
+// shown only while unlocked, tap = relock() (the
+// same write the 5-tap path does). Button touches
+// are excluded from the blank-tap counter so a
+// re-hide never seeds the next unlock count.
+//
 // LCSetGo 1.21.0 — 模块自动签名 (Jonny: 面板加
 // 「模块自动签名」默认开): launch/foreground
 // recursive scan of Tweaks + app-group Tweaks,
@@ -480,7 +491,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.22.0"
+    static let version = "1.23.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2716,6 +2727,17 @@ final class LCSetGoCapsuleController: NSObject,
             LCSetGoHiddenApps.footerView = footer
             lcSetGoLog("hidden relock tap attached to footer")
         }
+        // 1.23.0: 「隐藏」 button on the hidden
+        // section header (Jonny: 在隐藏App右侧加个
+        // 「隐藏」，随隐藏App出现，点击等同连点5下
+        // 空白). Upstream header = section 1's
+        // LCAppGridLabel supplementary, configure
+        // header:true sets interaction off; tick
+        // re-asserts ours. Shown only while
+        // unlocked (locked skeleton header gets no
+        // button). Fail-closed: unknown header
+        // shape = no button, 5-tap path untouched.
+        syncHideButton(in: collection)
         // Blank-area triple-tap (1.18.1): one
         // single-tap recognizer on the collection
         // (it fills the App page), blank判定 in
@@ -2732,6 +2754,105 @@ final class LCSetGoCapsuleController: NSObject,
             tap.delegate = self
             collection.addGestureRecognizer(tap)
             lcSetGoLog("hidden relock blank tap attached")
+        }
+    }
+
+    private static let hideButtonTag = 9103
+    private var hideButtonLogged = false
+
+    private func syncHideButton(
+        in collection: UICollectionView
+    ) {
+        let unlocked = LCSetGoHiddenApps.isUnlocked == true
+        for header in collection.visibleSupplementaryViews(
+            ofKind: UICollectionView.elementKindSectionHeader)
+        where NSStringFromClass(type(of: header))
+            .hasSuffix("LCAppGridLabel") {
+            // Title label must be present (upstream
+            // shape); otherwise fail closed.
+            guard header.subviews.contains(where: {
+                $0 is UILabel
+            }) else { continue }
+            var button = header.viewWithTag(
+                Self.hideButtonTag) as? UIButton
+            // Dedupe tagged duplicates (reuse).
+            for sub in header.subviews
+            where sub.tag == Self.hideButtonTag
+                && sub !== button {
+                sub.removeFromSuperview()
+            }
+            if button == nil {
+                let b = UIButton(type: .system)
+                b.tag = Self.hideButtonTag
+                b.setTitle("隐藏", for: .normal)
+                b.titleLabel?.font = .preferredFont(
+                    forTextStyle: .headline)
+                b.titleLabel?.adjustsFontForContentSizeCategory
+                    = true
+                b.setTitleColor(.systemBlue, for: .normal)
+                b.accessibilityLabel = "隐藏"
+                b.translatesAutoresizingMaskIntoConstraints
+                    = false
+                b.addTarget(
+                    self, action: #selector(hideButtonTapped),
+                    for: .touchUpInside)
+                header.addSubview(b)
+                NSLayoutConstraint.activate([
+                    b.trailingAnchor.constraint(
+                        equalTo: header.trailingAnchor,
+                        constant: -16),
+                    b.centerYAnchor.constraint(
+                        equalTo: header.centerYAnchor),
+                    b.heightAnchor.constraint(
+                        greaterThanOrEqualToConstant: 44),
+                    b.widthAnchor.constraint(
+                        greaterThanOrEqualToConstant: 56),
+                ])
+                button = b
+                if !hideButtonLogged {
+                    hideButtonLogged = true
+                    lcSetGoLog("hidden hide button attached "
+                        + "to section header")
+                }
+            }
+            guard let button else { continue }
+            // configure(header:true) turns interaction
+            // off on every dequeue; re-assert while
+            // unlocked, restore stock when locked.
+            header.isUserInteractionEnabled = unlocked
+            if button.isHidden == unlocked {
+                button.isHidden = !unlocked
+            }
+            if unlocked, header.subviews.last !== button {
+                header.bringSubviewToFront(button)
+            }
+        }
+    }
+
+    private func isHideButtonTouch(_ view: UIView) -> Bool {
+        var current: UIView? = view
+        while let v = current {
+            if v.tag == Self.hideButtonTag { return true }
+            if v is UICollectionView { return false }
+            current = v.superview
+        }
+        return false
+    }
+
+    @objc private func hideButtonTapped() {
+        LCSetGoHiddenApps.hostViewController = appListVC
+        relockTapCount = 0
+        guard LCSetGoHiddenApps.isUnlocked == true else {
+            lcSetGoLog("hidden hide button ignored: "
+                + "not unlocked")
+            return
+        }
+        scheduleDecorBurst()
+        if LCSetGoHiddenApps.relock() {
+            lcSetGoLog("hidden apps re-hidden (hide button)")
+        } else {
+            lcSetGoLog("hidden relock failed: "
+                + "setter missing (hide button)")
         }
     }
 
@@ -2752,7 +2873,11 @@ final class LCSetGoCapsuleController: NSObject,
                 as? UICollectionView,
               let touchView = touch.view,
               !NSStringFromClass(type(of: touchView))
-                .hasSuffix("LCAppGridLabel")
+                .hasSuffix("LCAppGridLabel"),
+              // 1.23.0: the 「隐藏」 button re-hides
+              // itself; its tap must not seed the
+              // blank counter toward the next unlock.
+              !isHideButtonTouch(touchView)
         else { return false }
         return collection.indexPathForItem(
             at: touch.location(in: collection)) == nil
