@@ -1,3 +1,17 @@
+// LCSetGo 1.18.3 — fix self-update download path
+// (Jonny device 1.18.1 updating to 1.18.2 failed:
+// addon.log api 403, github download stale).
+// Root cause: the dylib URLs pointed at
+// LCSetGo/LCSetGo.dylib, which still held the
+// 1.18.1 build, while publishes land at the repo
+// root LCSetGo.dylib (1.18.2). The stale guard
+// rightly refused the old package, and its only
+// retry was the rate-limited API (403). URLs now
+// point at the root file; the download tries
+// api/github/raw in turn until one serves the
+// target version. 1.18.3 is published to both
+// paths so 1.18.1 clients can still climb up.
+//
 // LCSetGo 1.18.2 — fix hidden-apps toggle
 // (Jonny device 1.18.1: 页脚三连点显示正常，
 // 空白不生效隐藏，页脚三连点也不生效隐藏，
@@ -373,7 +387,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.18.2"
+    static let version = "1.18.3"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -384,12 +398,16 @@ enum LCSetGoInfo {
     // check); raw remains as fallback if the API fails.
     static let apiVersionJSONURL = URL(string:
         "https://api.github.com/repos/Jonny-Zhou/LCTweaks/contents/LCSetGo/version.json")!
+    // 1.18.3: the dylib lives at the repo root
+    // (LCSetGo.dylib), not under LCSetGo/ — the
+    // subfolder copy went stale at 1.18.1 and
+    // broke the 1.18.1 -> 1.18.2 update.
     static let apiDylibURL = URL(string:
-        "https://api.github.com/repos/Jonny-Zhou/LCTweaks/contents/LCSetGo/LCSetGo.dylib")!
+        "https://api.github.com/repos/Jonny-Zhou/LCTweaks/contents/LCSetGo.dylib")!
     static let versionJSONURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
     static let dylibURL = URL(string:
-        "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/LCSetGo.dylib")!
+        "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo.dylib")!
     // 1.14.1: github.com raw redirect is a different
     // CDN cache key than raw/.../main/... and is not
     // fetched in normal use, so it serves fresh when
@@ -398,7 +416,7 @@ enum LCSetGoInfo {
     static let githubVersionJSONURL = URL(string:
         "https://github.com/Jonny-Zhou/LCTweaks/raw/refs/heads/main/LCSetGo/version.json")!
     static let githubDylibURL = URL(string:
-        "https://github.com/Jonny-Zhou/LCTweaks/raw/refs/heads/main/LCSetGo/LCSetGo.dylib")!
+        "https://github.com/Jonny-Zhou/LCTweaks/raw/refs/heads/main/LCSetGo.dylib")!
 }
 
 func lcSetGoLog(_ message: String) {
@@ -3804,24 +3822,42 @@ final class LCSetGoPanelViewController: UIViewController {
         setBusy(true, title: "更新中…")
         Task { @MainActor in
             do {
-                var (data, route) = try await Self.fetch(
-                    api: LCSetGoInfo.apiDylibURL,
-                    github: LCSetGoInfo.githubDylibURL,
-                    raw: LCSetGoInfo.dylibURL)
                 // Stale-package guard: the target version string
-                // is baked into the dylib; if the raw CDN handed
-                // back the previous build, retry through the API
-                // instead of installing the old version.
+                // is baked into the dylib. 1.18.3: try every
+                // route in turn until one serves the target —
+                // a stale first hit (CDN cache, wrong path)
+                // must not dead-end on a rate-limited API retry
+                // (Jonny 1.18.1 -> 1.18.2: api 403, github
+                // stale, update failed).
                 func looksLikeTarget(_ blob: Data) -> Bool {
                     blob.count > 10_000
                         && blob.range(of: Data(target.utf8)) != nil
                 }
-                if !looksLikeTarget(data), route != "api" {
-                    lcSetGoLog("download via \(route) looks stale (no \(target)), retry api")
-                    let (retry, retryResponse) = try await Self.updateSession.data(
-                        for: Self.apiRequest(LCSetGoInfo.apiDylibURL))
-                    let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? -1
-                    if retryStatus == 200 { data = retry; route = "api-retry" }
+                let routes: [(String, URLRequest)] = [
+                    ("api", Self.apiRequest(LCSetGoInfo.apiDylibURL)),
+                    ("github", Self.freshRequest(LCSetGoInfo.githubDylibURL)),
+                    ("raw", Self.freshRequest(LCSetGoInfo.dylibURL)),
+                ]
+                var data = Data()
+                var route = "none"
+                for (name, request) in routes {
+                    do {
+                        let (blob, response) = try await Self.updateSession.data(
+                            for: request)
+                        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        guard status == 200, !blob.isEmpty else {
+                            lcSetGoLog("download via \(name) failed (服务器返回 \(status))")
+                            continue
+                        }
+                        if looksLikeTarget(blob) {
+                            data = blob
+                            route = name
+                            break
+                        }
+                        lcSetGoLog("download via \(name) looks stale (no \(target), bytes=\(blob.count))")
+                    } catch {
+                        lcSetGoLog("download via \(name) failed (\(error.localizedDescription))")
+                    }
                 }
                 guard looksLikeTarget(data) else {
                     throw NSError(domain: "LCSetGo", code: -4,
