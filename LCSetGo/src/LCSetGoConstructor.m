@@ -53,7 +53,7 @@ static void LCSetGoConstructor(void) {
             BOOL bundleIDMatch = [bundleID isEqualToString:@"com.kdt.livecontainer"] ||
                                  [bundleID hasPrefix:@"com.kdt.livecontainer."];
             LCSetGoLog([NSString stringWithFormat:
-                @"constructor reached (LCSetGo 1.1.0) bundleID=%@ schemes=%@ host=%d",
+                @"constructor reached (LCSetGo) bundleID=%@ schemes=%@ host=%d",
                 bundleID, [schemes componentsJoinedByString:@","],
                 schemeMatch || bundleIDMatch]);
             if (!schemeMatch && !bundleIDMatch) {

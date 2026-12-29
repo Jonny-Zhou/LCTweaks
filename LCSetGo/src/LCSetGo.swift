@@ -1,4 +1,4 @@
-// LCSetGo 1.4.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.5.0 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -40,6 +40,28 @@
 //      Red closes the guest window (host closeWindow);
 //      yellow/green are placeholders with no action yet
 //      (Jonny: 待定). Switch in the panel, default on.
+//   8. 1.5.0: fix round. 隐藏多任务 Dock never fired:
+//      manager state is @Published, so Mirror children are
+//      Published<Bool> wrappers and `as? Bool` always
+//      failed -> apply() no-oped forever. State is now
+//      read via KVC (isCollapsed is @objc), Published
+//      unwrapping, and view alpha/frame inference; turning
+//      the switch on (or a fresh Dock showing) drives the
+//      host collapse + side-hide so it takes effect at
+//      once, edge-swipe wake still shows the collapsed
+//      capsule, expanding stays expanded, collapsing
+//      again re-hides. 折叠底部 Dock never fired either:
+//      tabBarMinimizeBehavior only observes a scroll view
+//      registered for the bottom edge, and LC's App page
+//      is a UIKit collection nested in SwiftUI, never
+//      registered. Set now registers the selected tab's
+//      primary scroll view via setContentScrollView
+//      forEdge:.bottom (re-asserted on tick), plus a
+//      manual transform fold fallback if the system bar
+//      is still full-width after a sustained scroll down.
+//      Panel: one update button right of the version,
+//      all states on the button, notes in the restart
+//      alert, bottom button/status rows gone.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
@@ -49,7 +71,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.4.0"
+    static let version = "1.5.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -551,7 +573,7 @@ enum LCSetGoWindowBar {
 }
 
 
-// MARK: - 隐藏 Dock (1.2.0)
+// MARK: - 隐藏多任务 Dock (1.2.0, fixed 1.5.0)
 //
 // Upstream: with LCHideCollapsedDock on, a collapsed Dock
 // slid to the side (isDockHidden) fades to opacity 0.01 —
@@ -563,20 +585,40 @@ enum LCSetGoWindowBar {
 // window whenever isDockHidden — outside the Dock view, so
 // truly hiding the view can never strand the Dock.
 //
-// Set copies that from a plugin, under its own switch:
-//   on  + collapsed + side-hidden -> dock view isHidden
-//   anything else / switch off    -> restore, but only if
-//                                    Set was the one hiding
-// The host key LCHideCollapsedDock is never read or written;
-// its semantics stay exactly as upstream (opacity 0.01 vs
-// 0.4 handle). Manager state (isCollapsed / isDockHidden /
-// hostingController) is Swift-internal, so it is read via
-// Mirror; any lookup failure fails closed (no hiding).
-// State changes are caught three ways: hooks on the
-// manager's @objc show/hide/toggle methods (immediate
-// unhide on showDockFromHidden, delayed apply after the
-// host's async state change + animation), plus the capsule
-// controller's 0.7s tick calling apply().
+// 1.2.0 never fired on device (Jonny, 2026-12-29): the
+// manager's state is @Published, so Mirror children are
+// Published<Bool> wrappers, `child.value as? Bool` always
+// failed, dockState() always returned nil and apply()
+// no-oped forever. It also only hid after the user had
+// manually collapsed AND side-slid the Dock, so flipping
+// the switch showed nothing.
+//
+// 1.5.0 state reading, three independent routes:
+//   collapsed  — KVC (isCollapsed is @Published @objc),
+//                Published-unwrap via Mirror as fallback
+//   sideHidden — hook-tracked + frame inference (host
+//                slides it dockHiddenOffset=50pt past the
+//                edge, so frame sticks out of the screen)
+//   visible    — view in hierarchy and alpha > 0.05
+//                (showDock/hideDock animate alpha)
+// hostingController is a plain optional; Mirror reads it.
+//
+// Behavior (Jonny: 开开关即生效):
+//   switch on / fresh Dock shows -> drive host collapse
+//     (toggleDockCollapse if expanded) + hideDockToSide,
+//     then truly hide. Edge gestures get installed by
+//     the host's own hideDockToSide.
+//   edge-swipe wake (showDockFromHidden) -> unhide at
+//     once, collapsed capsule shows; tap to expand and
+//     it stays expanded (user asked for it).
+//   user collapses again (toggleDockCollapse landing on
+//     collapsed) or side-slides -> hide again at once.
+//   switch off -> unhide + showDockFromHidden restore.
+// 1.5.0 also flips the host's own LCHideCollapsedDock
+// (App Group, MultitaskDockView opacity 0.01 route) on
+// with the switch and restores its original value when
+// the switch goes off — Jonny had it off, so even a
+// collapsed side-hidden Dock stayed a 0.4 handle.
 enum LCSetGoDockHide {
     /// Set's own key, standard defaults, default off.
     static let defaultsKey = "LCSetGoHideDock"
@@ -588,6 +630,15 @@ enum LCSetGoDockHide {
     private static var installed = false
     private static var didForceHide = false
     private static var lastLoggedState = ""
+    /// Hook-tracked side-hidden; nil until a hook fires,
+    /// frame inference covers the gap.
+    private static var trackedSideHidden: Bool?
+    /// Edge-swipe wake: user asked for the collapsed
+    /// capsule, apply() must not drive it back under.
+    private static var userWoke = false
+    private static var hostKeyEnsured = false
+    private static let savedHostKey = "LCSetGoSavedLCHideCollapsedDock"
+    private static let hasSavedHostKey = "LCSetGoHasSavedLCHideCollapsedDock"
 
     static func install() {
         guard !installed else { return }
@@ -599,18 +650,100 @@ enum LCSetGoDockHide {
         // Unhide synchronously when the host brings the Dock
         // back, so the edge-swipe wake has no visible lag.
         hook(cls, "showDockFromHidden") { _ in
-            LCSetGoDockHide.forceUnhide()
-            LCSetGoDockHide.scheduleApply()
+            trackedSideHidden = false
+            userWoke = true
+            forceUnhide()
+            scheduleApply()
         }
         hook(cls, "showDock") { _ in
-            LCSetGoDockHide.forceUnhide()
-            LCSetGoDockHide.scheduleApply()
+            // Fresh Dock (first app opened): if the switch
+            // is on, drive it straight to hidden once the
+            // show animation is under way.
+            if hideEnabled {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    driveToHidden(why: "showDock")
+                }
+            }
+            scheduleApply()
         }
-        for name in ["hideDockToSide", "toggleDockCollapse",
-                     "toggleDockVisibility", "hideDock"] {
-            hook(cls, name) { _ in LCSetGoDockHide.scheduleApply() }
+        hook(cls, "hideDockToSide") { _ in
+            trackedSideHidden = true
+            userWoke = false
+            scheduleApply()
+        }
+        hook(cls, "toggleDockVisibility") { _ in
+            // Host flips async; re-read after it lands.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                trackedSideHidden = dockState()?.sideHidden
+                apply()
+            }
+            scheduleApply()
+        }
+        hook(cls, "toggleDockCollapse") { _ in
+            // Host toggles async. Landing on collapsed with
+            // the switch on -> side-hide + truly hide at
+            // once; landing on expanded is the user asking
+            // for the Dock, leave it alone.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                guard hideEnabled, let state = dockState(),
+                      state.collapsed, state.visible else {
+                    apply()
+                    return
+                }
+                driveToHidden(why: "collapse")
+            }
+            scheduleApply()
+        }
+        hook(cls, "hideDock") { _ in
+            // Apps empty: host fades alpha to 0. Reset our
+            // forced hide after the fade so the next
+            // showDock is not stranded invisible.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                forceUnhide()
+            }
         }
         lcSetGoLog("dock hide hooks installed hide=\(hideEnabled)")
+        // Switch left on across an update: host key sync
+        // happens once per launch, not on every tick, so
+        // a manual change in LC settings is not fought.
+        if hideEnabled { ensureHostKey() }
+    }
+
+    /// Host App Group defaults via the same category the
+    /// window-bar code uses; nil if gone (fail closed).
+    private static func sharedDefaults() -> UserDefaults? {
+        let sel = Selector(("lcSharedDefaults"))
+        guard UserDefaults.responds(to: sel) else { return nil }
+        return UserDefaults.perform(sel)?.takeUnretainedValue() as? UserDefaults
+    }
+
+    /// Switch on: turn host LCHideCollapsedDock on too,
+    /// remembering its original value for restore.
+    private static func ensureHostKey() {
+        guard !hostKeyEnsured, let shared = sharedDefaults() else { return }
+        hostKeyEnsured = true
+        if !UserDefaults.standard.bool(forKey: hasSavedHostKey) {
+            UserDefaults.standard.set(
+                shared.bool(forKey: "LCHideCollapsedDock"),
+                forKey: savedHostKey)
+            UserDefaults.standard.set(true, forKey: hasSavedHostKey)
+        }
+        if !shared.bool(forKey: "LCHideCollapsedDock") {
+            shared.set(true, forKey: "LCHideCollapsedDock")
+            lcSetGoLog("dock hide host LCHideCollapsedDock -> on")
+        }
+    }
+
+    /// Switch off: restore host key's original value.
+    private static func restoreHostKey() {
+        hostKeyEnsured = false
+        guard UserDefaults.standard.bool(forKey: hasSavedHostKey),
+              let shared = sharedDefaults() else { return }
+        let original = UserDefaults.standard.bool(forKey: savedHostKey)
+        shared.set(original, forKey: "LCHideCollapsedDock")
+        UserDefaults.standard.removeObject(forKey: savedHostKey)
+        UserDefaults.standard.removeObject(forKey: hasSavedHostKey)
+        lcSetGoLog("dock hide host LCHideCollapsedDock restored=\(original)")
     }
 
     private static func hook(_ cls: AnyClass, _ name: String,
@@ -631,7 +764,7 @@ enum LCSetGoDockHide {
 
     private static func scheduleApply() {
         // Host methods dispatch their state change async and
-        // animate ~0.4s; apply right after and once settled.
+        // animate ~0.3s; apply right after and once settled.
         for delay in [0.05, 0.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { apply() }
         }
@@ -643,33 +776,126 @@ enum LCSetGoDockHide {
         return cls.perform(Selector(("shared")))?.takeUnretainedValue() as? NSObject
     }
 
-    /// Swift-internal stored properties via Mirror; nil on
-    /// any mismatch (fail closed).
+    /// Unwrap a @Published Bool through Mirror: the stored
+    /// property is Published<Bool> (storage enum wrapping
+    /// the value), never a bare Bool — the 1.2.0 bug.
+    private static func publishedBool(_ value: Any, depth: Int = 0) -> Bool? {
+        if let bool = value as? Bool { return bool }
+        guard depth < 4 else { return nil }
+        for child in Mirror(reflecting: value).children {
+            if let bool = publishedBool(child.value, depth: depth + 1) {
+                return bool
+            }
+        }
+        return nil
+    }
+
     private static func dockState() -> (view: UIView, collapsed: Bool,
                                         sideHidden: Bool, visible: Bool)? {
         guard let manager = manager() else { return nil }
-        var collapsed: Bool?, sideHidden: Bool?, visible: Bool?
+        var collapsed: Bool?, sideHidden: Bool?
         var dockView: UIView?
         for child in Mirror(reflecting: manager).children {
-            // @Published backing storage shows as _isCollapsed
-            // etc. in Mirror; normalize before matching.
             switch child.label?.trimmingCharacters(
                 in: CharacterSet(charactersIn: "_")) {
-            case "isCollapsed": collapsed = child.value as? Bool
-            case "isDockHidden": sideHidden = child.value as? Bool
-            case "isVisible": visible = child.value as? Bool
+            case "isCollapsed": collapsed = publishedBool(child.value)
+            case "isDockHidden": sideHidden = publishedBool(child.value)
             case "hostingController":
                 dockView = (child.value as? UIViewController)?.view
             default: break
             }
         }
-        guard let dockView, let collapsed, let sideHidden, let visible
-        else { return nil }
-        return (dockView, collapsed, sideHidden, visible)
+        // isCollapsed is @objc: KVC is the reliable route.
+        if let kvc = manager.value(forKey: "isCollapsed") as? NSNumber {
+            collapsed = kvc.boolValue
+        }
+        guard let dockView, let collapsed else { return nil }
+        let visible = dockView.superview != nil && dockView.alpha > 0.05
+        if sideHidden == nil {
+            // Frame inference: side-hidden slides the frame
+            // ~50pt past the screen edge.
+            if let screenWidth = dockView.window?.bounds.width {
+                sideHidden = dockView.frame.minX < -10
+                    || dockView.frame.maxX > screenWidth + 10
+            } else {
+                sideHidden = trackedSideHidden ?? false
+            }
+        }
+        if let trackedSideHidden, dockView.window != nil,
+           dockView.frame.width > 0 {
+            // Trust the frame once settled; hooks cover the
+            // animation window via scheduleApply retries.
+            _ = trackedSideHidden
+        }
+        return (dockView, collapsed, sideHidden ?? false, visible)
+    }
+
+    /// Switch flipped on / fresh Dock / user collapsed:
+    /// drive the host to collapsed + side-hidden (its own
+    /// methods, so edge-wake gestures install), then hide.
+    static func driveToHidden(why: String) {
+        guard hideEnabled, let manager = manager(),
+              let state = dockState(), state.visible else {
+            // Dock may still be fading in (showDock); one
+            // retry, then apply()'s self-heal covers it.
+            if hideEnabled, why == "showDock" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    driveToHidden(why: "showDockRetry")
+                }
+            } else {
+                apply()
+            }
+            return
+        }
+        userWoke = false
+        if !state.collapsed {
+            let sel = Selector(("toggleDockCollapse"))
+            if manager.responds(to: sel) { _ = manager.perform(sel) }
+        }
+        if !state.sideHidden {
+            let sel = Selector(("hideDockToSide"))
+            if manager.responds(to: sel) { _ = manager.perform(sel) }
+            trackedSideHidden = true
+        }
+        lcSetGoLog("dock hide drive why=\(why) collapsed=\(state.collapsed) "
+            + "sideHidden=\(state.sideHidden)")
+        scheduleApply()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { apply() }
+    }
+
+    /// Panel switch flipped.
+    static func switchFlipped() {
+        if hideEnabled {
+            ensureHostKey()
+            driveToHidden(why: "switchOn")
+        } else {
+            restoreHostKey()
+            forceUnhide()
+            // Restore side position if we drove it there.
+            if let manager = manager() {
+                let sel = Selector(("showDockFromHidden"))
+                if manager.responds(to: sel) { _ = manager.perform(sel) }
+            }
+            trackedSideHidden = false
+            scheduleApply()
+        }
+        lcSetGoLog("dock hide switch=\(hideEnabled)")
     }
 
     static func apply() {
-        guard let state = dockState() else { return }
+        guard let state = dockState() else {
+            logOnce("state=unavailable on=\(hideEnabled)")
+            return
+        }
+        // Self-heal: switch on, collapsed and showing but
+        // not side-hidden, and the user did not wake it —
+        // a drive was missed (e.g. show animation still
+        // fading in). Drive it under now.
+        if hideEnabled, state.collapsed, state.visible,
+           !state.sideHidden, !userWoke {
+            driveToHidden(why: "apply")
+            return
+        }
         let shouldHide = hideEnabled && state.collapsed
             && state.sideHidden && state.visible
         if shouldHide {
@@ -681,24 +907,30 @@ enum LCSetGoDockHide {
             state.view.isHidden = false
             didForceHide = false
         }
-        let summary = "on=\(hideEnabled) collapsed=\(state.collapsed) "
+        logOnce("on=\(hideEnabled) collapsed=\(state.collapsed) "
             + "sideHidden=\(state.sideHidden) visible=\(state.visible) "
-            + "forced=\(didForceHide)"
-        if summary != lastLoggedState {
-            lastLoggedState = summary
-            lcSetGoLog("dock hide apply \(summary)")
-        }
+            + "forced=\(didForceHide) frame=\(Int(state.view.frame.minX)),"
+            + "\(Int(state.view.frame.width))")
+    }
+
+    private static func logOnce(_ summary: String) {
+        guard summary != lastLoggedState else { return }
+        lastLoggedState = summary
+        lcSetGoLog("dock hide apply \(summary)")
     }
 
     private static func forceUnhide() {
-        guard didForceHide, let state = dockState() else { return }
+        guard didForceHide, let state = dockState() else {
+            didForceHide = false
+            return
+        }
         state.view.isHidden = false
         didForceHide = false
         lcSetGoLog("dock hide force unhide (host showing dock)")
     }
 }
 
-// MARK: - 折叠 Dock (1.3.0)
+// MARK: - 折叠底部 Dock (1.3.0, fixed 1.5.0)
 //
 // LC's bottom bar is a native SwiftUI TabView. iOS 26+
 // system tabBarMinimizeBehavior = .onScrollDown shrinks it
@@ -707,14 +939,30 @@ enum LCSetGoDockHide {
 // SourceBox Dock fold Jonny asked for. LinkPass's fork
 // wires it as a SwiftUI modifier under the key
 // lcTabBarMinimizeOnScroll (standard defaults, default
-// off pins .never). Set cannot inject a SwiftUI modifier
-// from a plugin, so it sets the UIKit twin,
-// UITabBarController.tabBarMinimizeBehavior, on the host
-// tab bar controller instead. The capsule controller's
-// 0.7s tick re-asserts it in case SwiftUI rebuilds the
-// tab view and resets the behavior. Below iOS 26 or with
-// no tab bar controller found, apply() is a no-op
-// (fail closed, LC runs exactly as before).
+// off pins .never).
+//
+// 1.3.0 never fired on device (Jonny, 2026-12-29): the
+// minimize behavior only observes a scroll view
+// registered for the tab's bottom edge. SwiftUI registers
+// its own ScrollView, but LC's App page is a UIKit
+// collection view nested inside SwiftUI — never
+// registered, so the bar never moved. Setting the UIKit
+// property alone (1.3.0) is not enough.
+//
+// 1.5.0: set the behavior AND register the selected
+// tab's primary scroll view via
+// setContentScrollView(_:forEdge:.bottom) on its owning
+// view controller and the selected tab's VC chain,
+// re-asserted on the 0.7s tick (SwiftUI rebuilds may
+// reset either). Belt and braces: Set also watches that
+// scroll view itself (KVO); if a sustained scroll down
+// leaves the system bar still full-width, it folds the
+// bar manually (transform shrink anchored to the leading
+// edge) and expands on scroll up / back to top. If the
+// system minimize works, the bar frame shrinks first and
+// the manual path never engages. Switch off restores
+// .never, unregisters, and removes any manual transform.
+// Below iOS 26 or with no tab bar found, no-op.
 enum LCSetGoDockFold {
     /// LinkPass-compatible key, standard defaults, off.
     static let defaultsKey = "lcTabBarMinimizeOnScroll"
@@ -724,24 +972,217 @@ enum LCSetGoDockFold {
     }
 
     private static var lastLoggedState = ""
+    private static weak var observedScrollView: UIScrollView?
+    private static var scrollObservation: NSKeyValueObservation?
+    private static var lastOffsetY: CGFloat = 0
+    private static var downAccum: CGFloat = 0
+    private static var upAccum: CGFloat = 0
+    private static weak var manualTabBar: UITabBar?
+    private static var manualFolded = false
+    /// VCs we registered a bottom-edge scroll view on, so
+    /// switch-off can unregister exactly those.
+    private static var registeredVCs: [ObjectIdentifier: WeakVC] = [:]
+
+    private final class WeakVC {
+        weak var vc: UIViewController?
+        init(_ vc: UIViewController) { self.vc = vc }
+    }
 
     static func apply() {
         guard #available(iOS 26.0, *) else { return }
         let controllers = findTabBarControllers()
-        guard !controllers.isEmpty else {
+        guard let controller = controllers.first else {
             logOnce("on=\(foldEnabled) tabBarController=none")
             return
         }
         let behavior: UITabBarController.MinimizeBehavior =
             foldEnabled ? .onScrollDown : .never
         var changed = 0
-        for controller in controllers
-        where controller.tabBarMinimizeBehavior != behavior {
-            controller.tabBarMinimizeBehavior = behavior
+        for tab in controllers where tab.tabBarMinimizeBehavior != behavior {
+            tab.tabBarMinimizeBehavior = behavior
             changed += 1
         }
+        if foldEnabled {
+            registerContentScrollView(in: controller)
+            observePrimaryScrollView(in: controller)
+            // System minimize took over while we were
+            // manually folded: drop our transform.
+            if manualFolded, controller.tabBar.frame.width < 200 {
+                setManualFold(false, tabBar: controller.tabBar, why: "system")
+            }
+        } else {
+            if manualFolded {
+                setManualFold(false, tabBar: controller.tabBar, why: "switchOff")
+            }
+            unregisterContentScrollViews()
+            stopObserving()
+        }
         logOnce("on=\(foldEnabled) controllers=\(controllers.count) "
-            + "changed=\(changed)")
+            + "class=\(NSStringFromClass(type(of: controller))) "
+            + "changed=\(changed) barWidth=\(Int(controller.tabBar.frame.width)) "
+            + "scroll=\(observedScrollView.map { NSStringFromClass(type(of: $0)) } ?? "none") "
+            + "manual=\(manualFolded)")
+    }
+
+    // MARK: Bottom-edge scroll view registration
+
+    /// The selected tab's primary (largest visible)
+    /// scroll view.
+    private static func primaryScrollView(
+        in controller: UITabBarController
+    ) -> UIScrollView? {
+        guard let selected = controller.selectedViewController else {
+            return nil
+        }
+        var best: UIScrollView?
+        var bestArea: CGFloat = 0
+        func walk(_ view: UIView) {
+            if view.isHidden || view.alpha < 0.05 { return }
+            if let scroll = view as? UIScrollView,
+               scroll.isScrollEnabled,
+               scroll.contentSize.height > scroll.bounds.height + 40 {
+                let area = scroll.bounds.width * scroll.bounds.height
+                if area > bestArea {
+                    bestArea = area
+                    best = scroll
+                }
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(selected.view)
+        return best
+    }
+
+    private static func registerContentScrollView(
+        in controller: UITabBarController
+    ) {
+        guard let scroll = primaryScrollView(in: controller) else { return }
+        // Register on the scroll view's owning VC and up
+        // the selected tab's chain — the tab bar looks for
+        // the bottom-edge scroll view along that chain.
+        var chain: [UIViewController] = []
+        var responder: UIResponder? = scroll
+        while let current = responder {
+            if let vc = current as? UIViewController,
+               vc !== controller {
+                chain.append(vc)
+            }
+            if current === controller { break }
+            responder = current.next
+        }
+        if let selected = controller.selectedViewController,
+           !chain.contains(where: { $0 === selected }) {
+            chain.append(selected)
+        }
+        for vc in chain {
+            vc.setContentScrollView(scroll, for: .bottom)
+            registeredVCs[ObjectIdentifier(vc)] = WeakVC(vc)
+        }
+    }
+
+    private static func unregisterContentScrollViews() {
+        guard !registeredVCs.isEmpty else { return }
+        for weak in registeredVCs.values {
+            weak.vc?.setContentScrollView(nil, for: .bottom)
+        }
+        registeredVCs.removeAll()
+        lcSetGoLog("dock fold unregistered bottom scroll views")
+    }
+
+    // MARK: Manual fold fallback
+
+    private static func observePrimaryScrollView(
+        in controller: UITabBarController
+    ) {
+        guard let scroll = primaryScrollView(in: controller) else { return }
+        guard scroll !== observedScrollView else { return }
+        scrollObservation?.invalidate()
+        observedScrollView = scroll
+        lastOffsetY = scroll.contentOffset.y
+        downAccum = 0
+        upAccum = 0
+        scrollObservation = scroll.observe(\.contentOffset, options: [.new]) {
+            [weak controller] scrollView, _ in
+            guard let controller else { return }
+            scrollMoved(scrollView, controller: controller)
+        }
+        lcSetGoLog("dock fold observing \(NSStringFromClass(type(of: scroll)))")
+    }
+
+    private static func stopObserving() {
+        scrollObservation?.invalidate()
+        scrollObservation = nil
+        observedScrollView = nil
+        downAccum = 0
+        upAccum = 0
+    }
+
+    /// Finger up (offset grows) folds, finger down
+    /// expands, back at top always expands. Only folds
+    /// manually if the system bar is still full-width —
+    /// a working system minimize shrinks the frame first.
+    private static func scrollMoved(
+        _ scroll: UIScrollView, controller: UITabBarController
+    ) {
+        guard foldEnabled else { return }
+        let offsetY = scroll.contentOffset.y
+        let delta = offsetY - lastOffsetY
+        lastOffsetY = offsetY
+        let topDistance = offsetY + scroll.adjustedContentInset.top
+        if topDistance < 10 {
+            downAccum = 0
+            upAccum = 0
+            if manualFolded {
+                setManualFold(false, tabBar: controller.tabBar, why: "top")
+            }
+            return
+        }
+        if delta > 0 {
+            downAccum += delta
+            upAccum = 0
+        } else if delta < 0 {
+            upAccum -= delta
+            downAccum = 0
+        }
+        if !manualFolded, downAccum > 60, topDistance > 60,
+           controller.tabBar.frame.width >= 200 {
+            // Give the system a beat first: if it is going
+            // to minimize, the frame shrinks within ~0.4s.
+            let tabBar = controller.tabBar
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                guard foldEnabled, !manualFolded,
+                      tabBar.frame.width >= 200,
+                      downAccum > 60 else { return }
+                setManualFold(true, tabBar: tabBar, why: "manualFallback")
+            }
+        } else if manualFolded, upAccum > 40 {
+            setManualFold(false, tabBar: controller.tabBar, why: "scrollUp")
+        }
+    }
+
+    /// Shrink the bar to a leading-edge capsule by
+    /// transform (frame stays system-owned). Width
+    /// target ~72pt like the SourceBox fold.
+    private static func setManualFold(
+        _ folded: Bool, tabBar: UITabBar, why: String
+    ) {
+        manualFolded = folded
+        manualTabBar = tabBar
+        let width = tabBar.bounds.width
+        UIView.animate(withDuration: 0.35, delay: 0,
+                       usingSpringWithDamping: 0.86,
+                       initialSpringVelocity: 0) {
+            if folded, width > 72 {
+                let scale = 72 / width
+                tabBar.transform = CGAffineTransform(
+                    translationX: -(width / 2) * (1 - scale), y: 0)
+                    .scaledBy(x: scale, y: 0.92)
+            } else {
+                tabBar.transform = .identity
+            }
+        }
+        lcSetGoLog("dock fold manual=\(folded) why=\(why) "
+            + "barWidth=\(Int(width))")
     }
 
     private static func logOnce(_ summary: String) {
@@ -1217,14 +1658,20 @@ enum LCSetGoTrafficLights {
     }
 }
 
-// MARK: - Panel: version + update info + online update only
+// MARK: - Panel: version + settings + online update
+//
+// 1.5.0 (Jonny): one update button right of the version
+// line carries every state (检查更新 / 检查中… / 已是最新 /
+// 更新到 x.x.x / 更新中… / 失败重试); update notes live
+// in the restart alert, not the panel; the bottom big
+// button and status rows are gone.
 
 final class LCSetGoPanelViewController: UIViewController {
-    private let statusLabel = UILabel()
-    private let notesLabel = UILabel()
     private let checkButton = UIButton(type: .system)
-    private let updateButton = UIButton(type: .system)
     private var latestVersion: String?
+    private var latestNotes = ""
+    private var hasUpdate = false
+    private var busy = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -1240,11 +1687,28 @@ final class LCSetGoPanelViewController: UIViewController {
         versionDetail.font = .systemFont(ofSize: 15)
         versionDetail.textColor = .secondaryLabel
         versionDetail.numberOfLines = 0
+        versionDetail.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let modeLabel = UILabel()
-        modeLabel.text = "跟随模式：scroll"
-        modeLabel.font = .systemFont(ofSize: 12)
-        modeLabel.textColor = .tertiaryLabel
+        var checkConfig = UIButton.Configuration.filled()
+        checkConfig.title = "检查更新"
+        checkConfig.cornerStyle = .capsule
+        checkConfig.buttonSize = .small
+        checkConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 6, leading: 14, bottom: 6, trailing: 14)
+        checkButton.configuration = checkConfig
+        checkButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        checkButton.setContentHuggingPriority(.required, for: .horizontal)
+        checkButton.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+        checkButton.addAction(UIAction { [weak self] _ in
+            self?.updateButtonTapped()
+        }, for: .primaryActionTriggered)
+
+        let versionRow = UIStackView(
+            arrangedSubviews: [versionDetail, checkButton])
+        versionRow.axis = .horizontal
+        versionRow.alignment = .center
+        versionRow.spacing = 12
 
         // 1.1.0 first setting: 隐藏窗口栏. State lives in
         // standard defaults under vaeann's key; flipping it
@@ -1283,8 +1747,7 @@ final class LCSetGoPanelViewController: UIViewController {
             guard let toggle = action.sender as? UISwitch else { return }
             UserDefaults.standard.set(
                 toggle.isOn, forKey: LCSetGoDockHide.defaultsKey)
-            lcSetGoLog("hide dock switch=\(toggle.isOn)")
-            LCSetGoDockHide.apply()
+            LCSetGoDockHide.switchFlipped()
         }, for: .valueChanged)
         let hideDockRow = UIStackView(arrangedSubviews: [hideDockLabel, hideDockSwitch])
         hideDockRow.axis = .horizontal
@@ -1292,7 +1755,7 @@ final class LCSetGoPanelViewController: UIViewController {
         hideDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let hideDockNote = UILabel()
-        hideDockNote.text = "多任务时右侧的 Dock 收起并滑到屏幕边上后彻底隐藏；从屏幕左/右边缘向内滑找回"
+        hideDockNote.text = "开启后多任务 Dock 自动收起、滑到边上后彻底隐藏（同时打开 LC 的隐藏折叠 Dock，关闭时恢复）；也可点 ∨ 收起触发，边缘向内滑找回，展开后保持显示"
         hideDockNote.font = .systemFont(ofSize: 12)
         hideDockNote.textColor = .tertiaryLabel
         hideDockNote.numberOfLines = 0
@@ -1346,40 +1809,14 @@ final class LCSetGoPanelViewController: UIViewController {
         lightsNote.textColor = .tertiaryLabel
         lightsNote.numberOfLines = 0
 
-        statusLabel.text = "尚未检查更新"
-        statusLabel.font = .systemFont(ofSize: 15)
-        statusLabel.textColor = .secondaryLabel
-        statusLabel.numberOfLines = 0
-
-        notesLabel.font = .systemFont(ofSize: 14)
-        notesLabel.textColor = .secondaryLabel
-        notesLabel.numberOfLines = 0
-        notesLabel.isHidden = true
-
-        var checkConfig = UIButton.Configuration.filled()
-        checkConfig.title = "检查更新"
-        checkConfig.cornerStyle = .large
-        checkButton.configuration = checkConfig
-        checkButton.addAction(UIAction { [weak self] _ in self?.checkForUpdate() },
-                              for: .primaryActionTriggered)
-
-        var updateConfig = UIButton.Configuration.filled()
-        updateConfig.title = "立即更新"
-        updateConfig.cornerStyle = .large
-        updateButton.configuration = updateConfig
-        updateButton.isHidden = true
-        updateButton.addAction(UIAction { [weak self] _ in self?.performUpdate() },
-                               for: .primaryActionTriggered)
-
         let stack = UIStackView(arrangedSubviews: [
-            versionDetail, modeLabel, hideBarRow, hideBarNote,
+            versionRow, hideBarRow, hideBarNote,
             hideDockRow, hideDockNote, foldDockRow, foldDockNote,
             lightsRow, lightsNote,
-            statusLabel, notesLabel, checkButton, updateButton,
         ])
         stack.axis = .vertical
         stack.spacing = 14
-        stack.setCustomSpacing(24, after: versionDetail)
+        stack.setCustomSpacing(24, after: versionRow)
         stack.setCustomSpacing(6, after: hideBarRow)
         stack.setCustomSpacing(14, after: hideBarNote)
         stack.setCustomSpacing(6, after: hideDockRow)
@@ -1387,15 +1824,12 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(6, after: foldDockRow)
         stack.setCustomSpacing(14, after: foldDockNote)
         stack.setCustomSpacing(6, after: lightsRow)
-        stack.setCustomSpacing(24, after: lightsNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
             stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-            checkButton.heightAnchor.constraint(equalToConstant: 48),
-            updateButton.heightAnchor.constraint(equalToConstant: 48),
         ])
     }
 
@@ -1456,8 +1890,23 @@ final class LCSetGoPanelViewController: UIViewController {
         }
     }
 
+    private func updateButtonTapped() {
+        guard !busy else { return }
+        if hasUpdate {
+            performUpdate()
+        } else {
+            checkForUpdate()
+        }
+    }
+
+    private func setButtonTitle(_ title: String) {
+        var config = checkButton.configuration
+        config?.title = title
+        checkButton.configuration = config
+    }
+
     private func checkForUpdate() {
-        setBusy(true, status: "正在检查更新…")
+        setBusy(true, title: "检查中…")
         Task { @MainActor in
             do {
                 let (data, route) = try await Self.fetch(
@@ -1468,23 +1917,14 @@ final class LCSetGoPanelViewController: UIViewController {
                     throw NSError(domain: "LCSetGo", code: -1,
                                   userInfo: [NSLocalizedDescriptionKey: "更新信息解析失败"])
                 }
-                let notes = object["notes"] as? String ?? ""
+                latestNotes = object["notes"] as? String ?? ""
                 latestVersion = remote
-                if Self.isVersion(remote, newerThan: LCSetGoInfo.version) {
-                    statusLabel.text = "发现新版 \(remote)（当前 \(LCSetGoInfo.version)）"
-                    updateButton.isHidden = false
-                    var config = updateButton.configuration
-                    config?.title = "更新到 \(remote)"
-                    updateButton.configuration = config
-                } else {
-                    statusLabel.text = "已是最新版 \(LCSetGoInfo.version)"
-                    updateButton.isHidden = true
-                }
-                notesLabel.text = notes.isEmpty ? nil : "更新信息：\(notes)"
-                notesLabel.isHidden = notes.isEmpty
+                hasUpdate = Self.isVersion(remote, newerThan: LCSetGoInfo.version)
+                setButtonTitle(hasUpdate ? "更新到 \(remote)" : "已是最新")
                 lcSetGoLog("update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
             } catch {
-                statusLabel.text = "检查更新失败：\(error.localizedDescription)"
+                hasUpdate = false
+                setButtonTitle("检查失败，重试")
                 lcSetGoLog("update check failed: \(error.localizedDescription)")
             }
             setBusy(false)
@@ -1493,7 +1933,7 @@ final class LCSetGoPanelViewController: UIViewController {
 
     private func performUpdate() {
         let target = latestVersion ?? ""
-        setBusy(true, status: "正在下载 LCSetGo \(target)…")
+        setBusy(true, title: "更新中…")
         Task { @MainActor in
             do {
                 var (data, route) = try await Self.fetch(
@@ -1555,11 +1995,11 @@ final class LCSetGoPanelViewController: UIViewController {
                 }
                 lcSetGoLog("self-update installed version=\(target), pending restart")
                 setBusy(false)
-                statusLabel.text = "LCSetGo_\(target) 更新完毕，需重启LC生效"
-                updateButton.isHidden = true
+                hasUpdate = false
+                setButtonTitle("更新完毕，需重启")
                 presentRestartAlert(version: target)
             } catch {
-                statusLabel.text = error.localizedDescription
+                setButtonTitle("更新失败，重试")
                 lcSetGoLog("self-update failed: \(error.localizedDescription)")
                 setBusy(false)
             }
@@ -1567,9 +2007,13 @@ final class LCSetGoPanelViewController: UIViewController {
     }
 
     private func presentRestartAlert(version: String) {
+        var message = "LCSetGo_\(version) 更新完毕，立即重启将自动重新打开 LiveContainer"
+        if !latestNotes.isEmpty {
+            message += "\n\n更新内容：\(latestNotes)"
+        }
         let alert = UIAlertController(
             title: "LCSetGo 更新完毕",
-            message: "LCSetGo_\(version) 更新完毕，立即重启将自动重新打开 LiveContainer",
+            message: message,
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "稍后重启", style: .cancel))
         alert.addAction(UIAlertAction(title: "立即重启", style: .default) { _ in
@@ -1625,10 +2069,10 @@ final class LCSetGoPanelViewController: UIViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { killOnce("timeout") }
     }
 
-    private func setBusy(_ busy: Bool, status: String? = nil) {
-        if let status { statusLabel.text = status }
+    private func setBusy(_ busy: Bool, title: String? = nil) {
+        self.busy = busy
+        if let title { setButtonTitle(title) }
         checkButton.isEnabled = !busy
-        updateButton.isEnabled = !busy
     }
 
     static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
