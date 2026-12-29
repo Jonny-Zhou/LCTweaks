@@ -1,3 +1,21 @@
+// LCSetGo 1.10.2 — 隐藏LC快捷栏Dock flash killed
+// (Jonny: 快捷栏 OK 80%，会闪一下再消失，不想
+// 看到). Upstream show sequence: addRunningApp ->
+// main.async { append; showDock() } -> showDock's
+// own main.async { alpha 0; animate alpha -> 1 }.
+// Any hide re-asserted from the add hook lands
+// after that animation starts, so the dock always
+// flashed. Now, while the switch is on, the add
+// hook does not call the original at all: the app
+// never enters the host's dock list, showDock is
+// never triggered, nothing to flash. Suppressed
+// adds are remembered (name/uuid/weak view) and
+// replayed through the original add when the
+// switch flips off, then showDock is driven as
+// before. bringMultitaskViewToFront scans windows,
+// not the dock list, so suppressed apps still
+// come to front from the App grid.
+//
 // LCSetGo 1.10.1 — two device bugs (Jonny):
 //   1. Classic-guest lights never reappeared on a
 //      clock tap: the guest side had NO status-bar
@@ -133,7 +151,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.10.1"
+    static let version = "1.10.2"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -1005,10 +1023,14 @@ enum LCSetGoDockCleanup {
 // the running-app UUID set from the same hooks
 // (host dedups adds and removeAlls removes, the
 // set mirrors that), and drive original hideDock /
-// showDock. Add while the switch is on re-asserts
-// hide after the host's own async show (add ->
-// main.async append+showDock -> main.async show;
-// a double main.async lands after both).
+// showDock. Since 1.10.2, add while the switch is
+// on is suppressed outright (original never
+// called) so the host's two-hop async show never
+// starts and there is no flash to hide; suppressed
+// adds replay through the original when the switch
+// flips off. Hide re-assert after a suppressed add
+// stays as a belt for a dock already visible from
+// before the switch flipped on.
 //
 // Fail closed: class or any method missing -> no
 // hook at all, LC runs as stock. Switch off ->
@@ -1041,6 +1063,18 @@ enum LCSetGoQuickDock {
             ?? NSClassFromString("MultitaskDockManager")
     }
     private static var runningUUIDs = Set<String>()
+
+    /// Adds suppressed while the switch is on
+    /// (1.10.2), replayed through the original add
+    /// when it flips off. View is weak: the guest
+    /// window owns it; a dead view replays as nil,
+    /// same as the native-window add path.
+    private struct SuppressedAdd {
+        let name: String
+        weak var view: UIView?
+    }
+    private static var suppressedAdds: [String: SuppressedAdd] = [:]
+    private static var suppressedOrder: [String] = []
     private static var originalAddIMP: IMP?
     private static var originalRemoveIMP: IMP?
     private static var originalShowIMP: IMP?
@@ -1081,16 +1115,40 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
             lcSetGoLog("quick dock add captured running=\(LCSetGoQuickDock.runningUUIDs.count) hide=\(LCSetGoQuickDock.hideEnabled)")
-            LCSetGoQuickDock.callOriginalAdd(dock, name: name, uuid: uuid, view: view)
             if LCSetGoQuickDock.hideEnabled {
+                // 1.10.2: never let the add reach the
+                // host, so its async append+showDock
+                // never runs and the dock cannot flash.
+                // Remember it for replay on switch-off.
+                let key = uuid as String
+                if LCSetGoQuickDock.suppressedAdds[key] == nil {
+                    LCSetGoQuickDock.suppressedOrder.append(key)
+                }
+                LCSetGoQuickDock.suppressedAdds[key] =
+                    SuppressedAdd(name: name as String, view: view)
+                lcSetGoLog("quick dock add suppressed uuid=\(key) suppressed=\(LCSetGoQuickDock.suppressedAdds.count)")
                 LCSetGoQuickDock.reassertHide(dock, why: "add")
+                return
             }
+            LCSetGoQuickDock.suppressedAdds.removeValue(forKey: uuid as String)
+            LCSetGoQuickDock.suppressedOrder.removeAll { $0 == (uuid as String) }
+            LCSetGoQuickDock.callOriginalAdd(dock, name: name, uuid: uuid, view: view)
         }
         method_setImplementation(addMethod, imp_implementationWithBlock(addBlock))
 
         let removeBlock: @convention(block) (NSObject, NSString) -> Void = { dock, uuid in
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.remove(uuid as String)
+            // A suppressed add never reached the host;
+            // drop it so switch-off does not replay a
+            // dead app. Original remove still runs:
+            // host removeAll on a missing UUID is a
+            // no-op, and apps added before the switch
+            // flipped on still need their real remove.
+            if LCSetGoQuickDock.suppressedAdds.removeValue(forKey: uuid as String) != nil {
+                LCSetGoQuickDock.suppressedOrder.removeAll { $0 == (uuid as String) }
+                lcSetGoLog("quick dock suppressed add dropped on remove uuid=\(uuid) suppressed=\(LCSetGoQuickDock.suppressedAdds.count)")
+            }
             LCSetGoQuickDock.callOriginalRemove(dock, uuid: uuid)
             if LCSetGoQuickDock.hideEnabled,
                !LCSetGoQuickDock.runningUUIDs.isEmpty {
@@ -1180,6 +1238,35 @@ enum LCSetGoQuickDock {
         if hideEnabled {
             callOriginalHide(dock)
         } else {
+            // 1.10.2: replay adds suppressed while the
+            // switch was on, in arrival order, through
+            // the original add. Its async append only
+            // self-shows when the host list reaches
+            // exactly one app, so drive showDock after
+            // the appends land (double main.async) as
+            // well; showDock guards !isVisible.
+            let replay = suppressedOrder.compactMap { key -> (String, SuppressedAdd)? in
+                guard runningUUIDs.contains(key),
+                      let entry = suppressedAdds[key] else { return nil }
+                return (key, entry)
+            }
+            suppressedAdds.removeAll()
+            suppressedOrder.removeAll()
+            if !replay.isEmpty {
+                lcSetGoLog("quick dock replaying suppressed adds count=\(replay.count)")
+                for (key, entry) in replay {
+                    callOriginalAdd(dock, name: entry.name as NSString,
+                                    uuid: key as NSString, view: entry.view)
+                }
+                DispatchQueue.main.async { [weak dock] in
+                    DispatchQueue.main.async { [weak dock] in
+                        guard let dock, !hideEnabled,
+                              !runningUUIDs.isEmpty else { return }
+                        lcSetGoLog("quick dock show after replay running=\(runningUUIDs.count)")
+                        callOriginalShow(dock)
+                    }
+                }
+            }
             callOriginalShow(dock)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak dock] in
