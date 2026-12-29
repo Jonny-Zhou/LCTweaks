@@ -1,4 +1,16 @@
-// LCSetGo 1.6.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.6.1 — LiveContainer UIAddOn plugin.
+// 1.6.1: 1.6.0 crash-looped LC at launch. Device log
+// stops right after "dock hide edge gestures installed",
+// before "traffic lights installed" — i.e. inside
+// DockHide.apply -> findDockView -> dockViewViaManager,
+// which enumerated all runtime classes and perform()ed
+// "shared" on MultitaskDockManager, forcing the host
+// singleton (and its VirtualWindowsHostView) into
+// existence during plugin start, before the host itself
+// creates it. Fix: manager route deleted outright
+// (geometry locate only, never touch host singletons),
+// Dock hide/fold apply deferred 2s past start, and a
+// log line brackets every install step.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -85,7 +97,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.6.0"
+    static let version = "1.6.1"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -119,6 +131,12 @@ func lcSetGoLog(_ message: String) {
         try? line.write(to: url, atomically: true, encoding: .utf8)
     }
 }
+
+/// 1.6.1 crash guard: Dock hide/fold must not touch
+/// host views during launch. Their apply() no-ops
+/// until this deadline (start + 2s); the 0.7s tick
+/// picks them up right after.
+var lcSetGoDockReadyAt = Date.distantFuture
 
 @_cdecl("LCSetGoStart")
 public func lcSetGoStart() {
@@ -174,9 +192,13 @@ final class LCSetGoCapsuleController: NSObject {
         guard !started else { return }
         started = true
         lcSetGoLog("capsule controller started")
+        lcSetGoDockReadyAt = Date().addingTimeInterval(2)
         LCSetGoWindowBar.install()
+        lcSetGoLog("start step windowbar done")
         LCSetGoDockHide.install()
+        lcSetGoLog("start step dockhide done")
         LCSetGoTrafficLights.install()
+        lcSetGoLog("start step traffic done")
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -654,13 +676,13 @@ enum LCSetGoDockHide {
            dockView.superview != nil {
             return dockView
         }
-        // Bonus route: enumerate runtime classes for any
-        // MultitaskDock manager, read hostingController
-        // via Mirror. Name-agnostic (substring match).
-        if let view = dockViewViaManager() {
-            dockView = view
-            return view
-        }
+        // 1.6.1: NO manager route. 1.6.0 enumerated
+        // classes and perform()ed "shared" on the host
+        // MultitaskDockManager during plugin start,
+        // forcing the singleton (and its
+        // VirtualWindowsHostView) into existence before
+        // the host creates it — launch crash loop.
+        // Geometry only; never touch host singletons.
         // Geometry route: direct window subview, narrow
         // vertical strip at an edge.
         var candidates: [String] = []
@@ -694,33 +716,6 @@ enum LCSetGoDockHide {
         }
         logOnce("notfound on=\(hideEnabled) candidates=["
             + candidates.joined(separator: "; ") + "]")
-        return nil
-    }
-
-    private static func dockViewViaManager() -> UIView? {
-        var count: UInt32 = 0
-        guard let classes = objc_copyClassList(&count) else { return nil }
-        defer { free(UnsafeMutableRawPointer(classes)) }
-        for i in 0..<Int(count) {
-            let cls: AnyClass = classes[i]
-            let name = NSStringFromClass(cls)
-            guard name.contains("MultitaskDockManager"),
-                  let objectClass = cls as? NSObject.Type,
-                  objectClass.responds(to: Selector(("shared"))),
-                  let manager = objectClass.perform(Selector(("shared")))?
-                      .takeUnretainedValue() as? NSObject
-            else { continue }
-            for child in Mirror(reflecting: manager).children {
-                let label = child.label?.trimmingCharacters(
-                    in: CharacterSet(charactersIn: "_")) ?? ""
-                if label == "hostingController",
-                   let vc = child.value as? UIViewController,
-                   vc.view.window != nil {
-                    lcSetGoLog("dock hide located manager class=\(name)")
-                    return vc.view
-                }
-            }
-        }
         return nil
     }
 
@@ -781,6 +776,7 @@ enum LCSetGoDockHide {
     }
 
     static func apply() {
+        guard Date() >= lcSetGoDockReadyAt else { return }
         ensureEdgeGestures()
         guard let dock = findDockView() else { return }
         // Dock faded out / removed (apps empty): reset so
@@ -932,6 +928,7 @@ enum LCSetGoDockFold {
     private static var lastLoggedState = ""
 
     static func apply() {
+        guard Date() >= lcSetGoDockReadyAt else { return }
         guard let controller = findTabBarControllers().first else {
             logOnce("on=\(foldEnabled) tabBarController=none")
             return
