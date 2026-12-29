@@ -1,99 +1,29 @@
 // LCSetGo 1.6.1 — LiveContainer UIAddOn plugin.
-// 1.6.1: 1.6.0 crash-looped LC at launch. Device log
-// stops right after "dock hide edge gestures installed",
-// before "traffic lights installed" — i.e. inside
-// DockHide.apply -> findDockView -> dockViewViaManager,
-// which enumerated all runtime classes and perform()ed
-// "shared" on MultitaskDockManager, forcing the host
-// singleton (and its VirtualWindowsHostView) into
-// existence during plugin start, before the host itself
-// creates it. Fix: manager route deleted outright
-// (geometry locate only, never touch host singletons),
-// Dock hide/fold apply deferred 2s past start, and a
-// log line brackets every install step. Jonny also
-// cut BOTH Dock features entirely in 1.6.1 （隐藏
-// 快捷栏 + 折叠底部： switches, gestures, geometry
-// locate, host-key forcing all deleted; shortcut bar
-// and bottom bar left exactly as the host draws them,
-// host LCHideCollapsedDock restored once). Remaining:
-// capsule, 隐藏窗口栏， 红绿灯， update button.
+//
+// 1.6.1: fix the 1.6.0 launch crash loop and remove
+// both shortcut-bar/bottom-bar features Jonny cut
+// (switches, gestures, view locating, host-key
+// forcing all deleted; bars left exactly as the host
+// draws them; the one host key earlier versions
+// forced is restored once at start). A log line
+// brackets every install step.
 //
 // Scope (Jonny, step by step, nothing extra):
-//   1. A "设置" capsule at the top-right of LC's App page only.
-//   2. Scrolling the app grid down hides it; back to top (or
-//      scrolling up) shows it again.
-//   3. Tapping it opens a panel with version info, update info
-//      and online self-update.
-//   4. 1.1.0: panel gains the first setting, "隐藏窗口栏" —
-//      hide the multitask window bar (app name top-left,
-//      minimize/maximize/close top-right) on every guest
-//      window. Upstream already hides it when the Dock is
-//      collapsed and the window maximized; vaeann's fork
-//      turned that into a switch (key LCHideWindowBar). Set
-//      copies upstream's updateVerticalConstraints body and
-//      only changes the hide condition to that key.
-//   5. 1.2.0: "隐藏 Dock" — truly hide the collapsed,
-//      side-hidden Dock (LinkPass route: upstream already
-//      fades it to opacity 0.01 when LCHideCollapsedDock is
-//      on; LinkPass also sets the hosting view isHidden so
-//      the invisible frame stops blocking edge touches).
-//      Wake-up stays upstream's window-level screen-edge
-//      pan gestures, which live outside the Dock view.
-//   6. 1.3.0: "折叠 Dock" — LC's bottom bar is a native
-//      SwiftUI TabView; iOS 26+ tabBarMinimizeBehavior
-//      .onScrollDown shrinks it to a small capsule while
-//      scrolling down and expands it scrolling back up
-//      (LinkPass route, key lcTabBarMinimizeOnScroll).
-//      Set sets the same behavior on the host
-//      UITabBarController from the plugin.
-//   7. 1.4.0: "红绿灯" — zContainer's top-left window
-//      controls capsule, copied with its iPhone metrics
-//      (open 80x32 at 12,10, dots 18 pitch 24 inset 7,
-//      bright colors, glass). Shows when a guest window
-//      opens / comes front, hides after 5s, a tap on the
-//      clock's half of the status bar shows it again
-//      (ZC route: VirtualWindowsHostView
-//      handleStatusBarTapAction, leading half only, the
-//      other half still scrolls the guest to top).
-//      Red closes the guest window (host closeWindow);
-//      yellow/green are placeholders with no action yet
-//      (Jonny: 待定). Switch in the panel, default on.
-//   8. 1.5.0: fix round. 隐藏多任务 Dock never fired:
-//      manager state is @Published, so Mirror children are
-//      Published<Bool> wrappers and `as? Bool` always
-//      failed -> apply() no-oped forever. State is now
-//      read via KVC (isCollapsed is @objc), Published
-//      unwrapping, and view alpha/frame inference; turning
-//      the switch on (or a fresh Dock showing) drives the
-//      host collapse + side-hide so it takes effect at
-//      once, edge-swipe wake still shows the collapsed
-//      capsule, expanding stays expanded, collapsing
-//      again re-hides. 折叠底部 Dock never fired either:
-//      tabBarMinimizeBehavior only observes a scroll view
-//      registered for the bottom edge, and LC's App page
-//      is a UIKit collection nested in SwiftUI, never
-//      registered. Set now registers the selected tab's
-//      primary scroll view via setContentScrollView
-//      forEdge:.bottom (re-asserted on tick), plus a
-//      manual transform fold fallback if the system bar
-//      is still full-width after a sustained scroll down.
-//      Panel: one update button right of the version,
-//      all states on the button, notes in the restart
-//      alert, bottom button/status rows gone.
-//
-//   9. 1.6.0: device log killed both 1.5.0 routes —
-//      manager class name carries the module prefix
-//      (never found), SwiftUI resets tabBarMinimize
-//      Behavior every tick, and 9 apps do not fill the
-//      screen so scrolling never triggers anything.
-//      隐藏快捷栏 Dock now locates the Dock view by
-//      geometry (narrow strip direct window subview)
-//      and hides it outright on switch-on, own edge
-//      pan wakes it, collapsing re-hides. 折叠底部
-//      Dock is manual: pan translation on the tab
-//      view folds the bar into a Ø68 glass circle
-//      with the current tab icon, swipe down or tap
-//      expands.
+//   1. A settings capsule at the top-right of LC's
+//      App page only; scrolling the grid hides it,
+//      back to top shows it again.
+//   2. Tapping it opens a panel: version, one update
+//      button right of the version (all states on the
+//      button, notes in the restart alert), online
+//      self-update.
+//   3. 隐藏窗口栏 (1.1.0): hide the multitask window
+//      bar on every guest window, key LCHideWindowBar,
+//      copying upstream's updateVerticalConstraints
+//      body with only the hide condition changed.
+//   4. 红绿灯 (1.4.0): zContainer's top-left window
+//      controls capsule; shows on guest open/front,
+//      hides after 5s, clock tap reveals; red closes,
+//      yellow/green placeholders (Jonny: 待定）.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
