@@ -1,5 +1,17 @@
-// LCSetGo 1.8.3 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.8.4 — LiveContainer UIAddOn plugin.
 //
+// 1.8.4: non-multitask (classic single-guest) mode
+// never showed the lights: device log shows the
+// constructor re-running per app with only the host
+// scene (scenes=1, no native candidate) — classic
+// mode relaunches the LC process as the guest and
+// UIAddOns are only loaded into the host UI process
+// (LCBootstrap), never into the guest. A UIAddOn
+// cannot reach a classic guest window. This build
+// logs process/mode diagnostics and, if the dylib
+// is ever loaded inside a guest process (global
+// tweak folder), attaches the lights to that
+// process's own key window, fail-closed.
 // 1.8.3: fix 1.8.2 crash loop — AppSceneViewController
 // does not override viewDidAppear:, so the 1.8.2 hook
 // replaced UIViewController's method globally; every
@@ -52,7 +64,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.8.3"
+    static let version = "1.8.4"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -90,7 +102,108 @@ func lcSetGoLog(_ message: String) {
 @_cdecl("LCSetGoStart")
 public func lcSetGoStart() {
     DispatchQueue.main.async {
-        LCSetGoCapsuleController.shared.start()
+        // Host UI process loads LiveContainerSwiftUI
+        // before UIAddOns, so its classes exist there.
+        // Inside a guest process they do not: that is
+        // the classic-mode guest, reachable only if
+        // this dylib was injected as a global tweak.
+        let hostUI = NSClassFromString("DecoratedAppSceneViewController") != nil
+            || NSClassFromString("LCUITweakHelper") != nil
+        lcSetGoLog("process pid=\(ProcessInfo.processInfo.processIdentifier) name=\(ProcessInfo.processInfo.processName) hostUI=\(hostUI) multitaskMode=\(LCSetGoTrafficLights.multitaskModeForLog()) launchInMultitask=\(UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode"))")
+        if hostUI {
+            LCSetGoCapsuleController.shared.start()
+        } else {
+            LCSetGoGuestLights.start()
+        }
+    }
+}
+
+/// Classic-mode guest process: no host, no window
+/// shell. Attach the lights to this process's own
+/// key window; red exits the guest process (the
+/// classic-mode close), yellow/green placeholders.
+/// Dormant unless injected into the guest.
+final class LCSetGoGuestLights {
+    private static var capsule: LCSetGoTrafficCapsule?
+    private static var generation = 0
+    private static var timer: Timer?
+
+    static func start() {
+        lcSetGoLog("guest lights start enabled=\(LCSetGoTrafficLights.enabled)")
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main) { _ in reveal() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.7,
+                                     repeats: true) { _ in tick() }
+        tick()
+    }
+
+    private static func keyWindow() -> UIWindow? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene else { continue }
+            if let key = ws.windows.first(where: { $0.isKeyWindow }) {
+                return key
+            }
+            if let first = ws.windows.first { return first }
+        }
+        return nil
+    }
+
+    private static func tick() {
+        guard LCSetGoTrafficLights.enabled,
+              let window = keyWindow() else {
+            capsule?.isHidden = true
+            return
+        }
+        if capsule == nil || capsule?.superview !== window {
+            capsule?.removeFromSuperview()
+            let c = LCSetGoTrafficCapsule(
+                frame: CGRect(origin: .zero,
+                              size: LCSetGoTrafficLights.metrics.size))
+            c.isHidden = true
+            c.alpha = 0
+            c.onDot = { index in
+                if index == 0 {
+                    lcSetGoLog("guest lights red exit")
+                    exit(0)
+                }
+                reveal()
+            }
+            window.addSubview(c)
+            capsule = c
+            lcSetGoLog("guest lights attached window=\(window.bounds.size)")
+            reveal()
+        }
+        if let capsule {
+            let m = LCSetGoTrafficLights.metrics
+            let status = window.windowScene?.statusBarManager?
+                .statusBarFrame.height ?? 0
+            capsule.frame = CGRect(
+                x: window.safeAreaInsets.left + m.origin.x,
+                y: max(status - 2, 0) + m.origin.y,
+                width: m.size.width, height: m.size.height)
+            window.bringSubviewToFront(capsule)
+        }
+    }
+
+    private static func reveal() {
+        tick()
+        guard LCSetGoTrafficLights.enabled, let capsule else { return }
+        generation += 1
+        let gen = generation
+        capsule.isHidden = false
+        UIView.animate(withDuration: 0.2) { capsule.alpha = 1 }
+        lcSetGoLog("guest lights reveal")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            guard generation == gen else { return }
+            UIView.animate(withDuration: 0.3, animations: {
+                capsule.alpha = 0
+            }, completion: { _ in
+                if generation == gen, capsule.alpha == 0 {
+                    capsule.isHidden = true
+                }
+            })
+        }
     }
 }
 
@@ -720,8 +833,25 @@ enum LCSetGoTrafficLights {
     /// window (virtual, native, single) carries the
     /// lights. Default off.
     static let defaultsKey = "LCSetGoWindowControls"
+    /// App-group suite shared host<->guest, via the
+    /// host's own helper; nil fails closed.
+    static func sharedDefaults() -> UserDefaults? {
+        guard let cls = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+              cls.responds(to: Selector(("appGroupID"))),
+              let gid = cls.perform(Selector(("appGroupID")))?
+                  .takeUnretainedValue() as? String else { return nil }
+        return UserDefaults(suiteName: gid)
+    }
+
+    static func multitaskModeForLog() -> Int {
+        sharedDefaults()?.integer(forKey: "LCMultitaskMode") ?? -1
+    }
+
     static var enabled: Bool {
-        UserDefaults.standard.bool(forKey: defaultsKey)
+        if UserDefaults.standard.object(forKey: defaultsKey) != nil {
+            return UserDefaults.standard.bool(forKey: defaultsKey)
+        }
+        return sharedDefaults()?.bool(forKey: defaultsKey) ?? false
     }
 
     /// ZC open metrics (phone / pad), copied verbatim.
@@ -1258,6 +1388,9 @@ enum LCSetGoTrafficLights {
     /// 窗口控制按钮 flipped: off hides every capsule
     /// now, on reveals the frontmost guest.
     static func switchFlipped() {
+        // Mirror into the app-group suite so a guest
+        // process (classic mode) reads the same switch.
+        sharedDefaults()?.set(enabled, forKey: defaultsKey)
         if enabled {
             if let front = frontmostGuest() {
                 reveal(front, why: "switchOn")
