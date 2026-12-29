@@ -1,3 +1,4 @@
+// LCSetGo 1.20.1 — 多任务标识改名多任务角标
 // LCSetGo 1.20.0 — 修复文件导入 + 多任务模式
 // master switches. 多任务模式 (Jonny: 开启后
 // LC 设置-多任务前 6 项默认打开): batch-write
@@ -471,7 +472,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.20.0"
+    static let version = "1.20.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -4259,7 +4260,7 @@ final class LCSetGoPanelViewController: UIViewController {
                      control: globalButtons))
         // 1.17.0: third row, six cards total.
         let gridRow3 = makeRow(
-            makeCard(title: "多任务标识",
+            makeCard(title: "多任务角标",
                      symbol: "circle.fill",
                      control: dotSwitch),
             makeCard(title: "软件版本",
