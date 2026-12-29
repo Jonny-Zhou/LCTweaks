@@ -1,3 +1,38 @@
+// LCSetGo 1.20.0 — 修复文件导入 + 多任务模式
+// master switches. 多任务模式 (Jonny: 开启后
+// LC 设置-多任务前 6 项默认打开): batch-write
+// the six upstream keys true — standard defaults
+// LCLaunchInMultitaskMode /
+// LCLaunchMultitaskMaximized, app-group suite
+// LCMaxOneAppOnStage / LCAutoEndPiP /
+// LCSkipTerminatedScreen /
+// LCRestartTerminatedApp (LCMultitaskSettingView
+// AppStorage domains verbatim) — recording
+// originals first; off restores them. Throttled
+// enforce on the tick while on.
+//
+// 修复文件导入 master switch
+// (Jonny: 面板加个开关，开始后所有app默认开启
+// 这个选项). Upstream per-app 修复文件导入 is
+// LCAppInfo.fixFilePickerNew, stored as key
+// "fixFilePickerNew" in each app's
+// LCAppInfo.plist (bundle dir), default NO when
+// absent; the guest reads that file at launch
+// (LCBootstrap guestAppInfo -> TweakLoader
+// DocumentPicker). Master on: batch-write true
+// into every installed app's LCAppInfo.plist
+// (Documents/Applications + app-group shared),
+// recording each app's original value first;
+// throttled enforce on the tick covers new
+// installs and host in-memory saves overwriting
+// the file. Master off: restore the recorded
+// originals and clear the record (apps with no
+// record are left untouched). A getter/setter
+// hook on LCAppInfo (own methods, fail-closed)
+// keeps the per-app settings page showing on
+// while the master is on. Unparseable/missing
+// LCAppInfo.plist = skipped, never created.
+//
 // LCSetGo 1.19.1 — version flicker, round 2
 // (Jonny device 1.19.0: 显示隐藏app时，版本号
 // 还是会闪一下). Root: unlock flip makes the
@@ -436,7 +471,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.19.1"
+    static let version = "1.20.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -827,6 +862,363 @@ enum LCSetGoGridDecor {
     }
 }
 
+// MARK: - 修复文件导入 master switch (1.20.0)
+//
+// Per-app storage (upstream LCAppInfo.m):
+// _info dict in <bundle>/LCAppInfo.plist, key
+// "fixFilePickerNew", absent = NO. Guest launch
+// reads the file (LCBootstrap), so batch-writing
+// the file is the canonical route; the host's
+// in-memory LCAppInfo can later save a stale
+// _info over our write, hence the throttled
+// enforce while the master is on, plus a
+// getter/setter hook so the per-app settings
+// page agrees. Off restores recorded originals.
+enum LCSetGoFixFileImport {
+    static let defaultsKey = "LCSetGoFixFileImportAll"
+    private static let originalsKey =
+        "LCSetGoFixFileImportOriginals"
+    private static let infoKey = "fixFilePickerNew"
+
+    static var enabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var hookInstalled = false
+    private static var lastEnforceAt = Date.distantPast
+
+    static func install() {
+        installHooks()
+        if enabled { applyAll(force: true) }
+    }
+
+    /// Panel flip: persist, then apply/restore now.
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        lcSetGoLog("fix file import switch=\(on)")
+        if on {
+            applyAll(force: true)
+        } else {
+            restoreAll()
+        }
+    }
+
+    /// Tick backstop (throttled): new installs and
+    /// host stale saves get re-written while on.
+    static func enforceIfEnabled() {
+        guard enabled,
+              Date().timeIntervalSince(lastEnforceAt) > 15
+        else { return }
+        applyAll(force: false)
+    }
+
+    // MARK: Batch write / restore
+
+    /// (identity, LCAppInfo.plist URL) per app.
+    private static func appInfoFiles()
+        -> [(String, URL)] {
+        let fm = FileManager.default
+        var roots: [(String, URL)] = []
+        if let docs = fm.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first {
+            roots.append(("docs", docs.appending(
+                path: "Applications")))
+        }
+        if let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+           cls.responds(to: Selector(("appGroupID"))),
+           let gid = cls.perform(Selector(("appGroupID")))?
+               .takeUnretainedValue() as? String,
+           let group = fm.containerURL(
+               forSecurityApplicationGroupIdentifier: gid) {
+            roots.append(("group", group.appending(
+                path: "LiveContainer/Applications")))
+        }
+        var files: [(String, URL)] = []
+        for (tag, root) in roots {
+            guard let dirs = try? fm.contentsOfDirectory(
+                atPath: root.path) else { continue }
+            for dir in dirs where dir.hasSuffix(".app") {
+                files.append(("\(tag)/\(dir)", root
+                    .appending(path: dir)
+                    .appending(path: "LCAppInfo.plist")))
+            }
+        }
+        return files
+    }
+
+    /// Read-modify-write one LCAppInfo.plist.
+    /// Returns the previous value, or nil when the
+    /// file is missing/unparseable/write failed
+    /// (fail closed: never create the file).
+    @discardableResult
+    private static func writeValue(
+        _ value: Bool, to url: URL
+    ) -> Bool? {
+        guard let dict = NSDictionary(
+                contentsOf: url) as? [String: Any]
+        else { return nil }
+        let previous =
+            (dict[infoKey] as? NSNumber)?.boolValue ?? false
+        if previous == value,
+           dict[infoKey] != nil {
+            return previous
+        }
+        var updated = dict
+        updated[infoKey] = value
+        guard let data = try? PropertyListSerialization
+                .data(fromPropertyList: updated,
+                      format: .binary, options: 0),
+              (try? data.write(to: url,
+                               options: .atomic)) != nil
+        else { return nil }
+        return previous
+    }
+
+    private static func applyAll(force: Bool) {
+        lastEnforceAt = Date()
+        var originals = UserDefaults.standard
+            .dictionary(forKey: originalsKey)
+            as? [String: Bool] ?? [:]
+        var applied = 0, already = 0, skipped = 0
+        for (identity, url) in appInfoFiles() {
+            guard let dict = NSDictionary(
+                    contentsOf: url) as? [String: Any]
+            else { skipped += 1; continue }
+            let current =
+                (dict[infoKey] as? NSNumber)?.boolValue
+                ?? false
+            if originals[identity] == nil {
+                originals[identity] = current
+            }
+            if current {
+                already += 1
+            } else if writeValue(true, to: url) != nil {
+                applied += 1
+            } else {
+                skipped += 1
+            }
+        }
+        UserDefaults.standard.set(
+            originals, forKey: originalsKey)
+        if force || applied > 0 || skipped > 0 {
+            lcSetGoLog("fix file import apply "
+                + "applied=\(applied) already=\(already) "
+                + "skipped=\(skipped)")
+        }
+    }
+
+    private static func restoreAll() {
+        let originals = UserDefaults.standard
+            .dictionary(forKey: originalsKey)
+            as? [String: Bool] ?? [:]
+        var restored = 0, skipped = 0
+        for (identity, url) in appInfoFiles() {
+            guard let original = originals[identity]
+            else { continue }
+            if writeValue(original, to: url) != nil {
+                restored += 1
+            } else {
+                skipped += 1
+            }
+        }
+        UserDefaults.standard.removeObject(
+            forKey: originalsKey)
+        lcSetGoLog("fix file import restore "
+            + "restored=\(restored) skipped=\(skipped) "
+            + "recorded=\(originals.count)")
+    }
+
+    // MARK: LCAppInfo getter/setter hook
+    //
+    // Own methods of the ObjC LCAppInfo class.
+    // Master on: getter reads true (settings page
+    // agrees with the file), setter forced true.
+    // Master off: untouched original behavior.
+    // Any lookup miss fails closed to file-only.
+    private static func installHooks() {
+        guard !hookInstalled else { return }
+        let getterSel = Selector(("fixFilePickerNew"))
+        let setterSel = Selector(("setFixFilePickerNew:"))
+        guard let cls = NSClassFromString("LCAppInfo"),
+              let getter = class_getInstanceMethod(
+                  cls, getterSel),
+              let setter = class_getInstanceMethod(
+                  cls, setterSel)
+        else {
+            lcSetGoLog("fix file import hook skipped: "
+                + "LCAppInfo/fixFilePickerNew not found")
+            return
+        }
+        let originalGetter =
+            method_getImplementation(getter)
+        typealias GetterFn = @convention(c)
+            (NSObject, Selector) -> Bool
+        let getterBlock: @convention(block)
+            (NSObject) -> Bool = { obj in
+            if enabled { return true }
+            return unsafeBitCast(
+                originalGetter, to: GetterFn.self)(
+                    obj, getterSel)
+        }
+        method_setImplementation(
+            getter,
+            imp_implementationWithBlock(getterBlock))
+        let originalSetter =
+            method_getImplementation(setter)
+        typealias SetterFn = @convention(c)
+            (NSObject, Selector, Bool) -> Void
+        let setterBlock: @convention(block)
+            (NSObject, Bool) -> Void = { obj, value in
+            unsafeBitCast(
+                originalSetter, to: SetterFn.self)(
+                    obj, setterSel, enabled ? true : value)
+        }
+        method_setImplementation(
+            setter,
+            imp_implementationWithBlock(setterBlock))
+        hookInstalled = true
+        lcSetGoLog("fix file import hook installed "
+            + "on LCAppInfo")
+    }
+}
+
+// MARK: - 多任务模式 master switch (1.20.0)
+//
+// Jonny: 开启后 LC 设置-多任务前 6 项默认打开
+// （默认多任务启动、默认最大化、单窗口模式、
+// 自动结束画中画、跳过终止提示、终止后自动
+// 重启）. Upstream LCMultitaskSettingView keys
+// and domains verbatim: the first two live in
+// standard defaults (AppStorage without store;
+// LCAppModel/DecoratedAppSceneViewController
+// read standard/lcUserDefaults), the other four
+// in the app-group suite. On records originals
+// then writes all true; off restores originals
+// and clears the record. Suite unavailable =
+// shared keys skipped, logged (fail closed).
+enum LCSetGoMultitaskMode {
+    static let defaultsKey = "LCSetGoMultitaskModeAll"
+    private static let originalsKey =
+        "LCSetGoMultitaskModeOriginals"
+
+    private static let standardKeys = [
+        "LCLaunchInMultitaskMode",
+        "LCLaunchMultitaskMaximized",
+    ]
+    private static let sharedKeys = [
+        "LCMaxOneAppOnStage",
+        "LCAutoEndPiP",
+        "LCSkipTerminatedScreen",
+        "LCRestartTerminatedApp",
+    ]
+
+    static var enabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var lastEnforceAt = Date.distantPast
+
+    private static func sharedDefaults() -> UserDefaults? {
+        guard let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+              cls.responds(to: Selector(("appGroupID"))),
+              let gid = cls.perform(Selector(("appGroupID")))?
+                  .takeUnretainedValue() as? String
+        else { return nil }
+        return UserDefaults(suiteName: gid)
+    }
+
+    static func install() {
+        if enabled { applyAll(force: true) }
+    }
+
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        lcSetGoLog("multitask mode switch=\(on)")
+        if on {
+            applyAll(force: true)
+        } else {
+            restoreAll()
+        }
+    }
+
+    static func enforceIfEnabled() {
+        guard enabled,
+              Date().timeIntervalSince(lastEnforceAt) > 15
+        else { return }
+        applyAll(force: false)
+    }
+
+    private static func applyAll(force: Bool) {
+        lastEnforceAt = Date()
+        var originals = UserDefaults.standard
+            .dictionary(forKey: originalsKey)
+            as? [String: Bool] ?? [:]
+        var applied = 0, already = 0, skipped = 0
+        let shared = sharedDefaults()
+        let groups: [(UserDefaults?, [String])] = [
+            (UserDefaults.standard, standardKeys),
+            (shared, sharedKeys),
+        ]
+        for (defaults, keys) in groups {
+            guard let defaults else {
+                skipped += keys.count
+                continue
+            }
+            for key in keys {
+                let current = defaults.bool(forKey: key)
+                if originals[key] == nil {
+                    originals[key] = current
+                }
+                if current {
+                    already += 1
+                } else {
+                    defaults.set(true, forKey: key)
+                    applied += 1
+                }
+            }
+        }
+        UserDefaults.standard.set(
+            originals, forKey: originalsKey)
+        if force || applied > 0 || skipped > 0 {
+            lcSetGoLog("multitask mode apply "
+                + "applied=\(applied) already=\(already) "
+                + "skipped=\(skipped)")
+        }
+    }
+
+    private static func restoreAll() {
+        let originals = UserDefaults.standard
+            .dictionary(forKey: originalsKey)
+            as? [String: Bool] ?? [:]
+        var restored = 0, skipped = 0
+        let shared = sharedDefaults()
+        let groups: [(UserDefaults?, [String])] = [
+            (UserDefaults.standard, standardKeys),
+            (shared, sharedKeys),
+        ]
+        for (defaults, keys) in groups {
+            guard let defaults else {
+                skipped += keys.count
+                continue
+            }
+            for key in keys {
+                guard let original = originals[key]
+                else { continue }
+                defaults.set(original, forKey: key)
+                restored += 1
+            }
+        }
+        UserDefaults.standard.removeObject(
+            forKey: originalsKey)
+        lcSetGoLog("multitask mode restore "
+            + "restored=\(restored) skipped=\(skipped) "
+            + "recorded=\(originals.count)")
+    }
+}
+
 // MARK: - Re-hide hidden apps (1.18.2)
 //
 // 1.18.0/1.18.1 flipped SharedModel.
@@ -1155,6 +1547,10 @@ final class LCSetGoCapsuleController: NSObject,
         lcSetGoLog("start step traffic done")
         LCSetGoQuickDock.install()
         lcSetGoLog("start step quickdock done")
+        LCSetGoFixFileImport.install()
+        lcSetGoLog("start step fixfileimport done")
+        LCSetGoMultitaskMode.install()
+        lcSetGoLog("start step multitaskmode done")
         installGearHooks()
         lcSetGoLog("start step gearbar done")
         NotificationCenter.default.addObserver(
@@ -1939,6 +2335,8 @@ final class LCSetGoCapsuleController: NSObject,
     private func refresh() {
         LCSetGoTrafficLights.tick()
         LCSetGoQuickDock.tick()
+        LCSetGoFixFileImport.enforceIfEnabled()
+        LCSetGoMultitaskMode.enforceIfEnabled()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
               appList.isViewLoaded, appList.view.window != nil,
@@ -3861,8 +4259,39 @@ final class LCSetGoPanelViewController: UIViewController {
                      symbol: "tag",
                      control: versionSwitch))
 
+        // 1.20.0 (Jonny): 修复文件导入 master
+        // switch, seventh card; on = every app's
+        // per-app 修复文件导入 defaults on, off
+        // restores each app's original value.
+        let fixImportSwitch = UISwitch()
+        fixImportSwitch.isOn = LCSetGoFixFileImport.enabled
+        fixImportSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoFixFileImport.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        // 1.20.0 (Jonny): 多任务模式 master
+        // switch, eighth card; on = the first six
+        // LC 设置-多任务 options default on, off
+        // restores their original values.
+        let multitaskSwitch = UISwitch()
+        multitaskSwitch.isOn = LCSetGoMultitaskMode.enabled
+        multitaskSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoMultitaskMode.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        let gridRow4 = makeRow(
+            makeCard(title: "修复文件导入",
+                     symbol: "tray.and.arrow.down",
+                     control: fixImportSwitch),
+            makeCard(title: "多任务模式",
+                     symbol: "rectangle.3.group",
+                     control: multitaskSwitch))
+
         let stack = UIStackView(arrangedSubviews: [
             versionRow, gridRow1, gridRow2, gridRow3,
+            gridRow4,
         ])
         stack.axis = .vertical
         stack.spacing = 10
