@@ -1,4 +1,4 @@
-// LCSetGo 1.2.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.3.0 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -21,6 +21,13 @@
 //      the invisible frame stops blocking edge touches).
 //      Wake-up stays upstream's window-level screen-edge
 //      pan gestures, which live outside the Dock view.
+//   6. 1.3.0: "折叠 Dock" — LC's bottom bar is a native
+//      SwiftUI TabView; iOS 26+ tabBarMinimizeBehavior
+//      .onScrollDown shrinks it to a small capsule while
+//      scrolling down and expands it scrolling back up
+//      (LinkPass route, key lcTabBarMinimizeOnScroll).
+//      Set sets the same behavior on the host
+//      UITabBarController from the plugin.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
@@ -30,7 +37,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.2.0"
+    static let version = "1.3.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -186,6 +193,7 @@ final class LCSetGoCapsuleController: NSObject {
 
     private func refresh() {
         LCSetGoDockHide.apply()
+        LCSetGoDockFold.apply()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
               appList.isViewLoaded, appList.view.window != nil,
@@ -676,6 +684,83 @@ enum LCSetGoDockHide {
     }
 }
 
+// MARK: - 折叠 Dock (1.3.0)
+//
+// LC's bottom bar is a native SwiftUI TabView. iOS 26+
+// system tabBarMinimizeBehavior = .onScrollDown shrinks it
+// to a small capsule at the bottom-left while scrolling
+// down and expands it scrolling back up — exactly the
+// SourceBox Dock fold Jonny asked for. LinkPass's fork
+// wires it as a SwiftUI modifier under the key
+// lcTabBarMinimizeOnScroll (standard defaults, default
+// off pins .never). Set cannot inject a SwiftUI modifier
+// from a plugin, so it sets the UIKit twin,
+// UITabBarController.tabBarMinimizeBehavior, on the host
+// tab bar controller instead. The capsule controller's
+// 0.7s tick re-asserts it in case SwiftUI rebuilds the
+// tab view and resets the behavior. Below iOS 26 or with
+// no tab bar controller found, apply() is a no-op
+// (fail closed, LC runs exactly as before).
+enum LCSetGoDockFold {
+    /// LinkPass-compatible key, standard defaults, off.
+    static let defaultsKey = "lcTabBarMinimizeOnScroll"
+
+    static var foldEnabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var lastLoggedState = ""
+
+    static func apply() {
+        guard #available(iOS 26.0, *) else { return }
+        let controllers = findTabBarControllers()
+        guard !controllers.isEmpty else {
+            logOnce("on=\(foldEnabled) tabBarController=none")
+            return
+        }
+        let behavior: UITabBarController.MinimizeBehavior =
+            foldEnabled ? .onScrollDown : .never
+        var changed = 0
+        for controller in controllers
+        where controller.tabBarMinimizeBehavior != behavior {
+            controller.tabBarMinimizeBehavior = behavior
+            changed += 1
+        }
+        logOnce("on=\(foldEnabled) controllers=\(controllers.count) "
+            + "changed=\(changed)")
+    }
+
+    private static func logOnce(_ summary: String) {
+        guard summary != lastLoggedState else { return }
+        lastLoggedState = summary
+        lcSetGoLog("dock fold apply \(summary)")
+    }
+
+    /// Every UITabBarController in every window's VC tree
+    /// (SwiftUI TabView hosts one as a child of the root
+    /// hosting controller). Presented chains included.
+    private static func findTabBarControllers() -> [UITabBarController] {
+        var found: [UITabBarController] = []
+        func search(_ vc: UIViewController) {
+            if let tab = vc as? UITabBarController,
+               !found.contains(where: { $0 === tab }) {
+                found.append(tab)
+            }
+            for child in vc.children { search(child) }
+            if let presented = vc.presentedViewController {
+                search(presented)
+            }
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if let root = window.rootViewController { search(root) }
+            }
+        }
+        return found
+    }
+}
+
 // MARK: - Panel: version + update info + online update only
 
 final class LCSetGoPanelViewController: UIViewController {
@@ -756,6 +841,31 @@ final class LCSetGoPanelViewController: UIViewController {
         hideDockNote.textColor = .tertiaryLabel
         hideDockNote.numberOfLines = 0
 
+        // 1.3.0 third setting: 折叠 Dock. LinkPass key;
+        // iOS 26+ native tab bar minimize on scroll down.
+        let foldDockLabel = UILabel()
+        foldDockLabel.text = "折叠 Dock"
+        foldDockLabel.font = .systemFont(ofSize: 16)
+        let foldDockSwitch = UISwitch()
+        foldDockSwitch.isOn = LCSetGoDockFold.foldEnabled
+        foldDockSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoDockFold.defaultsKey)
+            lcSetGoLog("fold dock switch=\(toggle.isOn)")
+            LCSetGoDockFold.apply()
+        }, for: .valueChanged)
+        let foldDockRow = UIStackView(arrangedSubviews: [foldDockLabel, foldDockSwitch])
+        foldDockRow.axis = .horizontal
+        foldDockRow.alignment = .center
+        foldDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let foldDockNote = UILabel()
+        foldDockNote.text = "上滑时底部 Dock 折叠成小胶囊，下滑恢复展开"
+        foldDockNote.font = .systemFont(ofSize: 12)
+        foldDockNote.textColor = .tertiaryLabel
+        foldDockNote.numberOfLines = 0
+
         statusLabel.text = "尚未检查更新"
         statusLabel.font = .systemFont(ofSize: 15)
         statusLabel.textColor = .secondaryLabel
@@ -783,7 +893,7 @@ final class LCSetGoPanelViewController: UIViewController {
 
         let stack = UIStackView(arrangedSubviews: [
             versionDetail, modeLabel, hideBarRow, hideBarNote,
-            hideDockRow, hideDockNote,
+            hideDockRow, hideDockNote, foldDockRow, foldDockNote,
             statusLabel, notesLabel, checkButton, updateButton,
         ])
         stack.axis = .vertical
@@ -792,7 +902,9 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(6, after: hideBarRow)
         stack.setCustomSpacing(14, after: hideBarNote)
         stack.setCustomSpacing(6, after: hideDockRow)
-        stack.setCustomSpacing(24, after: hideDockNote)
+        stack.setCustomSpacing(14, after: hideDockNote)
+        stack.setCustomSpacing(6, after: foldDockRow)
+        stack.setCustomSpacing(24, after: foldDockNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
