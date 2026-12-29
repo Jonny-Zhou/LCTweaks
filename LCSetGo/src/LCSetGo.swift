@@ -1,3 +1,8 @@
+// LCSetGo 1.9.3 — panel wording (Jonny): product
+// copy always writes the full name 窗口控制按钮
+// (红绿灯 is only how we talk about it); both notes
+// reworded accordingly.
+//
 // LCSetGo 1.9.2 — panel detail (Jonny): the global
 // row is titled 窗口控制按钮（非多任务） and its
 // 安装 / 已安装 / 卸载 actions are capsules matching
@@ -88,7 +93,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.9.2"
+    static let version = "1.9.3"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -969,7 +974,7 @@ final class LCSetGoTrafficCapsule: UIView {
             addSubview(dot)
             dots.append(dot)
         }
-        accessibilityLabel = "红绿灯"
+        accessibilityLabel = "窗口控制按钮"
     }
 
     @available(*, unavailable)
@@ -1782,7 +1787,7 @@ final class LCSetGoPanelViewController: UIViewController {
         controlsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let controlsNote = UILabel()
-        controlsNote.text = "任何窗口左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
+        controlsNote.text = "左上角显示窗口控制按钮，5 秒后隐藏；点左上角时间再出现，红色关闭应用，黄色和绿色待定"
         controlsNote.font = .systemFont(ofSize: 12)
         controlsNote.textColor = .tertiaryLabel
         controlsNote.numberOfLines = 0
@@ -1815,7 +1820,7 @@ final class LCSetGoPanelViewController: UIViewController {
         globalLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let globalNote = UILabel()
-        globalNote.text = "把 Set 同时装进全局注入，非多任务打开应用也有红绿灯；需开上面的窗口控制按钮。卸载只删全局那份"
+        globalNote.text = "非多任务打开应用，左上角显示窗口控制按钮；需开上面的窗口控制按钮。"
         globalNote.font = .systemFont(ofSize: 12)
         globalNote.textColor = .tertiaryLabel
         globalNote.numberOfLines = 0
