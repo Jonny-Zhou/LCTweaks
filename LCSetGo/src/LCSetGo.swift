@@ -1,3 +1,21 @@
+// LCSetGo 1.18.2 — fix hidden-apps toggle
+// (Jonny device 1.18.1: 页脚三连点显示正常，
+// 空白不生效隐藏，页脚三连点也不生效隐藏，
+// 应该是没找对接口). He was right: the symbol-
+// table route's accessors don't exist in the
+// shipped host binary (WMO internalizes
+// SharedModel/DataManager; verified on the
+// 3.8.16 nightly framework), so isUnlocked was
+// always nil and no recognizer ever attached.
+// New route (macOS-verified mimic): Mirror
+// appListVC.sharedModel, Mirror read of the
+// Published storage, write via runtime ivar
+// offsets into PublishedSubject.currentValue
+// after objectWillChange.send(); blank unlock
+// via the stock footer onTripleTap closure.
+// Recognizers now attach unconditionally and
+// log the interface diagnostic once.
+//
 // LCSetGo 1.18.1 — hidden apps toggle (Jonny:
 // 空白处连点3下，锁定显示、已显示隐藏):
 // blank-area triple-tap unlocks when locked
@@ -351,10 +369,11 @@
 // upstream; class/method/property lookups are all runtime
 // checked and fail closed to the original implementation.
 import UIKit
+import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.18.1"
+    static let version = "1.18.2"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -741,140 +760,226 @@ enum LCSetGoGridDecor {
     }
 }
 
-// MARK: - Re-hide hidden apps (1.18.0)
+// MARK: - Re-hide hidden apps (1.18.2)
 //
-// SharedModel.isHiddenAppUnlocked via the host
-// framework's symbol table (SourceBox route):
-// mangled names found by substring + exact suffix,
-// never guessed whole. Bool accessors pinned by
-// the Sbvg/Sbvs suffix.
+// 1.18.0/1.18.1 flipped SharedModel.
+// isHiddenAppUnlocked via the host framework's
+// symbol table (DataManager.shared.model +
+// Sbvg/Sbvs accessors). Jonny device: footer
+// unlock stock-OK, blank/footer re-hide dead.
+// Root cause, verified against a shipped host
+// binary (3.8.16 nightly framework): whole-module
+// optimization internalizes SharedModel/
+// DataManager — NO accessor symbols exist in the
+// binary at all, so isUnlocked was always nil and
+// attachRelockTap returned before attaching any
+// recognizer. (SourceBox's apps/hiddenApps symbol
+// route has the same flaw; its uninstall sync
+// never device-verified.)
+//
+// New route, verified on macOS (same Darwin
+// Combine) with a SharedModel mimic:
+// - model: Mirror(appListVC).sharedModel.
+// - read: Mirror _isHiddenAppUnlocked ->
+//   Published storage -> .value(Bool) or
+//   .publisher -> subject.currentValue.
+// - write: objectWillChange.send() FIRST (it
+//   converts storage to publisher state), then
+//   ivar offset of _isHiddenAppUnlocked (runtime
+//   class_copyIvarList, never guessed) -> word0
+//   is the PublishedSubject, tag byte at +8 == 1,
+//   subject's currentValue ivar byte flips.
+//   Getter flips, willChange fires, host
+//   update() sees unlocked change and refreshes.
+// - blank unlock prefers the host's own footer
+//   onTripleTap closure (Mirror) = stock
+//   unlockHiddenApps/FaceID path; own FaceID +
+//   write is only the fallback.
+// Every step sanity-checked, fail-closed, logged.
 enum LCSetGoHiddenApps {
-    private static var hostSymbolNames: [String]?
-    private static let hostSymbolLock = NSLock()
+    /// Set from the capsule tick (App page VC).
+    static weak var hostViewController: UIViewController?
+    /// Footer label for the stock unlock closure.
+    static weak var footerView: UIView?
+    private static var diagnosticLogged = false
 
-    private static func hostSymbols() -> [String]? {
-        hostSymbolLock.lock()
-        defer { hostSymbolLock.unlock() }
-        if let hostSymbolNames { return hostSymbolNames }
-        let path = Bundle.main.bundleURL
-            .appending(path: "Frameworks/LiveContainerSwiftUI.framework/LiveContainerSwiftUI")
-        guard let data = try? Data(contentsOf: path), data.count > 64 else { return nil }
-        func u32be(_ offset: Int) -> UInt32? {
-            guard offset >= 0, offset + 4 <= data.count else { return nil }
-            return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian }
-        }
-        func u32le(_ offset: Int) -> UInt32? {
-            guard offset >= 0, offset + 4 <= data.count else { return nil }
-            return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian }
-        }
-        var slice = 0
-        if u32be(0) == 0xCAFEBABE {
-            guard let count = u32be(4), count < 16 else { return nil }
-            var found: Int?
-            for i in 0..<Int(count) {
-                let entry = 8 + i * 20
-                if u32be(entry) == 0x0100000C, let offset = u32be(entry + 8) {
-                    found = Int(offset)
-                    break
-                }
-            }
-            guard let found else { return nil }
-            slice = found
-        }
-        guard u32le(slice) == 0xFEEDFACF, let ncmds = u32le(slice + 16), ncmds < 256 else { return nil }
-        var command = slice + 32
-        var symtab: (symoff: Int, nsyms: Int, stroff: Int, strsize: Int)?
-        for _ in 0..<Int(ncmds) {
-            guard let cmd = u32le(command), let cmdsize = u32le(command + 4),
-                  cmdsize >= 8, command + Int(cmdsize) <= data.count else { return nil }
-            if cmd == 0x2 { // LC_SYMTAB
-                guard let symoff = u32le(command + 8), let nsyms = u32le(command + 12),
-                      let stroff = u32le(command + 16), let strsize = u32le(command + 20) else { return nil }
-                symtab = (slice + Int(symoff), Int(nsyms), slice + Int(stroff), Int(strsize))
-            }
-            command += Int(cmdsize)
-        }
-        guard let symtab, symtab.nsyms < 200_000,
-              symtab.symoff + symtab.nsyms * 16 <= data.count,
-              symtab.stroff + symtab.strsize <= data.count else { return nil }
-        var names: [String] = []
-        for i in 0..<symtab.nsyms {
-            let entry = symtab.symoff + i * 16
-            guard let strx = u32le(entry), strx > 0, Int(strx) < symtab.strsize else { continue }
-            let start = symtab.stroff + Int(strx)
-            let limit = min(symtab.stroff + symtab.strsize, start + 512)
-            var end = start
-            while end < limit, data[end] != 0 { end += 1 }
-            guard end > start,
-                  let name = String(bytes: data[start..<end], encoding: .utf8),
-                  name.hasPrefix("_$s20LiveContainerSwiftUI") else { continue }
-            names.append(String(name.dropFirst()))
-        }
-        hostSymbolNames = names
-        return names
+    static func model() -> AnyObject? {
+        guard let vc = hostViewController,
+              let child = Mirror(reflecting: vc).children
+                  .first(where: { $0.label == "sharedModel" }),
+              String(describing: type(of: child.value))
+                  .hasSuffix("SharedModel")
+        else { return nil }
+        return child.value as AnyObject
     }
 
-    private static func hostFunction(
-        containing needle: String, suffix: String
-    ) -> UnsafeMutableRawPointer? {
-        guard let names = hostSymbols(),
-              let name = names.first(where: {
-                  $0.contains(needle) && $0.hasSuffix(suffix)
-              })
-        else { return nil }
-        return dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)
-    }
-
-    private static func sharedModel() -> AnyObject? {
-        typealias SharedFn = @convention(swift) () -> AnyObject
-        typealias ModelFn = @convention(swift) (AnyObject) -> AnyObject
-        guard let sharedSym = hostFunction(
-                  containing: "11DataManagerC6shared", suffix: "vgZ"),
-              let modelSym = hostFunction(
-                  containing: "11DataManagerC5model", suffix: "vg")
-        else { return nil }
-        let shared = unsafeBitCast(sharedSym, to: SharedFn.self)()
-        return unsafeBitCast(modelSym, to: ModelFn.self)(shared)
+    private static func ivarOffset(
+        _ obj: AnyObject, _ name: String
+    ) -> Int? {
+        var count: UInt32 = 0
+        guard let ivars = class_copyIvarList(
+            type(of: obj), &count) else { return nil }
+        defer { free(ivars) }
+        for i in 0..<Int(count)
+        where String(cString: ivar_getName(ivars[i])!)
+                == name {
+            return ivar_getOffset(ivars[i])
+        }
+        return nil
     }
 
     /// nil = interface unavailable (fail closed).
     static var isUnlocked: Bool? {
-        typealias GetFn = @convention(swift) (AnyObject) -> Bool
-        guard let model = sharedModel(),
-              let getSym = hostFunction(
-                  containing: "11SharedModelC19isHiddenAppUnlocked",
-                  suffix: "Sbvg")
+        guard let model = model(),
+              let published = Mirror(reflecting: model)
+                  .children.first(where: {
+                      $0.label == "_isHiddenAppUnlocked"
+                  })?.value,
+              let storage = Mirror(reflecting: published)
+                  .children.first(where: {
+                      $0.label == "storage"
+                  })?.value,
+              let inner = Mirror(reflecting: storage)
+                  .children.first
         else { return nil }
-        return unsafeBitCast(getSym, to: GetFn.self)(model)
+        if inner.label == "value" {
+            return inner.value as? Bool
+        }
+        if inner.label == "publisher",
+           let subject = Mirror(reflecting: inner.value)
+               .children.first(where: {
+                   $0.label == "subject"
+               })?.value {
+            return Mirror(reflecting: subject).children
+                .first(where: {
+                    $0.label == "currentValue"
+                })?.value as? Bool
+        }
+        return nil
+    }
+
+    private static func sendWillChangeGeneric<
+        T: ObservableObject
+    >(_ obj: T) -> Bool {
+        if let publisher = obj.objectWillChange
+            as? ObservableObjectPublisher {
+            publisher.send()
+            return true
+        }
+        return false
+    }
+
+    private static func sendWillChange(
+        _ obj: AnyObject
+    ) -> Bool {
+        guard let observable = obj as? any ObservableObject
+        else { return false }
+        return sendWillChangeGeneric(observable)
     }
 
     @discardableResult
     static func setUnlocked(_ value: Bool) -> Bool {
-        typealias SetFn = @convention(swift) (Bool, AnyObject) -> Void
-        guard let model = sharedModel(),
-              let setSym = hostFunction(
-                  containing: "11SharedModelC19isHiddenAppUnlocked",
-                  suffix: "Sbvs")
-        else { return false }
-        unsafeBitCast(setSym, to: SetFn.self)(value, model)
-        return isUnlocked == value
+        guard let model = model(),
+              let offset = ivarOffset(
+                  model, "_isHiddenAppUnlocked")
+        else {
+            lcSetGoLog("hidden setUnlocked(\(value)) "
+                + "unavailable: model/ivar missing")
+            return false
+        }
+        // Send first: accessing objectWillChange
+        // converts Published storage to publisher
+        // state, so layout must be read after.
+        let sent = sendWillChange(model)
+        let base = Unmanaged.passUnretained(model)
+            .toOpaque()
+        let tag = base.load(
+            fromByteOffset: offset + 8, as: UInt8.self)
+        var detail = "offset=\(offset) tag=\(tag) "
+            + "willChangeSent=\(sent)"
+        if tag == 1 {
+            let word = base.load(
+                fromByteOffset: offset, as: UInt.self)
+            guard let subjectPtr = UnsafeMutableRawPointer(
+                    bitPattern: word)
+            else {
+                lcSetGoLog("hidden setUnlocked(\(value)) "
+                    + "failed: subject nil \(detail)")
+                return false
+            }
+            let subject = Unmanaged<AnyObject>
+                .fromOpaque(subjectPtr)
+                .takeUnretainedValue()
+            guard String(describing: type(of: subject))
+                    .contains("PublishedSubject"),
+                  let valueOffset = ivarOffset(
+                      subject, "currentValue")
+            else {
+                lcSetGoLog("hidden setUnlocked(\(value)) "
+                    + "failed: subject shape \(detail) "
+                    + "type=\(type(of: subject))")
+                return false
+            }
+            let bytes = subjectPtr
+                .assumingMemoryBound(to: UInt8.self)
+            guard bytes[valueOffset] == 0
+                    || bytes[valueOffset] == 1
+            else {
+                lcSetGoLog("hidden setUnlocked(\(value)) "
+                    + "failed: currentValue byte="
+                    + "\(bytes[valueOffset]) \(detail)")
+                return false
+            }
+            detail += " currentValueOffset=\(valueOffset)"
+            bytes[valueOffset] = value ? 1 : 0
+        } else if tag == 0 {
+            base.assumingMemoryBound(to: UInt8.self)[
+                offset] = value ? 1 : 0
+        } else {
+            lcSetGoLog("hidden setUnlocked(\(value)) "
+                + "failed: unknown tag \(detail)")
+            return false
+        }
+        let ok = isUnlocked == value
+        lcSetGoLog("hidden setUnlocked(\(value)) "
+            + "ok=\(ok) \(detail)")
+        return ok
     }
 
     @discardableResult
     static func relock() -> Bool { setUnlocked(false) }
 
+    /// One-time interface diagnostic for the log.
+    static func logDiagnosticIfNeeded() {
+        guard !diagnosticLogged else { return }
+        diagnosticLogged = true
+        let model = model()
+        lcSetGoLog("hidden interface model="
+            + "\(model.map { String(describing: type(of: $0)) } ?? "nil") "
+            + "ivarOffset="
+            + "\(model.flatMap { ivarOffset($0, "_isHiddenAppUnlocked") } ?? -1) "
+            + "isUnlocked="
+            + "\(isUnlocked.map(String.init(describing:)) ?? "nil")")
+    }
+
     private static var unlockInFlight = false
 
-    /// Blank-area unlock (1.18.1): equivalent of
-    /// upstream LCUtils.authenticateUser() — the
-    /// controller's unlockHiddenApps() is Swift-
-    /// only, so replicate its exact policy:
-    /// deviceOwnerAuthentication, same localized
-    /// reason, passcodeNotSet counts as success,
-    /// user/app cancel is silent failure. Success
-    /// flips isHiddenAppUnlocked, host refreshes.
+    /// Blank-area unlock: stock footer closure
+    /// first (host unlockHiddenApps -> FaceID),
+    /// own FaceID + write only as fallback.
     static func unlock() {
         guard isUnlocked == false, !unlockInFlight else {
+            return
+        }
+        if let footer = footerView,
+           let child = Mirror(reflecting: footer)
+               .children.first(where: {
+                   $0.label == "onTripleTap"
+               }),
+           let closure = child.value as? () -> Void {
+            lcSetGoLog("hidden unlock via stock "
+                + "footer closure")
+            closure()
             return
         }
         unlockInFlight = true
@@ -1339,13 +1444,20 @@ final class LCSetGoCapsuleController: NSObject,
     // never immediately re-hide.
 
     private func attachRelockTap(to collection: UICollectionView) {
-        guard LCSetGoHiddenApps.isUnlocked != nil else {
-            if !relockUnavailableLogged {
-                relockUnavailableLogged = true
-                lcSetGoLog("hidden relock unavailable: "
-                    + "isHiddenAppUnlocked symbol/model missing")
-            }
-            return
+        // 1.18.2: attach unconditionally. 1.18.1
+        // gated on the symbol route's isUnlocked,
+        // which was always nil on device, so no
+        // recognizer ever attached. Tap handler
+        // fail-closes + logs if the interface is
+        // missing.
+        LCSetGoHiddenApps.hostViewController = appListVC
+        LCSetGoHiddenApps.logDiagnosticIfNeeded()
+        if LCSetGoHiddenApps.isUnlocked == nil,
+           !relockUnavailableLogged {
+            relockUnavailableLogged = true
+            lcSetGoLog("hidden interface unavailable: "
+                + "model/isHiddenAppUnlocked not found "
+                + "(recognizers still attached)")
         }
         for footer in collection.visibleSupplementaryViews(
             ofKind: UICollectionView.elementKindSectionFooter)
@@ -1354,6 +1466,7 @@ final class LCSetGoCapsuleController: NSObject,
             let already = footer.gestureRecognizers?.contains {
                 $0.name == "LCSetGoRelockTap"
             } ?? false
+            LCSetGoHiddenApps.footerView = footer
             guard !already else { continue }
             let tap = UITapGestureRecognizer(
                 target: self, action: #selector(relockTapFired(_:)))
@@ -1363,6 +1476,7 @@ final class LCSetGoCapsuleController: NSObject,
             tap.delegate = self
             footer.isUserInteractionEnabled = true
             footer.addGestureRecognizer(tap)
+            LCSetGoHiddenApps.footerView = footer
             lcSetGoLog("hidden relock tap attached to footer")
         }
         // Blank-area triple-tap (1.18.1): one
@@ -1410,9 +1524,12 @@ final class LCSetGoCapsuleController: NSObject,
     @objc private func relockTapFired(
         _ sender: UITapGestureRecognizer
     ) {
+        LCSetGoHiddenApps.hostViewController = appListVC
         guard let unlocked
                 = LCSetGoHiddenApps.isUnlocked else {
             relockTapCount = 0
+            lcSetGoLog("hidden toggle tap ignored: "
+                + "isUnlocked unavailable")
             return
         }
         let blank = sender.name
