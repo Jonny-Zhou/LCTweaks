@@ -1,5 +1,9 @@
-// LCSetGo 1.8.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.8.1 — LiveContainer UIAddOn plugin.
 //
+// 1.8.1: traffic capsule glass drops isInteractive
+// (interactive glass carries a fill tint; zContainer's
+// original does not set it) and uses capsule corner
+// configuration, matching zContainer.
 // 1.8.0: traffic lights unbind from 隐藏窗口栏 and
 // get their own 窗口控制按钮 switch (Jonny: on =
 // every window carries them, virtual + native).
@@ -33,7 +37,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.8.0"
+    static let version = "1.8.1"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -618,19 +622,25 @@ final class LCSetGoTrafficCapsule: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // zContainer verbatim: regular glass, NOT interactive
+        // (1.8.1 — interactive glass carries a fill tint that
+        // read as color fill on device; zContainer never sets
+        // it). Capsule corner configuration like zContainer.
         let effect: UIVisualEffect
         if #available(iOS 26.0, *) {
-            let glass = UIGlassEffect(style: .regular)
-            glass.isInteractive = true
-            effect = glass
+            effect = UIGlassEffect(style: .regular)
         } else {
             effect = UIBlurEffect(style: .systemThinMaterial)
         }
         let blur = UIVisualEffectView(effect: effect)
         blur.isUserInteractionEnabled = false
-        blur.layer.cornerRadius = frame.height / 2
-        blur.layer.cornerCurve = .continuous
-        blur.clipsToBounds = true
+        if #available(iOS 26.0, *) {
+            blur.cornerConfiguration = .capsule()
+        } else {
+            blur.layer.cornerRadius = frame.height / 2
+            blur.layer.cornerCurve = .continuous
+            blur.clipsToBounds = true
+        }
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         blur.frame = bounds
         addSubview(blur)
