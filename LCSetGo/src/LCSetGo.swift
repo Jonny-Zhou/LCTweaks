@@ -1,5 +1,12 @@
-// LCSetGo 1.8.2 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.8.3 — LiveContainer UIAddOn plugin.
 //
+// 1.8.3: fix 1.8.2 crash loop — AppSceneViewController
+// does not override viewDidAppear:, so the 1.8.2 hook
+// replaced UIViewController's method globally; every
+// VC that appeared was treated as a native guest and
+// place() crashed on isMaximized KVC. Now the hook is
+// added to the subclass only (class_addMethod, parent
+// untouched) and every entry re-checks the class.
 // 1.8.2: fix 1.8.1 regression — isNativeWindow's
 // suffix match also matched DecoratedAppSceneView-
 // Controller (it ends in AppSceneViewController), so
@@ -45,7 +52,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.8.2"
+    static let version = "1.8.3"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -890,7 +897,13 @@ enum LCSetGoTrafficLights {
         typealias Fn = @convention(c) (NSObject, Selector, Bool) -> Void
         let block: @convention(block) (NSObject, Bool) -> Void = { obj, animated in
             unsafeBitCast(original, to: Fn.self)(obj, sel, animated)
-            guard let vc = obj as? UIViewController else { return }
+            // Fail closed: only a real native guest VC.
+            // 1.8.2 crashed because this hook landed on
+            // UIViewController itself (AppSceneVC does
+            // not override viewDidAppear:) and every VC
+            // was treated as a guest.
+            guard let vc = obj as? UIViewController,
+                  isNativeWindow(vc) else { return }
             // Virtual guests embed an AppSceneVC under a
             // Decorated shell; only standalone = native.
             var parent = vc.parent
@@ -905,7 +918,31 @@ enum LCSetGoTrafficLights {
             }
             reveal(vc, why: "nativeOpen")
         }
-        method_setImplementation(method, imp_implementationWithBlock(block))
+        let imp = imp_implementationWithBlock(block)
+        // AppSceneVC does not override viewDidAppear:,
+        // so `method` is UIViewController's — replacing
+        // it would hook every VC in the app (the 1.8.2
+        // crash loop). Add the override to the subclass
+        // only; fall back to replacing only when the
+        // class implements the method itself.
+        var count: UInt32 = 0
+        let methods = class_copyMethodList(cls, &count)
+        var own = false
+        if let methods {
+            for i in 0..<Int(count) where method_getName(methods[i]) == sel {
+                own = true
+            }
+            free(methods)
+        }
+        if own {
+            method_setImplementation(method, imp)
+            lcSetGoLog("traffic lights native appear hook replaced own method")
+        } else if class_addMethod(cls, sel, imp,
+                                  method_getTypeEncoding(method)) {
+            lcSetGoLog("traffic lights native appear hook added to subclass")
+        } else {
+            lcSetGoLog("traffic lights native appear hook skipped (add failed)")
+        }
     }
 
     private static var lastScanSignature = ""
@@ -1114,7 +1151,10 @@ enum LCSetGoTrafficLights {
             // isMaximized exists only on the Decorated
             // shell; KVC for it on a native AppSceneVC
             // would throw.
-            let maximized = !isNativeWindow(vc)
+            // Only the Decorated shell has isMaximized;
+            // KVC for it on any other VC throws (1.8.2).
+            let maximized = NSStringFromClass(type(of: vc))
+                .hasSuffix("DecoratedAppSceneViewController")
                 && (vc.value(forKey: "isMaximized") as? NSNumber)?.boolValue == true
             let reachesTop = originInWindow.y < 1 || maximized
             if reachesTop {
@@ -1133,7 +1173,10 @@ enum LCSetGoTrafficLights {
     /// 0.3, generation counter so only the latest
     /// reveal's timer hides).
     static func reveal(_ vc: UIViewController, why: String) {
-        guard enabled, isVisible(vc) else { return }
+        // Fail closed: guests only, never host VCs.
+        let name = NSStringFromClass(type(of: vc))
+        guard enabled, isVisible(vc),
+              name.hasSuffix("AppSceneViewController") else { return }
         let id = ObjectIdentifier(vc)
         let state = states[id] ?? {
             let s = WindowState()
