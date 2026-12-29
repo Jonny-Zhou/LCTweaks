@@ -1,22 +1,29 @@
-// LCSetGo 1.0.14 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.1.0 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
 //   2. Scrolling the app grid down hides it; back to top (or
 //      scrolling up) shows it again.
 //   3. Tapping it opens a panel with version info, update info
-//      and online self-update. No settings items yet.
+//      and online self-update.
+//   4. 1.1.0: panel gains the first setting, "隐藏窗口栏" —
+//      hide the multitask window bar (app name top-left,
+//      minimize/maximize/close top-right) on every guest
+//      window. Upstream already hides it when the Dock is
+//      collapsed and the window maximized; vaeann's fork
+//      turned that into a switch (key LCHideWindowBar). Set
+//      copies upstream's updateVerticalConstraints body and
+//      only changes the hide condition to that key.
 //
-// Safety (DockGo lessons): no swizzle, no keyWindow grab, no
-// host view-hierarchy surgery. The capsule is a plain subview of
-// the App page's own view, so other tabs and guest windows never
-// see it; scrolling is observed via KVO on the grid's
-// contentOffset, never hooked. Every host lookup is runtime
-// checked and fails closed.
+// Safety (DockGo lessons): the capsule stays a plain subview
+// driven by KVO, never hooked. The one hook (1.1.0) replaces
+// a single host method whose body is copied verbatim from
+// upstream; class/method/property lookups are all runtime
+// checked and fail closed to the original implementation.
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.14"
+    static let version = "1.1.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -105,6 +112,7 @@ final class LCSetGoCapsuleController: NSObject {
         guard !started else { return }
         started = true
         lcSetGoLog("capsule controller started")
+        LCSetGoWindowBar.install()
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -333,6 +341,184 @@ final class LCSetGoCapsuleController: NSObject {
     }
 }
 
+// MARK: - 隐藏窗口栏 (1.1.0)
+//
+// The multitask window bar is DecoratedAppSceneViewController's
+// UINavigationBar. Upstream updateVerticalConstraints already
+// contains the whole hide path (bar height 0, guest constraints
+// to the view edge, maximized safe area keyed off
+// navigationBar.hidden) — it just only triggers when the Dock
+// is collapsed AND the window is maximized. vaeann's fork
+// replaced that condition with the LCHideWindowBar defaults
+// key so every window hides the bar.
+//
+// Set does the same from a plugin: replace the one method,
+// copy upstream's body verbatim, change only the condition.
+// Switch off -> call the original implementation untouched
+// (upstream condition). Switch on -> copied body with
+// hideWindowBar = true for every multitask window. Any host
+// lookup failure falls back to the original implementation;
+// if the class or method is gone entirely, no hook is
+// installed and LC runs as stock (fail closed).
+enum LCSetGoWindowBar {
+    /// Same key vaeann uses, standard defaults. Default off:
+    /// only an explicit on hides the bar (vaeann defaults on).
+    static let defaultsKey = "LCHideWindowBar"
+
+    static var hideEnabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var originalIMP: IMP?
+    private static var installed = false
+
+    static func install() {
+        guard !installed else { return }
+        let sel = Selector(("updateVerticalConstraints"))
+        guard let cls = NSClassFromString("DecoratedAppSceneViewController"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("window bar hook skipped: host class/method not found")
+            return
+        }
+        originalIMP = method_getImplementation(method)
+        let block: @convention(block) (NSObject) -> Void = { vc in
+            LCSetGoWindowBar.update(vc)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+        installed = true
+        lcSetGoLog("window bar hook installed hide=\(hideEnabled)")
+    }
+
+    private static func callOriginal(_ vc: NSObject) {
+        guard let originalIMP else { return }
+        typealias Fn = @convention(c) (NSObject, Selector) -> Void
+        unsafeBitCast(originalIMP, to: Fn.self)(
+            vc, Selector(("updateVerticalConstraints")))
+    }
+
+    /// Host App Group defaults (LCMultitaskBottomWindowBar
+    /// lives there), nil if the category is gone.
+    private static func sharedDefaults() -> UserDefaults? {
+        let sel = Selector(("lcSharedDefaults"))
+        guard UserDefaults.responds(to: sel) else { return nil }
+        return UserDefaults.perform(sel)?.takeUnretainedValue() as? UserDefaults
+    }
+
+    private static func update(_ vc: NSObject) {
+        guard hideEnabled else {
+            // Switch off: upstream condition, original code.
+            callOriginal(vc)
+            return
+        }
+        // Switch on: upstream body verbatim, hideWindowBar
+        // forced true. Every host member is looked up at
+        // runtime; anything missing -> original code.
+        guard let host = vc as? UIViewController,
+              let view = host.viewIfLoaded,
+              let navigationBar = vc.value(forKey: "navigationBar") as? UIView,
+              let appSceneVC = vc.value(forKey: "appSceneVC") as? UIViewController,
+              let guestView = appSceneVC.viewIfLoaded else {
+            lcSetGoLog("window bar hide fallback: host members missing")
+            callOriginal(vc)
+            return
+        }
+        view.layoutIfNeeded()
+        UIView.animate(withDuration: 0.3) {
+            let bottomWindowBar = sharedDefaults()?
+                .bool(forKey: "LCMultitaskBottomWindowBar") ?? false
+            let navBarHeight: CGFloat = 0
+            navigationBar.alpha = 0
+            navigationBar.isHidden = true
+
+            // Update safe area insets (upstream, maximized only)
+            let isMaximized = (vc.value(forKey: "isMaximized") as? NSNumber)?.boolValue ?? false
+            if isMaximized {
+                appSceneVC.setValue(true, forKey: "shouldSkipDebounceOnce")
+                let updateSel = Selector(("updateSettingsWithBlock:"))
+                if appSceneVC.responds(to: updateSel) {
+                    let block: @convention(block) (NSObject) -> Void = { settings in
+                        let frameSel = Selector(("updateMaximizedFrameWithSettings:"))
+                        if vc.responds(to: frameSel) {
+                            _ = vc.perform(frameSel, with: settings)
+                        }
+                    }
+                    _ = appSceneVC.perform(updateSel, with: block)
+                }
+            }
+
+            if let old = vc.value(forKey: "activatedVerticalConstraints")
+                as? [NSLayoutConstraint] {
+                NSLayoutConstraint.deactivate(old)
+            }
+            let constraints: [NSLayoutConstraint]
+            if bottomWindowBar {
+                constraints = [
+                    guestView.topAnchor.constraint(equalTo: view.topAnchor),
+                    guestView.bottomAnchor.constraint(
+                        equalTo: view.bottomAnchor, constant: -navBarHeight),
+                    navigationBar.heightAnchor.constraint(
+                        equalToConstant: navBarHeight),
+                ]
+            } else {
+                constraints = [
+                    guestView.topAnchor.constraint(
+                        equalTo: view.topAnchor, constant: navBarHeight),
+                    guestView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                    navigationBar.heightAnchor.constraint(
+                        equalToConstant: navBarHeight),
+                ]
+            }
+            vc.setValue(constraints, forKey: "activatedVerticalConstraints")
+            NSLayoutConstraint.activate(constraints)
+            view.layoutIfNeeded()
+        }
+    }
+
+    /// Switch flipped in the panel: re-run the (hooked) method
+    /// on every open guest window so it applies immediately.
+    /// New windows call it from setupDecoratedView themselves.
+    static func refreshOpenWindows() {
+        var found: [UIViewController] = []
+        var seen = Set<ObjectIdentifier>()
+        func collect(_ vc: UIViewController) {
+            guard seen.insert(ObjectIdentifier(vc)).inserted else { return }
+            if NSStringFromClass(type(of: vc)) == "DecoratedAppSceneViewController" {
+                found.append(vc)
+            }
+            vc.children.forEach(collect)
+            if let presented = vc.presentedViewController {
+                collect(presented)
+            }
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if let root = window.rootViewController { collect(root) }
+            }
+        }
+        // Guest windows also live under the Dock manager's
+        // hosting view; sweep it via _viewDelegate in case a
+        // window VC is not reachable from the root hierarchy.
+        if let managerClass = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
+           managerClass.responds(to: Selector(("shared"))),
+           let manager = managerClass.perform(Selector(("shared")))?
+               .takeUnretainedValue() as? NSObject,
+           let hosting = manager.value(forKey: "windowHostingView") as? UIView {
+            for sub in hosting.subviews {
+                if let vc = sub.perform(Selector(("_viewDelegate")))?
+                    .takeUnretainedValue() as? UIViewController {
+                    collect(vc)
+                }
+            }
+        }
+        let sel = Selector(("updateVerticalConstraints"))
+        for vc in found where vc.responds(to: sel) {
+            _ = vc.perform(sel)
+        }
+        lcSetGoLog("window bar refresh hide=\(hideEnabled) windows=\(found.count)")
+    }
+}
+
 // MARK: - Panel: version + update info + online update only
 
 final class LCSetGoPanelViewController: UIViewController {
@@ -362,6 +548,32 @@ final class LCSetGoPanelViewController: UIViewController {
         modeLabel.font = .systemFont(ofSize: 12)
         modeLabel.textColor = .tertiaryLabel
 
+        // 1.1.0 first setting: 隐藏窗口栏. State lives in
+        // standard defaults under vaeann's key; flipping it
+        // re-runs the host layout on every open guest window.
+        let hideBarLabel = UILabel()
+        hideBarLabel.text = "隐藏窗口栏"
+        hideBarLabel.font = .systemFont(ofSize: 16)
+        let hideBarSwitch = UISwitch()
+        hideBarSwitch.isOn = LCSetGoWindowBar.hideEnabled
+        hideBarSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoWindowBar.defaultsKey)
+            lcSetGoLog("hide window bar switch=\(toggle.isOn)")
+            LCSetGoWindowBar.refreshOpenWindows()
+        }, for: .valueChanged)
+        let hideBarRow = UIStackView(arrangedSubviews: [hideBarLabel, hideBarSwitch])
+        hideBarRow.axis = .horizontal
+        hideBarRow.alignment = .center
+        hideBarLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let hideBarNote = UILabel()
+        hideBarNote.text = "打开应用时隐藏左上角名称与右上角按钮；隐藏后靠 Dock 切换、关闭应用"
+        hideBarNote.font = .systemFont(ofSize: 12)
+        hideBarNote.textColor = .tertiaryLabel
+        hideBarNote.numberOfLines = 0
+
         statusLabel.text = "尚未检查更新"
         statusLabel.font = .systemFont(ofSize: 15)
         statusLabel.textColor = .secondaryLabel
@@ -388,12 +600,14 @@ final class LCSetGoPanelViewController: UIViewController {
                                for: .primaryActionTriggered)
 
         let stack = UIStackView(arrangedSubviews: [
-            versionDetail, modeLabel, statusLabel, notesLabel,
-            checkButton, updateButton,
+            versionDetail, modeLabel, hideBarRow, hideBarNote,
+            statusLabel, notesLabel, checkButton, updateButton,
         ])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(24, after: versionDetail)
+        stack.setCustomSpacing(6, after: hideBarRow)
+        stack.setCustomSpacing(24, after: hideBarNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
