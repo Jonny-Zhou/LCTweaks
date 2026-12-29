@@ -1,3 +1,25 @@
+// LCSetGo 1.12.0 — gear moves into the top-left
+// capsule, replacing 「？」 (Jonny). Upstream proof:
+// the capsule is not a SwiftUI toolbar —
+// LCAppListViewController.updateToolbar() sets
+// navigationItem.leftBarButtonItems = [+ menu,
+// questionmark] (SideStore icon instead of ? when
+// SideStore exists; that one is a customView).
+// updateToolbar rebuilds the items on every
+// refresh (viewWillAppear, installing, editing),
+// so a one-time swap would be overwritten. Set
+// hooks the VC's own viewWillAppear:/setEditing:
+// animated: and re-swaps right after the original
+// runs, with the 0.7s tick as backstop. The swap
+// is positional (last left item, no customView,
+// no menu — per upstream that is always the ?);
+// a customView last item means SideStore sits
+// there and Set fails closed to the old top-right
+// capsule gear. Editing mode (left items nil)
+// keeps the capsule hidden; the gear returns
+// with the toolbar. In-bar gear no longer fades
+// on scroll — nav bar items stay put.
+//
 // LCSetGo 1.11.0 — panel three adjustments (Jonny):
 //   1. Auto update check on launch / entering the
 //      App page, throttled to once per 6 hours
@@ -165,7 +187,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.11.0"
+    static let version = "1.12.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -563,6 +585,14 @@ final class LCSetGoCapsuleController: NSObject {
     private var autoCheckAttempted = false
     private var pendingUpdate: (version: String, notes: String)?
     private var dismissedUpdateVersion: String?
+    // 1.12.0: gear lives in the top-left nav capsule
+    // replacing 「？」; gearInBar true hides the old
+    // top-right capsule. False (not found / SideStore
+    // icon there) keeps the old capsule — never both
+    // missing. Placement changes are logged once.
+    private var gearInBar = false
+    private var lastGearPlacementLog = ""
+    private var gearHookInstalled = false
 
     func start() {
         guard !started else { return }
@@ -576,6 +606,8 @@ final class LCSetGoCapsuleController: NSObject {
         lcSetGoLog("start step traffic done")
         LCSetGoQuickDock.install()
         lcSetGoLog("start step quickdock done")
+        installGearHooks()
+        lcSetGoLog("start step gearbar done")
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -639,6 +671,148 @@ final class LCSetGoCapsuleController: NSObject {
         return nil
     }
 
+    // MARK: Gear in the top-left capsule (1.12.0)
+    //
+    // Upstream updateToolbar() rebuilds
+    // leftBarButtonItems on every refresh, so the
+    // ? -> gear swap must re-run after each rebuild:
+    // hooks on the VC's OWN viewWillAppear: /
+    // setEditing:animated: (verified in its own
+    // method list, parent untouched — 1.8.2 lesson)
+    // swap synchronously before the page shows, and
+    // the 0.7s refresh tick backstops rebuilds from
+    // installing-state changes. Any miss fails
+    // closed to the old top-right capsule.
+
+    private func installGearHooks() {
+        guard !gearHookInstalled else { return }
+        gearHookInstalled = true
+        guard let cls = NSClassFromString(
+            "LiveContainerSwiftUI.LCAppListViewController")
+            ?? NSClassFromString("LCAppListViewController") else {
+            lcSetGoLog("gear bar hook skipped: LCAppListViewController not found")
+            return
+        }
+        hookOwnMethod(cls, Selector(("viewWillAppear:")))
+        hookOwnMethod(cls, Selector(("setEditing:animated:")))
+    }
+
+    private func hookOwnMethod(_ cls: AnyClass, _ sel: Selector) {
+        guard let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("gear bar hook skipped: \(sel) not found")
+            return
+        }
+        var count: UInt32 = 0
+        let methods = class_copyMethodList(cls, &count)
+        var own = false
+        if let methods {
+            for i in 0..<Int(count)
+            where method_getName(methods[i]) == sel {
+                own = true
+            }
+            free(methods)
+        }
+        guard own else {
+            // Inherited method: replacing it would hook
+            // every VC (1.8.2). Tick backstop only.
+            lcSetGoLog("gear bar hook skipped: \(sel) not own method")
+            return
+        }
+        let original = method_getImplementation(method)
+        // Exact signatures per selector: a block with
+        // an extra arg slot reads undefined registers.
+        if sel == Selector(("setEditing:animated:")) {
+            typealias Fn = @convention(c)
+                (NSObject, Selector, Bool, Bool) -> Void
+            let block: @convention(block)
+                (NSObject, Bool, Bool) -> Void = { obj, a, b in
+                unsafeBitCast(original, to: Fn.self)(obj, sel, a, b)
+                LCSetGoCapsuleController.shared
+                    .gearHookFired(obj, why: "\(sel)")
+            }
+            method_setImplementation(
+                method, imp_implementationWithBlock(block))
+        } else {
+            typealias Fn = @convention(c)
+                (NSObject, Selector, Bool) -> Void
+            let block: @convention(block)
+                (NSObject, Bool) -> Void = { obj, a in
+                unsafeBitCast(original, to: Fn.self)(obj, sel, a)
+                LCSetGoCapsuleController.shared
+                    .gearHookFired(obj, why: "\(sel)")
+            }
+            method_setImplementation(
+                method, imp_implementationWithBlock(block))
+        }
+        lcSetGoLog("gear bar hook installed \(sel)")
+    }
+
+    private func gearHookFired(_ obj: NSObject, why: String) {
+        guard let vc = obj as? UIViewController,
+              NSStringFromClass(type(of: vc))
+                .hasSuffix("LCAppListViewController")
+        else { return }
+        gearInBar = swapHelpForGear(in: vc, why: why)
+        syncCapsule()
+    }
+
+    /// Replace the 「？」 bar item with the Set gear.
+    /// Returns true when the gear is in the bar (or
+    /// the host is editing, when left items are nil
+    /// and the gear returns with the toolbar).
+    @discardableResult
+    private func swapHelpForGear(
+        in appList: UIViewController, why: String
+    ) -> Bool {
+        if appList.isEditing {
+            logGearPlacement("editing (gear returns with toolbar)")
+            return true
+        }
+        guard var items = appList.navigationItem
+                .leftBarButtonItems, !items.isEmpty,
+              let last = items.last else {
+            logGearPlacement("fallback: no left bar items why=\(why)")
+            return false
+        }
+        if last.accessibilityLabel == "LCSetGo 设置" {
+            logGearPlacement("in bar (already) why=\(why)")
+            return true
+        }
+        // Per upstream the last left item is the ?
+        // (plain image item) or the SideStore icon
+        // (customView). Custom view / menu = not the
+        // ?, fail closed to the old capsule.
+        guard last.customView == nil, last.menu == nil,
+              last.image != nil else {
+            logGearPlacement(
+                "fallback: last left item not help "
+                + "customView=\(last.customView != nil) "
+                + "menu=\(last.menu != nil) "
+                + "label=\(last.accessibilityLabel ?? "nil") why=\(why)")
+            return false
+        }
+        let gear = UIBarButtonItem(
+            image: UIImage(systemName: "gearshape.fill"),
+            primaryAction: UIAction(title: "LCSetGo 设置") {
+                [weak self] _ in self?.openPanel()
+            })
+        gear.accessibilityLabel = "LCSetGo 设置"
+        items[items.count - 1] = gear
+        appList.navigationItem.leftBarButtonItems = items
+        logGearPlacement(
+            "in bar, replaced help image=\(last.image?.description ?? "nil") why=\(why)")
+        return true
+    }
+
+    private func logGearPlacement(_ state: String) {
+        // Log transitions only, not every tick/hook.
+        let key = String(state.prefix(while: { $0 != " " }))
+            + (state.contains("already") ? " already" : "")
+        guard key != lastGearPlacementLog else { return }
+        lastGearPlacementLog = key
+        lcSetGoLog("gear placement \(state)")
+    }
+
     private func refresh() {
         LCSetGoTrafficLights.tick()
         guard selectedTab() == "apps",
@@ -657,6 +831,9 @@ final class LCSetGoCapsuleController: NSObject {
         }
         displayLink?.isPaused = false
         appListVC = appList
+        // 1.12.0 tick backstop for toolbar rebuilds
+        // the hooks don't cover (installing spinner).
+        gearInBar = swapHelpForGear(in: appList, why: "tick")
         // Capsule lives in the navigation view, driven
         // per-frame from topDistance only (see syncCapsule).
         if hostView !== navView || capsule?.superview !== navView {
@@ -719,10 +896,16 @@ final class LCSetGoCapsuleController: NSObject {
     /// presented); otherwise keep it pending for the
     /// next refresh tick.
     private func presentPendingUpdateIfNeeded() {
+        // Frontmost = old capsule visible, or (1.12.0)
+        // gear in bar and grid near the top.
+        let frontmost = (capsule.map {
+                !$0.isHidden && $0.alpha > 0.5
+            } ?? false)
+            || (gearInBar && topDistance < 32)
         guard let pending = pendingUpdate,
               let appList = appListVC,
               appList.presentedViewController == nil,
-              let capsule, !capsule.isHidden, capsule.alpha > 0.5
+              frontmost
         else { return }
         pendingUpdate = nil
         var message = "版本 \(pending.version)"
@@ -791,6 +974,15 @@ final class LCSetGoCapsuleController: NSObject {
     ///   alpha   = 1 - clamp((topDistance - 8) / 24, 0, 1)
     private func syncCapsule() {
         guard let capsule, let navView = hostView else { return }
+        // 1.12.0: gear in the top-left capsule — the
+        // old top-right capsule stays hidden. It is
+        // only the fallback when the swap fails.
+        if gearInBar {
+            capsule.alpha = 0
+            capsule.isHidden = true
+            capsule.isUserInteractionEnabled = false
+            return
+        }
         if navView.subviews.last !== capsule {
             navView.bringSubviewToFront(capsule)
         }
