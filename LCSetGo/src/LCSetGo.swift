@@ -1,3 +1,11 @@
+// LCSetGo 1.9.0 — 非多任务红绿灯 (Jonny: 试试):
+// same dylib also installed to Tweaks/global so
+// TweakLoader loads it inside classic guests (ZC
+// floating-button route); panel installs/uninstalls
+// the global copy, self-update syncs both copies.
+// Guest side fail-closed: guestAppId + not
+// LiveProcess + shared switch, else return.
+//
 // LCSetGo 1.8.4 — LiveContainer UIAddOn plugin.
 //
 // 1.8.4: non-multitask (classic single-guest) mode
@@ -64,7 +72,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.8.4"
+    static let version = "1.9.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -99,17 +107,55 @@ func lcSetGoLog(_ message: String) {
     }
 }
 
+/// Guest-process log: separate file + prefix, never
+/// pollutes the host addon.log.
+func lcSetGoGuestLog(_ message: String) {
+    let fm = FileManager.default
+    guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    let dir = docs.appending(path: "LCSetGo", directoryHint: .isDirectory)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let line = "\(Date()) guest \(message)\n"
+    let url = dir.appending(path: "guest.log")
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? line.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 @_cdecl("LCSetGoStart")
-public func lcSetGoStart() {
+public func lcSetGoStart(_ pathPtr: UnsafePointer<CChar>?) {
+    let ownPath = pathPtr.map { String(cString: $0) } ?? ""
     DispatchQueue.main.async {
-        // Host UI process loads LiveContainerSwiftUI
-        // before UIAddOns, so its classes exist there.
-        // Inside a guest process they do not: that is
-        // the classic-mode guest, reachable only if
-        // this dylib was injected as a global tweak.
+        // ZC floating-button signal: lcGuestAppId set =
+        // guest process (classic takes over the host
+        // process, multitask runs in a LiveProcess).
+        let guestAppId = LCSetGoGuestLights.guestAppId()
+        let liveProcess = LCSetGoGuestLights.isLiveProcess()
         let hostUI = NSClassFromString("DecoratedAppSceneViewController") != nil
             || NSClassFromString("LCUITweakHelper") != nil
-        lcSetGoLog("process pid=\(ProcessInfo.processInfo.processIdentifier) name=\(ProcessInfo.processInfo.processName) hostUI=\(hostUI) multitaskMode=\(LCSetGoTrafficLights.multitaskModeForLog()) launchInMultitask=\(UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode"))")
+        let isGlobalCopy = ownPath.contains("/Tweaks/global/")
+        lcSetGoLog("process pid=\(ProcessInfo.processInfo.processIdentifier) name=\(ProcessInfo.processInfo.processName) hostUI=\(hostUI) guestAppId=\(guestAppId ?? "nil") liveProcess=\(liveProcess) globalCopy=\(isGlobalCopy) multitaskMode=\(LCSetGoTrafficLights.multitaskModeForLog()) launchInMultitask=\(UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode"))")
+        if let guestAppId, !guestAppId.isEmpty {
+            // Guest process. Multitask guests are covered
+            // by the host-side lights; classic guests get
+            // the in-process lights (global copy only).
+            if liveProcess {
+                lcSetGoGuestLog("liveProcess guest, host lights cover, inactive")
+                return
+            }
+            LCSetGoGuestLights.start()
+            return
+        }
+        // Host UI process. The global copy is also loaded
+        // here by TweakLoader; it must stay inactive or
+        // everything would run twice.
+        if isGlobalCopy {
+            lcSetGoLog("global copy in host process, inactive")
+            return
+        }
         if hostUI {
             LCSetGoCapsuleController.shared.start()
         } else {
@@ -128,8 +174,34 @@ final class LCSetGoGuestLights {
     private static var generation = 0
     private static var timer: Timer?
 
+    static func guestAppId() -> String? {
+        let sel = Selector(("lcGuestAppId"))
+        guard UserDefaults.responds(to: sel) else { return nil }
+        return UserDefaults.perform(sel)?.takeUnretainedValue() as? String
+    }
+
+    static func isLiveProcess() -> Bool {
+        let sel = Selector(("isLiveProcess"))
+        guard UserDefaults.responds(to: sel),
+              let method = class_getClassMethod(UserDefaults.self, sel)
+        else { return false }
+        typealias Fn = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(method_getImplementation(method), to: Fn.self)(
+            UserDefaults.self, sel)
+    }
+
+    private static var started = false
+
     static func start() {
-        lcSetGoLog("guest lights start enabled=\(LCSetGoTrafficLights.enabled)")
+        guard !started else { return }
+        started = true
+        // Fail closed (ZC route): switch off = nothing
+        // installed, no timer, no hooks, no KVC.
+        guard LCSetGoTrafficLights.enabled else {
+            lcSetGoGuestLog("lights start skipped, switch off")
+            return
+        }
+        lcSetGoGuestLog("lights start enabled=true")
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { _ in reveal() }
@@ -149,6 +221,82 @@ final class LCSetGoGuestLights {
         return nil
     }
 
+    private static var leaving = false
+
+    /// Red in a classic guest = back to LC, ZC's
+    /// goBack rhythm: clear the selected app, tell the
+    /// guest it backgrounds (so it saves), 0.3s save
+    /// window, then relaunch the host UI. exit(0) only
+    /// if the host relaunch route is missing.
+    private static func leaveToHost() {
+        guard !leaving else { return }
+        leaving = true
+        lcSetGoGuestLog("lights red leave to host")
+        capsule?.isHidden = true
+        capsule?.alpha = 0
+        let sel = Selector(("lcUserDefaults"))
+        if UserDefaults.responds(to: sel),
+           let defaults = UserDefaults.perform(sel)?
+               .takeUnretainedValue() as? UserDefaults {
+            defaults.removeObject(forKey: "selected")
+            defaults.removeObject(forKey: "selectedContainer")
+            defaults.synchronize()
+        }
+        // Departure announcements, ZC LCAppDeparture
+        // order: scene delegate + notification, then app.
+        let app = UIApplication.shared
+        let center = NotificationCenter.default
+        let scenes = app.connectedScenes.filter {
+            $0.activationState == .foregroundActive
+                || $0.activationState == .foregroundInactive
+        }
+        func announce(_ sceneSel: Selector, _ sceneNote: Notification.Name,
+                      _ appSel: Selector, _ appNote: Notification.Name) {
+            for scene in scenes {
+                if let delegate = scene.delegate as? NSObject,
+                   delegate.responds(to: sceneSel) {
+                    _ = delegate.perform(sceneSel, with: scene)
+                }
+                center.post(name: sceneNote, object: scene)
+            }
+            if !scenes.contains(where: { $0.delegate != nil }),
+               let delegate = app.delegate as? NSObject,
+               delegate.responds(to: appSel) {
+                _ = delegate.perform(appSel, with: app)
+            }
+            center.post(name: appNote, object: app)
+        }
+        announce(Selector(("sceneWillResignActive:")),
+                 UIScene.willDeactivateNotification,
+                 Selector(("applicationWillResignActive:")),
+                 UIApplication.willResignActiveNotification)
+        announce(Selector(("sceneDidEnterBackground:")),
+                 UIScene.didEnterBackgroundNotification,
+                 Selector(("applicationDidEnterBackground:")),
+                 UIApplication.didEnterBackgroundNotification)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            let launchSel = Selector(("launchToGuestAppWithClassicMode:"))
+            if let utils = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+               utils.responds(to: launchSel),
+               let method = class_getClassMethod(utils, launchSel) {
+                typealias Fn = @convention(c) (AnyObject, Selector, Bool) -> Void
+                unsafeBitCast(method_getImplementation(method), to: Fn.self)(
+                    utils, launchSel, false)
+                lcSetGoGuestLog("lights host relaunch requested")
+                // Host launch ends this process; if still
+                // here in 3s it failed, come back.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    leaving = false
+                    lcSetGoGuestLog("lights host relaunch did not land, back")
+                    reveal()
+                }
+            } else {
+                lcSetGoGuestLog("lights host relaunch route missing, exit")
+                exit(0)
+            }
+        }
+    }
+
     private static func tick() {
         guard LCSetGoTrafficLights.enabled,
               let window = keyWindow() else {
@@ -164,14 +312,14 @@ final class LCSetGoGuestLights {
             c.alpha = 0
             c.onDot = { index in
                 if index == 0 {
-                    lcSetGoLog("guest lights red exit")
-                    exit(0)
+                    leaveToHost()
+                } else {
+                    reveal()
                 }
-                reveal()
             }
             window.addSubview(c)
             capsule = c
-            lcSetGoLog("guest lights attached window=\(window.bounds.size)")
+            lcSetGoGuestLog("lights attached window=\(window.bounds.size)")
             reveal()
         }
         if let capsule {
@@ -193,7 +341,7 @@ final class LCSetGoGuestLights {
         let gen = generation
         capsule.isHidden = false
         UIView.animate(withDuration: 0.2) { capsule.alpha = 1 }
-        lcSetGoLog("guest lights reveal")
+        lcSetGoGuestLog("lights reveal")
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             guard generation == gen else { return }
             UIView.animate(withDuration: 0.3, animations: {
@@ -836,11 +984,18 @@ enum LCSetGoTrafficLights {
     /// App-group suite shared host<->guest, via the
     /// host's own helper; nil fails closed.
     static func sharedDefaults() -> UserDefaults? {
-        guard let cls = NSClassFromString("LCSharedUtils") as? NSObject.Type,
-              cls.responds(to: Selector(("appGroupID"))),
-              let gid = cls.perform(Selector(("appGroupID")))?
-                  .takeUnretainedValue() as? String else { return nil }
-        return UserDefaults(suiteName: gid)
+        if let cls = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+           cls.responds(to: Selector(("appGroupID"))),
+           let gid = cls.perform(Selector(("appGroupID")))?
+               .takeUnretainedValue() as? String,
+           let suite = UserDefaults(suiteName: gid) {
+            return suite
+        }
+        let sel = Selector(("lcSharedDefaults"))
+        if UserDefaults.responds(to: sel) {
+            return UserDefaults.perform(sel)?.takeUnretainedValue() as? UserDefaults
+        }
+        return nil
     }
 
     static func multitaskModeForLog() -> Int {
@@ -848,10 +1003,21 @@ enum LCSetGoTrafficLights {
     }
 
     static var enabled: Bool {
-        if UserDefaults.standard.object(forKey: defaultsKey) != nil {
-            return UserDefaults.standard.bool(forKey: defaultsKey)
+        // Shared (app-group) first: a classic guest reads
+        // the host's switch there; standard defaults in a
+        // guest are the guest's own. Host mirrors on flip
+        // and on start.
+        if let shared = sharedDefaults(),
+           shared.object(forKey: defaultsKey) != nil {
+            return shared.bool(forKey: defaultsKey)
         }
-        return sharedDefaults()?.bool(forKey: defaultsKey) ?? false
+        return UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    static func mirrorSwitchToShared() {
+        sharedDefaults()?.set(
+            UserDefaults.standard.bool(forKey: defaultsKey),
+            forKey: defaultsKey)
     }
 
     /// ZC open metrics (phone / pad), copied verbatim.
@@ -891,6 +1057,7 @@ enum LCSetGoTrafficLights {
         hookNativeGuestAppear()
         hookStatusBarTap()
         hookNativeStatusBarTap()
+        mirrorSwitchToShared()
         lcSetGoLog("traffic lights installed on=\(enabled)")
     }
 
@@ -1406,6 +1573,85 @@ enum LCSetGoTrafficLights {
     }
 }
 
+// MARK: - 非多任务红绿灯 global copy (1.9.0)
+//
+// Classic guests never load UIAddOns; TweakLoader loads
+// Tweaks/global/*.dylib inside every guest (ZC floating
+// button route). The panel installs this same dylib
+// there; in a guest it runs only the lights, in the host
+// the global copy stays inactive (path check in start).
+// Self-update overwrites both copies.
+enum LCSetGoGlobalCopy {
+    static var globalDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appending(path: "Tweaks", directoryHint: .isDirectory)
+            .appending(path: "global", directoryHint: .isDirectory)
+    }
+    static var globalDylib: URL {
+        globalDir.appending(path: "LCSetGo.dylib")
+    }
+    static var addOnDylib: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appending(path: "Tweaks", directoryHint: .isDirectory)
+            .appending(path: "UIAddOns", directoryHint: .isDirectory)
+            .appending(path: "LCSetGo.dylib")
+    }
+    static var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: globalDylib.path)
+    }
+
+    /// Copy + sign + replace, same signer route as
+    /// self-update. Source is already signed; signing
+    /// the copy again is belt and braces, failure to
+    /// sign does not block the copy.
+    static func install(from source: URL) async throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source.path) else {
+            throw NSError(domain: "LCSetGo", code: -5,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "找不到模块里的 LCSetGo.dylib，请先在模块页导入"])
+        }
+        try fm.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        let staging = globalDir.appending(path: "LCSetGo-new.dylib")
+        if fm.fileExists(atPath: staging.path) {
+            try fm.removeItem(at: staging)
+        }
+        try fm.copyItem(at: source, to: staging)
+        await sign(staging)
+        if fm.fileExists(atPath: globalDylib.path) {
+            _ = try fm.replaceItemAt(globalDylib, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: globalDylib)
+        }
+        lcSetGoLog("global copy installed from=\(source.lastPathComponent)")
+    }
+
+    static func uninstall() throws {
+        if isInstalled {
+            try FileManager.default.removeItem(at: globalDylib)
+        }
+        lcSetGoLog("global copy uninstalled")
+    }
+
+    private static func sign(_ url: URL) async {
+        guard let utilsClass = NSClassFromString("LCUtils") as? NSObject.Type,
+              utilsClass.responds(to: Selector(("signFilesWithURLs:completionHandler:")))
+        else {
+            lcSetGoLog("global copy sign skipped: no signer")
+            return
+        }
+        let signed: (Bool, String?) = await withCheckedContinuation { continuation in
+            let block: @convention(block) (Bool, NSError?) -> Void = { success, error in
+                continuation.resume(returning: (success, error?.localizedDescription))
+            }
+            _ = utilsClass.perform(
+                Selector(("signFilesWithURLs:completionHandler:")),
+                with: [url] as NSArray, with: block)
+        }
+        lcSetGoLog("global copy sign ok=\(signed.0) \(signed.1 ?? "")")
+    }
+}
+
 // MARK: - Panel: version + settings + online update
 //
 // 1.5.0 (Jonny): one update button right of the version
@@ -1416,6 +1662,7 @@ enum LCSetGoTrafficLights {
 
 final class LCSetGoPanelViewController: UIViewController {
     private let checkButton = UIButton(type: .system)
+    private let globalInstallButton = UIButton(type: .system)
     private var latestVersion: String?
     private var latestNotes = ""
     private var hasUpdate = false
@@ -1510,9 +1757,34 @@ final class LCSetGoPanelViewController: UIViewController {
         controlsNote.textColor = .tertiaryLabel
         controlsNote.numberOfLines = 0
 
+        // 1.9.0: 非多任务红绿灯 — global copy install.
+        let globalLabel = UILabel()
+        globalLabel.text = "非多任务红绿灯"
+        globalLabel.font = .systemFont(ofSize: 16)
+        globalInstallButton.setTitle(
+            LCSetGoGlobalCopy.isInstalled ? "已安装，卸载" : "安装",
+            for: .normal)
+        globalInstallButton.titleLabel?.font =
+            .systemFont(ofSize: 14, weight: .medium)
+        globalInstallButton.addAction(UIAction { [weak self] _ in
+            self?.globalCopyTapped()
+        }, for: .primaryActionTriggered)
+        let globalRow = UIStackView(
+            arrangedSubviews: [globalLabel, globalInstallButton])
+        globalRow.axis = .horizontal
+        globalRow.alignment = .center
+        globalLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let globalNote = UILabel()
+        globalNote.text = "把 Set 同时装进全局注入，非多任务打开应用也有红绿灯；需开上面的窗口控制按钮。卸载只删全局那份"
+        globalNote.font = .systemFont(ofSize: 12)
+        globalNote.textColor = .tertiaryLabel
+        globalNote.numberOfLines = 0
+
         let stack = UIStackView(arrangedSubviews: [
             versionRow, hideBarRow, hideBarNote,
             controlsRow, controlsNote,
+            globalRow, globalNote,
         ])
         stack.axis = .vertical
         stack.spacing = 14
@@ -1520,6 +1792,8 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(6, after: hideBarRow)
         stack.setCustomSpacing(18, after: hideBarNote)
         stack.setCustomSpacing(6, after: controlsRow)
+        stack.setCustomSpacing(18, after: controlsNote)
+        stack.setCustomSpacing(6, after: globalRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -1583,6 +1857,32 @@ final class LCSetGoPanelViewController: UIViewController {
                                             "服务器返回 \(status)"])
             }
             return (data, "raw")
+        }
+    }
+
+    private func globalCopyTapped() {
+        globalInstallButton.isEnabled = false
+        Task { @MainActor in
+            do {
+                if LCSetGoGlobalCopy.isInstalled {
+                    try LCSetGoGlobalCopy.uninstall()
+                } else {
+                    try await LCSetGoGlobalCopy.install(
+                        from: LCSetGoGlobalCopy.addOnDylib)
+                }
+                globalInstallButton.setTitle(
+                    LCSetGoGlobalCopy.isInstalled ? "已安装，卸载" : "安装",
+                    for: .normal)
+            } catch {
+                lcSetGoLog("global copy toggle failed: \(error.localizedDescription)")
+                let alert = UIAlertController(
+                    title: "非多任务红绿灯",
+                    message: error.localizedDescription,
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "好", style: .default))
+                present(alert, animated: true)
+            }
+            globalInstallButton.isEnabled = true
         }
     }
 
@@ -1688,6 +1988,15 @@ final class LCSetGoPanelViewController: UIViewController {
                     _ = try fm.replaceItemAt(dest, withItemAt: staging)
                 } else {
                     try fm.moveItem(at: staging, to: dest)
+                }
+                // 1.9.0: keep the global copy in sync.
+                if LCSetGoGlobalCopy.isInstalled {
+                    do {
+                        try await LCSetGoGlobalCopy.install(from: dest)
+                        lcSetGoLog("self-update global copy synced")
+                    } catch {
+                        lcSetGoLog("self-update global copy sync failed: \(error.localizedDescription)")
+                    }
                 }
                 lcSetGoLog("self-update installed version=\(target), pending restart")
                 setBusy(false)

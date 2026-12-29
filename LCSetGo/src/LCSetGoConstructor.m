@@ -9,8 +9,9 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <stdio.h>
+#include <dlfcn.h>
 
-extern void LCSetGoStart(void);
+extern void LCSetGoStart(const char *ownPath);
 
 static void LCSetGoLog(NSString *message) {
     @try {
@@ -60,8 +61,15 @@ static void LCSetGoConstructor(void) {
                 LCSetGoLog(@"not LiveContainer host, LCSetGo stays inactive");
                 return;
             }
+            // Own path lets Swift tell the UIAddOn copy
+            // from the Tweaks/global copy (1.9.0): both
+            // load in the host, only one may run there.
+            Dl_info info;
+            const char *ownPath = dladdr((void *)LCSetGoConstructor, &info)
+                ? info.dli_fname : "";
+            NSString *pathCopy = ownPath ? @(ownPath) : @"";
             dispatch_async(dispatch_get_main_queue(), ^{
-                LCSetGoStart();
+                LCSetGoStart(pathCopy.UTF8String);
             });
         } @catch (NSException *exception) {
             LCSetGoLog([NSString stringWithFormat:@"constructor exception: %@", exception]);
