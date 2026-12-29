@@ -1,4 +1,4 @@
-// LCSetGo 1.0.10 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.11 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.10"
+    static let version = "1.0.11"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -79,14 +79,14 @@ final class LCSetGoCapsuleController: NSObject {
     /// quantity in the log: 0 at rest, 55-60 fully collapsed,
     /// negative on rubber-band pull-down.
     ///
-    ///   centerY = 137 - clamp(topDistance, 0, 56)
-    ///   alpha   = 1 - clamp((topDistance - 36) / 20, 0, 1)
+    ///   centerY = 152 - clamp(topDistance, 0, 44)
+    ///   alpha   = 1 - clamp((topDistance - 20) / 24, 0, 1)
     ///
     /// 137 is the measured "App" glyph center at rest
     /// (Jonny's screenshot), so rest alignment is exact.
     /// Pull-down (negative) leaves the capsule put, same as
     /// the large title. Fully hidden and untappable at 56.
-    private static let baseCenterY: CGFloat = 137
+    private static let baseCenterY: CGFloat = 152
     private var topDistance: CGFloat = 0
     private var displayLink: CADisplayLink?
     private weak var appListVC: UIViewController?
@@ -229,16 +229,16 @@ final class LCSetGoCapsuleController: NSObject {
     /// search-bar or bar-height anchor — the device log
     /// proved all of those jump or don't exist. Continuous
     /// formula, no animation, no teleporting:
-    ///   centerY = 137 - clamp(topDistance, 0, 56)
-    ///   alpha   = 1 - clamp((topDistance - 36) / 20, 0, 1)
+    ///   centerY = 152 - clamp(topDistance, 0, 44)
+    ///   alpha   = 1 - clamp((topDistance - 20) / 24, 0, 1)
     private func syncCapsule() {
         guard let capsule, let navView = hostView else { return }
         if navView.subviews.last !== capsule {
             navView.bringSubviewToFront(capsule)
         }
-        let travel = min(max(topDistance, 0), 56)
+        let travel = min(max(topDistance, 0), 44)
         let targetY = Self.baseCenterY - travel
-        let alpha = 1 - min(max((topDistance - 36) / 20, 0), 1)
+        let alpha = 1 - min(max((topDistance - 20) / 24, 0), 1)
         centerYConstraint?.constant = Self.baseCenterY
         capsule.transform = CGAffineTransform(
             translationX: 0, y: targetY - Self.baseCenterY)
