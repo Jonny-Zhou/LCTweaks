@@ -1,5 +1,13 @@
-// LCSetGo 1.8.1 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.8.2 — LiveContainer UIAddOn plugin.
 //
+// 1.8.2: fix 1.8.1 regression — isNativeWindow's
+// suffix match also matched DecoratedAppSceneView-
+// Controller (it ends in AppSceneViewController), so
+// virtual guests took the native red path and
+// terminate was not found. Native guests are now
+// also registered directly from a viewDidAppear
+// hook on AppSceneViewController instead of relying
+// on scan discovery alone.
 // 1.8.1: traffic capsule glass drops isInteractive
 // (interactive glass carries a fill tint; zContainer's
 // original does not set it) and uses capsule corner
@@ -37,7 +45,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.8.1"
+    static let version = "1.8.2"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -743,6 +751,7 @@ enum LCSetGoTrafficLights {
         // 1.7.0: drop the removed switch's key.
         UserDefaults.standard.removeObject(forKey: "LCSetGoTrafficLights")
         hookGuestInit()
+        hookNativeGuestAppear()
         hookStatusBarTap()
         hookNativeStatusBarTap()
         lcSetGoLog("traffic lights installed on=\(enabled)")
@@ -852,10 +861,51 @@ enum LCSetGoTrafficLights {
     }
 
     static func isNativeWindow(_ vc: UIViewController) -> Bool {
-        // Suffix match (1.8.1): a module-prefixed class
-        // name must not silently miss the native guest.
-        NSStringFromClass(type(of: vc))
-            .hasSuffix("AppSceneViewController")
+        // Suffix match for module-prefixed names, but
+        // DecoratedAppSceneViewController also ends in
+        // AppSceneViewController — 1.8.1 missed the
+        // exclusion, so virtual guests took the native
+        // red path (terminate not found on device).
+        let name = NSStringFromClass(type(of: vc))
+        return name.hasSuffix("AppSceneViewController")
+            && !name.hasSuffix("DecoratedAppSceneViewController")
+    }
+
+    /// Native guests seen via the viewDidAppear hook
+    /// (weak: entries die with their VC). Scan
+    /// discovery alone missed the native window on
+    /// device (scenes stayed 1, no candidate), so the
+    /// guest registers itself the moment it appears.
+    private static let nativeGuests =
+        NSHashTable<UIViewController>.weakObjects()
+
+    private static func hookNativeGuestAppear() {
+        let sel = Selector(("viewDidAppear:"))
+        guard let cls = NSClassFromString("AppSceneViewController"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("traffic lights: native appear hook skipped (not found)")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (NSObject, Selector, Bool) -> Void
+        let block: @convention(block) (NSObject, Bool) -> Void = { obj, animated in
+            unsafeBitCast(original, to: Fn.self)(obj, sel, animated)
+            guard let vc = obj as? UIViewController else { return }
+            // Virtual guests embed an AppSceneVC under a
+            // Decorated shell; only standalone = native.
+            var parent = vc.parent
+            while let p = parent {
+                if NSStringFromClass(type(of: p))
+                    .hasSuffix("DecoratedAppSceneViewController") { return }
+                parent = p.parent
+            }
+            if !nativeGuests.contains(vc) {
+                nativeGuests.add(vc)
+                lcSetGoLog("traffic lights native guest appeared title=\(vc.title ?? "?") scene=\(vc.viewIfLoaded?.window?.windowScene != nil)")
+            }
+            reveal(vc, why: "nativeOpen")
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
     }
 
     private static var lastScanSignature = ""
@@ -925,10 +975,32 @@ enum LCSetGoTrafficLights {
                 scanViews(window)
             }
         }
-        // Diagnostic (1.8.1, native window missed on
-        // device): log only when the scan result changes.
+        for vc in nativeGuests.allObjects { add(vc) }
+        // Diagnostic (1.8.1/1.8.2, native window missed
+        // on device): log only when the scan result
+        // changes, with per-scene root VC + nativeVC.
+        var sceneDetail: [String] = []
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else {
+                sceneDetail.append("nonWindow")
+                continue
+            }
+            let roots = windowScene.windows.map {
+                $0.rootViewController.map {
+                    NSStringFromClass(type(of: $0))
+                } ?? "nil"
+            }.joined(separator: "+")
+            var native = "?"
+            if let manager = windowScene.statusBarManager as NSObject?,
+               manager.responds(to: Selector(("nativeWindowViewController"))) {
+                native = manager.value(forKey: "nativeWindowViewController") == nil
+                    ? "nil" : "set"
+            }
+            sceneDetail.append("[\(roots) nativeVC=\(native)]")
+        }
         let signature = "scenes=\(UIApplication.shared.connectedScenes.count) "
-            + "enabled=\(enabled) candidates=["
+            + sceneDetail.joined(separator: " ")
+            + " enabled=\(enabled) candidates=["
             + found.map {
                 "\(NSStringFromClass(type(of: $0)))"
                     + ":\(isVisible($0) ? "visible" : "hidden")"
