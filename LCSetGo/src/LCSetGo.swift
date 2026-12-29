@@ -1,4 +1,4 @@
-// LCSetGo 1.1.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.2.0 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -14,6 +14,13 @@
 //      turned that into a switch (key LCHideWindowBar). Set
 //      copies upstream's updateVerticalConstraints body and
 //      only changes the hide condition to that key.
+//   5. 1.2.0: "隐藏 Dock" — truly hide the collapsed,
+//      side-hidden Dock (LinkPass route: upstream already
+//      fades it to opacity 0.01 when LCHideCollapsedDock is
+//      on; LinkPass also sets the hosting view isHidden so
+//      the invisible frame stops blocking edge touches).
+//      Wake-up stays upstream's window-level screen-edge
+//      pan gestures, which live outside the Dock view.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
@@ -23,7 +30,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.1.0"
+    static let version = "1.2.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -113,6 +120,7 @@ final class LCSetGoCapsuleController: NSObject {
         started = true
         lcSetGoLog("capsule controller started")
         LCSetGoWindowBar.install()
+        LCSetGoDockHide.install()
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -177,6 +185,7 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     private func refresh() {
+        LCSetGoDockHide.apply()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
               appList.isViewLoaded, appList.view.window != nil,
@@ -519,6 +528,154 @@ enum LCSetGoWindowBar {
     }
 }
 
+
+// MARK: - 隐藏 Dock (1.2.0)
+//
+// Upstream: with LCHideCollapsedDock on, a collapsed Dock
+// slid to the side (isDockHidden) fades to opacity 0.01 —
+// invisible, but its frame still sits at the screen edge
+// swallowing touches. LinkPass's fork completes the job:
+// hostingController.view.isHidden = true in that state.
+// Wake-up is upstream's window-level UIScreenEdgePanGesture
+// (left/right edge, threshold 30), installed on the key
+// window whenever isDockHidden — outside the Dock view, so
+// truly hiding the view can never strand the Dock.
+//
+// Set copies that from a plugin, under its own switch:
+//   on  + collapsed + side-hidden -> dock view isHidden
+//   anything else / switch off    -> restore, but only if
+//                                    Set was the one hiding
+// The host key LCHideCollapsedDock is never read or written;
+// its semantics stay exactly as upstream (opacity 0.01 vs
+// 0.4 handle). Manager state (isCollapsed / isDockHidden /
+// hostingController) is Swift-internal, so it is read via
+// Mirror; any lookup failure fails closed (no hiding).
+// State changes are caught three ways: hooks on the
+// manager's @objc show/hide/toggle methods (immediate
+// unhide on showDockFromHidden, delayed apply after the
+// host's async state change + animation), plus the capsule
+// controller's 0.7s tick calling apply().
+enum LCSetGoDockHide {
+    /// Set's own key, standard defaults, default off.
+    static let defaultsKey = "LCSetGoHideDock"
+
+    static var hideEnabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var installed = false
+    private static var didForceHide = false
+    private static var lastLoggedState = ""
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        guard let cls = NSClassFromString("MultitaskDockManager") else {
+            lcSetGoLog("dock hide: manager class not found, tick-only")
+            return
+        }
+        // Unhide synchronously when the host brings the Dock
+        // back, so the edge-swipe wake has no visible lag.
+        hook(cls, "showDockFromHidden") { _ in
+            LCSetGoDockHide.forceUnhide()
+            LCSetGoDockHide.scheduleApply()
+        }
+        hook(cls, "showDock") { _ in
+            LCSetGoDockHide.forceUnhide()
+            LCSetGoDockHide.scheduleApply()
+        }
+        for name in ["hideDockToSide", "toggleDockCollapse",
+                     "toggleDockVisibility", "hideDock"] {
+            hook(cls, name) { _ in LCSetGoDockHide.scheduleApply() }
+        }
+        lcSetGoLog("dock hide hooks installed hide=\(hideEnabled)")
+    }
+
+    private static func hook(_ cls: AnyClass, _ name: String,
+                             after: @escaping (NSObject) -> Void) {
+        let sel = Selector((name))
+        guard let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("dock hide hook skipped: \(name) not found")
+            return
+        }
+        let original = method_getImplementation(method)
+        let block: @convention(block) (NSObject) -> Void = { obj in
+            typealias Fn = @convention(c) (NSObject, Selector) -> Void
+            unsafeBitCast(original, to: Fn.self)(obj, sel)
+            after(obj)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    private static func scheduleApply() {
+        // Host methods dispatch their state change async and
+        // animate ~0.4s; apply right after and once settled.
+        for delay in [0.05, 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { apply() }
+        }
+    }
+
+    private static func manager() -> NSObject? {
+        guard let cls = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
+              cls.responds(to: Selector(("shared"))) else { return nil }
+        return cls.perform(Selector(("shared")))?.takeUnretainedValue() as? NSObject
+    }
+
+    /// Swift-internal stored properties via Mirror; nil on
+    /// any mismatch (fail closed).
+    private static func dockState() -> (view: UIView, collapsed: Bool,
+                                        sideHidden: Bool, visible: Bool)? {
+        guard let manager = manager() else { return nil }
+        var collapsed: Bool?, sideHidden: Bool?, visible: Bool?
+        var dockView: UIView?
+        for child in Mirror(reflecting: manager).children {
+            // @Published backing storage shows as _isCollapsed
+            // etc. in Mirror; normalize before matching.
+            switch child.label?.trimmingCharacters(
+                in: CharacterSet(charactersIn: "_")) {
+            case "isCollapsed": collapsed = child.value as? Bool
+            case "isDockHidden": sideHidden = child.value as? Bool
+            case "isVisible": visible = child.value as? Bool
+            case "hostingController":
+                dockView = (child.value as? UIViewController)?.view
+            default: break
+            }
+        }
+        guard let dockView, let collapsed, let sideHidden, let visible
+        else { return nil }
+        return (dockView, collapsed, sideHidden, visible)
+    }
+
+    static func apply() {
+        guard let state = dockState() else { return }
+        let shouldHide = hideEnabled && state.collapsed
+            && state.sideHidden && state.visible
+        if shouldHide {
+            if !state.view.isHidden {
+                state.view.isHidden = true
+                didForceHide = true
+            }
+        } else if didForceHide {
+            state.view.isHidden = false
+            didForceHide = false
+        }
+        let summary = "on=\(hideEnabled) collapsed=\(state.collapsed) "
+            + "sideHidden=\(state.sideHidden) visible=\(state.visible) "
+            + "forced=\(didForceHide)"
+        if summary != lastLoggedState {
+            lastLoggedState = summary
+            lcSetGoLog("dock hide apply \(summary)")
+        }
+    }
+
+    private static func forceUnhide() {
+        guard didForceHide, let state = dockState() else { return }
+        state.view.isHidden = false
+        didForceHide = false
+        lcSetGoLog("dock hide force unhide (host showing dock)")
+    }
+}
+
 // MARK: - Panel: version + update info + online update only
 
 final class LCSetGoPanelViewController: UIViewController {
@@ -574,6 +731,31 @@ final class LCSetGoPanelViewController: UIViewController {
         hideBarNote.textColor = .tertiaryLabel
         hideBarNote.numberOfLines = 0
 
+        // 1.2.0 second setting: 隐藏 Dock. Independent Set
+        // key; host LCHideCollapsedDock semantics untouched.
+        let hideDockLabel = UILabel()
+        hideDockLabel.text = "隐藏 Dock"
+        hideDockLabel.font = .systemFont(ofSize: 16)
+        let hideDockSwitch = UISwitch()
+        hideDockSwitch.isOn = LCSetGoDockHide.hideEnabled
+        hideDockSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoDockHide.defaultsKey)
+            lcSetGoLog("hide dock switch=\(toggle.isOn)")
+            LCSetGoDockHide.apply()
+        }, for: .valueChanged)
+        let hideDockRow = UIStackView(arrangedSubviews: [hideDockLabel, hideDockSwitch])
+        hideDockRow.axis = .horizontal
+        hideDockRow.alignment = .center
+        hideDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let hideDockNote = UILabel()
+        hideDockNote.text = "Dock 收起并滑到屏幕边上后彻底隐藏；从屏幕左/右边缘向内滑找回"
+        hideDockNote.font = .systemFont(ofSize: 12)
+        hideDockNote.textColor = .tertiaryLabel
+        hideDockNote.numberOfLines = 0
+
         statusLabel.text = "尚未检查更新"
         statusLabel.font = .systemFont(ofSize: 15)
         statusLabel.textColor = .secondaryLabel
@@ -601,13 +783,16 @@ final class LCSetGoPanelViewController: UIViewController {
 
         let stack = UIStackView(arrangedSubviews: [
             versionDetail, modeLabel, hideBarRow, hideBarNote,
+            hideDockRow, hideDockNote,
             statusLabel, notesLabel, checkButton, updateButton,
         ])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(24, after: versionDetail)
         stack.setCustomSpacing(6, after: hideBarRow)
-        stack.setCustomSpacing(24, after: hideBarNote)
+        stack.setCustomSpacing(14, after: hideBarNote)
+        stack.setCustomSpacing(6, after: hideDockRow)
+        stack.setCustomSpacing(24, after: hideDockNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
