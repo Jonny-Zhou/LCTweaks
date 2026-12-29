@@ -342,16 +342,22 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     private func makeCapsule() -> UIView {
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        // Pure glass like LC's own top button groups (+ ? /
+        // link grid): no background tint, no border, no shadow
+        // (1.0.3). System glass on iOS 26+, plain ultra-thin
+        // material without tint below that.
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            effect = glass
+        } else {
+            effect = UIBlurEffect(style: .systemUltraThinMaterial)
+        }
+        let blur = UIVisualEffectView(effect: effect)
         blur.layer.cornerRadius = 18
         blur.layer.cornerCurve = .continuous
         blur.clipsToBounds = true
-        blur.layer.borderWidth = 0.5
-        blur.layer.borderColor = UIColor.separator.cgColor
-        blur.layer.shadowColor = UIColor.black.cgColor
-        blur.layer.shadowOpacity = 0.12
-        blur.layer.shadowRadius = 6
-        blur.layer.shadowOffset = CGSize(width: 0, height: 2)
 
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: "gearshape.fill")
