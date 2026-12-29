@@ -819,7 +819,7 @@ final class LCSetGoPanelViewController: UIViewController {
         // 1.2.0 second setting: 隐藏 Dock. Independent Set
         // key; host LCHideCollapsedDock semantics untouched.
         let hideDockLabel = UILabel()
-        hideDockLabel.text = "隐藏 Dock"
+        hideDockLabel.text = "隐藏多任务 Dock"
         hideDockLabel.font = .systemFont(ofSize: 16)
         let hideDockSwitch = UISwitch()
         hideDockSwitch.isOn = LCSetGoDockHide.hideEnabled
@@ -836,7 +836,7 @@ final class LCSetGoPanelViewController: UIViewController {
         hideDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let hideDockNote = UILabel()
-        hideDockNote.text = "Dock 收起并滑到屏幕边上后彻底隐藏；从屏幕左/右边缘向内滑找回"
+        hideDockNote.text = "多任务时右侧的 Dock 收起并滑到屏幕边上后彻底隐藏；从屏幕左/右边缘向内滑找回"
         hideDockNote.font = .systemFont(ofSize: 12)
         hideDockNote.textColor = .tertiaryLabel
         hideDockNote.numberOfLines = 0
@@ -844,7 +844,7 @@ final class LCSetGoPanelViewController: UIViewController {
         // 1.3.0 third setting: 折叠 Dock. LinkPass key;
         // iOS 26+ native tab bar minimize on scroll down.
         let foldDockLabel = UILabel()
-        foldDockLabel.text = "折叠 Dock"
+        foldDockLabel.text = "折叠底部 Dock"
         foldDockLabel.font = .systemFont(ofSize: 16)
         let foldDockSwitch = UISwitch()
         foldDockSwitch.isOn = LCSetGoDockFold.foldEnabled
@@ -861,7 +861,7 @@ final class LCSetGoPanelViewController: UIViewController {
         foldDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let foldDockNote = UILabel()
-        foldDockNote.text = "上滑时底部 Dock 折叠成小胶囊，下滑恢复展开"
+        foldDockNote.text = "LC 底部标签栏：上滑时折叠成左下小胶囊，下滑恢复展开"
         foldDockNote.font = .systemFont(ofSize: 12)
         foldDockNote.textColor = .tertiaryLabel
         foldDockNote.numberOfLines = 0
