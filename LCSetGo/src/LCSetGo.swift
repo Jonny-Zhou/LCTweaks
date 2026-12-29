@@ -1106,6 +1106,13 @@ enum LCSetGoMultitaskMode {
     private static let standardKeys = [
         "LCLaunchInMultitaskMode",
         "LCLaunchMultitaskMaximized",
+        // 静默切换 app (Jonny, same version):
+        // LCSwitchAppWithoutAsking lives in main
+        // Settings upstream, but switching apps
+        // without asking is part of the multitask
+        // workflow, so it rides this switch as a
+        // seventh key instead of a ninth card.
+        "LCSwitchAppWithoutAsking",
     ]
     private static let sharedKeys = [
         "LCMaxOneAppOnStage",
