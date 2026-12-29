@@ -1,4 +1,4 @@
-// LCSetGo 1.0.8 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.9 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.8"
+    static let version = "1.0.9"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -92,26 +92,32 @@ final class LCSetGoCapsuleController: NSObject {
     private var displayLink: CADisplayLink?
     private weak var appListVC: UIViewController?
     private weak var largeTitleLabelRef: UILabel?
-    /// 1.0.7: capsule mounted inside the system's large-title
-    /// container view. Every computed-anchor attempt (label
-    /// frame 1.0.3, bar height 1.0.5, bar+alpha 1.0.6) left
-    /// the capsule visibly out of step with "App" — Jonny's
-    /// 1.0.6 recording shows it fading in place while the
-    /// title travels up into the bar. The container is what
-    /// the system itself moves/scales/fades/clips during the
-    /// collapse, so a subview pinned to its right edge on the
-    /// label's centerY inherits the exact trajectory for free.
-    /// nil = container not found, 1.0.6 fallback path runs.
-    private weak var largeTitleContainer: UIView?
-    /// 1.0.8 follow mode, shown in the panel for diagnosis:
-    /// "presentation" (label presentation-layer trajectory),
-    /// "offset" (presentation proved static, 1.0.5 full-travel
-    /// fallback), "container" is no longer mounted (1.0.7
-    /// proved the container does not carry the capsule).
-    private(set) var followMode = "presentation"
-    private var presentationLatchedStatic = false
-    private var restVisualCenterY: CGFloat?
-    private var loggedContainerClass = false
+    /// 1.0.9 follow mode, shown in the panel for diagnosis:
+    /// "search" (search-bar anchor), "bar" (nav-bar-height
+    /// fallback). Presentation-layer following (1.0.8) is
+    /// dropped: Jonny's screenshot proves the label's visual
+    /// center only travels ~30pt and its opacity never fades
+    /// (the system clips the large title inside its container;
+    /// the label itself stays opaque), so the capsule ended
+    /// up visible on top of the icon grid. The search bar is
+    /// a real view that truly travels up and away.
+    private(set) var followMode = "search"
+    /// Panel diagnostic: selected large-title label font size,
+    /// so a screenshot proves which "App" label was picked
+    /// (page has large title / small title / tab labels).
+    var selectedLabelFont: Int?
+    var diagnosticText: String {
+        "跟随模式：\(followMode)，大标题字号 \(selectedLabelFont.map(String.init) ?? "?")"
+    }
+    /// Capsule centerY sits this far above the search bar's
+    /// top edge. Calibrated at rest from the selected label
+    /// (searchTop - labelCenterY, clamped 18...32) so rest
+    /// alignment with "App" is exact; 23pt default matches
+    /// Jonny's screenshot geometry (App center ~137pt,
+    /// search top ~160pt).
+    private var searchTopOffset: CGFloat = 23
+    private weak var searchBarRef: UISearchBar?
+    private var loggedLabelCandidates = false
     private var loggedRestAlignment = false
     private var lastSyncLogTime: TimeInterval = 0
     private var lastLoggedCenterY: CGFloat = -999
@@ -203,25 +209,17 @@ final class LCSetGoCapsuleController: NSObject {
         }
         displayLink?.isPaused = false
         appListVC = appList
-        // 1.0.8: capsule lives in the navigation view and is
-        // driven per-frame from the large-title label's
-        // presentation layer (see syncCapsule). Container
-        // mounting (1.0.7) is dropped — Jonny's recording
-        // proved it does not carry the capsule; the container
-        // class is still logged once for diagnosis.
+        // 1.0.9: capsule lives in the navigation view and is
+        // driven per-frame from the search bar's actual frame
+        // (see syncCapsule). All label candidates are logged
+        // once as evidence for the anchor choice.
         if hostView !== navView || capsule?.superview !== navView {
             attach(to: appList, navView: navView)
         }
-        if !loggedContainerClass,
-           let navBar = appList.navigationController?.navigationBar,
-           let label = largeTitleLabel(in: navBar) {
-            loggedContainerClass = true
-            let container = findLargeTitleContainer(in: navBar, label: label)
-            largeTitleContainer = container
-            lcSetGoLog("capsule mount=navView follow=presentation "
-                + "containerClass=\(container.map { NSStringFromClass(type(of: $0)) } ?? "none") "
-                + "containerFrame=\(container.map { "\($0.frame)" } ?? "none") "
-                + "labelModelFrame=\(label.convert(label.bounds, to: navView))")
+        if !loggedLabelCandidates,
+           let navBar = appList.navigationController?.navigationBar {
+            loggedLabelCandidates = true
+            logLabelCandidates(in: navBar, navView: navView)
         }
         if let scroll = findScrollView(in: appList.view) {
             topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
@@ -256,41 +254,6 @@ final class LCSetGoCapsuleController: NSObject {
         expandedBarHeight = 0
         largeTitleLabelRef = nil
         lcSetGoLog("capsule attached to navigation view")
-    }
-
-    /// Find the system's large-title container in the nav bar
-    /// hierarchy: a view whose class name mentions LargeTitle
-    /// (e.g. _UINavigationBarLargeTitleView) and which contains
-    /// the large-title label. Fallback: the label's nearest
-    /// ancestor below the nav bar itself. LC upstream confirms
-    /// the setup this relies on: UIKit UINavigationController,
-    /// prefersLargeTitles + largeTitleDisplayMode .always,
-    /// stacked search bar hiding on scroll
-    /// (LCAppListViewController.viewDidLoad).
-    private func findLargeTitleContainer(
-        in navBar: UINavigationBar, label: UILabel?) -> UIView? {
-        var named: UIView?
-        func walk(_ view: UIView) {
-            for sub in view.subviews {
-                if NSStringFromClass(type(of: sub)).contains("LargeTitle") {
-                    if let label, sub === label || label.isDescendant(of: sub) {
-                        named = sub
-                        return
-                    }
-                    if named == nil { named = sub }
-                }
-                walk(sub)
-                if named != nil, label == nil { return }
-            }
-        }
-        walk(navBar)
-        if let named { return named }
-        // Nearest ancestor container of the label, stopping
-        // below the nav bar (never mount on the bar itself).
-        if let parent = label?.superview, parent !== navBar {
-            return parent
-        }
-        return nil
     }
 
     /// Large-title label inside the navigation bar (big bold
@@ -331,10 +294,49 @@ final class LCSetGoCapsuleController: NSObject {
         syncCapsule()
     }
 
-    /// Search bar frame for the对照 log only (not an anchor:
-    /// with hidesSearchBarWhenScrolling its frame jumps).
-    private func searchBarFrame(in navBar: UINavigationBar,
-                                navView: UIView) -> String {
+    /// 1.0.9 evidence dump: every label in the nav bar with
+    /// text/font/frame/ancestor classes, plus which one the
+    /// picker selected. Picking the wrong "App" (small title
+    /// or tab label instead of the large title) is the prime
+    /// suspect for every failed follow attempt so far.
+    private func logLabelCandidates(in navBar: UINavigationBar,
+                                    navView: UIView) {
+        let selected = largeTitleLabel(in: navBar)
+        var lines: [String] = []
+        func walk(_ view: UIView, depth: Int) {
+            if let label = view as? UILabel {
+                var ancestors: [String] = []
+                var current = label.superview
+                while let v = current, v !== navBar, ancestors.count < 4 {
+                    ancestors.append(NSStringFromClass(type(of: v)))
+                    current = v.superview
+                }
+                lines.append("label text='\(label.text ?? "")' "
+                    + "font=\(Int(label.font.pointSize)) "
+                    + "frame=\(label.convert(label.bounds, to: navView)) "
+                    + "alpha=\(String(format: "%.2f", label.alpha)) "
+                    + "hidden=\(label.isHidden) "
+                    + "ancestors=\(ancestors.joined(separator: "<"))"
+                    + (label === selected ? " SELECTED" : ""))
+            }
+            for sub in view.subviews { walk(sub, depth: depth + 1) }
+        }
+        walk(navBar, depth: 0)
+        lcSetGoLog("label candidates in navBar (\(lines.count)):\n"
+            + lines.joined(separator: "\n"))
+        if let selected {
+            selectedLabelFont = Int(selected.font.pointSize)
+        }
+    }
+
+    /// The stacked search bar: a real view below the large
+    /// title that travels up with the collapse and away.
+    /// 1.0.9 anchor. Cached; re-found if it leaves the window.
+    private func searchBar(in navBar: UINavigationBar) -> UISearchBar? {
+        if let cached = searchBarRef, cached.window != nil,
+           cached.superview != nil {
+            return cached
+        }
         var found: UISearchBar?
         func walk(_ view: UIView) {
             if found != nil { return }
@@ -342,82 +344,32 @@ final class LCSetGoCapsuleController: NSObject {
             for sub in view.subviews { walk(sub) }
         }
         walk(navBar)
-        guard let bar = found else { return "none" }
-        return "\(bar.convert(bar.bounds, to: navView))"
+        searchBarRef = found
+        return found
     }
 
-    /// Effective on-screen alpha of a view: its own alpha times
-    /// every ancestor's, 0 if any level is hidden. The large
-    /// title may fade via a container, not the label itself.
-    private func effectiveAlpha(of view: UIView) -> CGFloat {
-        var alpha: CGFloat = 1
-        var current: UIView? = view
-        while let v = current {
-            if v.isHidden { return 0 }
-            alpha *= v.alpha
-            current = v.superview
-        }
-        return alpha
-    }
-
-    /// Visual center of a view right now, from presentation
-    /// layers: walk label -> ancestors up to (not including)
-    /// `stop`, converting the bounds center through each
-    /// layer's presentation position/bounds/anchor/transform.
-    /// Model frames do not move during the large-title
-    /// collapse (proved 1.0.3-1.0.7); presentation values are
-    /// the system's actual per-frame visual trajectory.
-    /// Also returns the presentation opacity product.
-    private func presentationVisualCenter(
-        of view: UIView, stopAt stop: UIView)
-        -> (center: CGPoint, opacity: CGFloat, presFrame: CGRect)? {
-        var point = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-        var opacity: CGFloat = 1
-        var presFrame = CGRect.zero
-        var current: UIView? = view
-        var first = true
-        while let v = current, v !== stop {
-            guard let pres = v.layer.presentation() else { return nil }
-            if first { presFrame = pres.frame; first = false }
-            opacity *= CGFloat(pres.opacity)
-            if v.isHidden { opacity = 0 }
-            // Point in this layer's coords -> superlayer coords:
-            // shift by anchor, apply transform, add position.
-            let anchor = CGPoint(x: pres.anchorPoint.x * pres.bounds.width,
-                                 y: pres.anchorPoint.y * pres.bounds.height)
-            var rel = CGPoint(x: point.x - anchor.x + pres.bounds.origin.x,
-                              y: point.y - anchor.y + pres.bounds.origin.y)
-            let t = pres.transform
-            // Affine part is enough for title scale/translate.
-            rel = CGPoint(x: rel.x * t.m11 + rel.y * t.m21 + t.m41,
-                          y: rel.x * t.m12 + rel.y * t.m22 + t.m42)
-            point = CGPoint(x: pres.position.x + rel.x,
-                            y: pres.position.y + rel.y)
-            current = v.superview
-        }
-        guard current === stop else { return nil }
-        return (point, opacity, presFrame)
-    }
-
-    /// Synchronous capsule sync (1.0.8), CADisplayLink-driven.
+    /// Synchronous capsule sync (1.0.9), CADisplayLink-driven.
     ///
-    /// Every computed anchor failed on device: label model
-    /// frame (1.0.3, pinned), bar height (1.0.5, dove behind
-    /// buttons), bar+labelAlpha (1.0.6, faded in place),
-    /// container mount (1.0.7, still faded in place — the
-    /// container itself does not travel, the label moves by
-    /// transform inside it). 1.0.8 reads the label's
-    /// presentation layer each frame: capsule centerY =
-    /// label visual centerY, capsule alpha = presentation
-    /// opacity product. At rest that center is the label's
-    /// actual visual center, so the capsule sits exactly on
-    /// the "App" row, above the search bar (Jonny, 1.0.8:
-    /// "尺寸的位置，跟App也不齐，应该在搜索栏的上面").
+    /// Anchor: the stacked search bar, a real view that
+    /// travels up as the large title collapses and then
+    /// hides. Capsule centerY = searchBarTop - searchTopOffset
+    /// every frame, so it is pushed up exactly as much as the
+    /// search bar moves — the same motion that pushes "App"
+    /// into the top bar. searchTopOffset is calibrated at
+    /// rest from the selected large-title label
+    /// (searchTop - labelCenterY) so at rest the capsule
+    /// center equals the "App" glyph center (<=2pt, logged),
+    /// on the title row above the search bar.
     ///
-    /// If presentation values prove static deep into a
-    /// scroll (logged as proof), latch to the 1.0.5 offset
-    /// path: full 1:1 travel + second-half fade — rather
-    /// travel too far than fade in place.
+    /// Fade is positional and unconditional: alpha reaches 0
+    /// when centerY reaches the top button row
+    /// (safeTop + 22), fading over the last 20pt, and a hard
+    /// guard hides it once scrolled >= 60pt. Collapsed state
+    /// can never leave the capsule visible over the grid
+    /// (1.0.8 screenshot: capsule sitting on WallGo's icon).
+    ///
+    /// Fallback if no usable search bar: nav-bar height
+    /// shrink (1.0.5) with the same positional fade.
     private func syncCapsule() {
         guard let capsule, let navView = hostView,
               let appList = appListVC,
@@ -429,64 +381,58 @@ final class LCSetGoCapsuleController: NSObject {
         topCenterY = safeTop + 22
         let atRest = abs(topDistance) < 4
         let label = largeTitleLabel(in: navBar)
-        let modelFrame = label.map { $0.convert($0.bounds, to: navView) }
+        let labelFrame = label.map { $0.convert($0.bounds, to: navView) }
+        let bar = searchBar(in: navBar)
+        let searchFrame = bar.map { $0.convert($0.bounds, to: navView) }
+        let searchUsable = searchFrame.map {
+            $0.height >= 10 && $0.width >= 50 && $0.minY > safeTop
+        } ?? false
 
-        // Rest baseline from the label's actual visual center.
-        var visual: (center: CGPoint, opacity: CGFloat, presFrame: CGRect)?
-        if let label {
-            visual = presentationVisualCenter(of: label, stopAt: navView)
-        }
-        if atRest, let visual {
-            restVisualCenterY = visual.center.y
-            baseCenterY = visual.center.y
+        // Rest calibration: exact alignment with "App".
+        if atRest {
+            if searchUsable, let searchFrame {
+                if let labelFrame,
+                   labelFrame.midY > safeTop + 44,
+                   labelFrame.midY < searchFrame.minY {
+                    let calibrated = searchFrame.minY - labelFrame.midY
+                    if calibrated >= 18, calibrated <= 32 {
+                        searchTopOffset = calibrated
+                    }
+                }
+                baseCenterY = searchFrame.minY - searchTopOffset
+            } else if let labelFrame {
+                baseCenterY = labelFrame.midY
+            } else {
+                baseCenterY = safeTop + 44 + 34
+            }
             baseSampled = true
-        } else if atRest, let modelFrame {
-            restVisualCenterY = modelFrame.midY
-            baseCenterY = modelFrame.midY
-            baseSampled = true
+            expandedBarHeight = navBar.frame.height
         } else if !baseSampled {
-            baseCenterY = safeTop + 44 + 26
+            baseCenterY = safeTop + 44 + 34
             baseSampled = true
-        }
-
-        // Static-presentation proof: scrolled well into the
-        // collapse yet visual center and opacity never moved.
-        if !presentationLatchedStatic, topDistance > 40,
-           let visual, let rest = restVisualCenterY,
-           abs(visual.center.y - rest) < 1, visual.opacity > 0.98 {
-            presentationLatchedStatic = true
-            followMode = "offset"
-            lcSetGoLog("capsule presentation STATIC proof: "
-                + "topDistance=\(Int(topDistance)) "
-                + "restCenterY=\(Int(rest)) "
-                + "presCenterY=\(Int(visual.center.y)) "
-                + "presOpacity=\(String(format: "%.2f", visual.opacity)) "
-                + "labelModelFrame=\(modelFrame.map { "\($0)" } ?? "none") "
-                + "labelPresFrame=\(visual.presFrame) -> latch offset")
-        }
-        if visual == nil, label != nil, !presentationLatchedStatic,
-           topDistance > 40 {
-            presentationLatchedStatic = true
-            followMode = "offset"
-            lcSetGoLog("capsule presentation NIL proof: "
-                + "topDistance=\(Int(topDistance)) -> latch offset")
+            expandedBarHeight = navBar.frame.height
         }
 
         let targetY: CGFloat
-        let alpha: CGFloat
-        if followMode == "presentation", let visual {
-            targetY = visual.center.y
-            alpha = min(max(visual.opacity, 0), 1)
+        if searchUsable, let searchFrame {
+            followMode = "search"
+            targetY = searchFrame.minY - searchTopOffset
+        } else if topDistance >= 40 {
+            // Search bar already gone mid-collapse: stay hidden
+            // rather than guess a position over the grid.
+            followMode = "search"
+            targetY = topCenterY - 20
         } else {
-            // Offset fallback (1.0.5 position, full travel):
-            // capsule pushed up 1:1 with scroll distance,
-            // fade over the second half of the travel.
-            if followMode == "presentation" { followMode = "offset" }
-            let travel = max(baseCenterY - topCenterY, 1)
-            let pushed = min(max(topDistance, 0), travel)
-            targetY = baseCenterY - pushed
-            alpha = min(max(1 - (pushed / travel - 0.5) * 2, 0), 1)
+            followMode = "bar"
+            let collapse = max(expandedBarHeight - navBar.frame.height, 0)
+            targetY = baseCenterY - collapse
         }
+
+        // Positional fade: full alpha until 20pt above the top
+        // button row, zero at the row; hard scroll guard.
+        var alpha = min(max((targetY - topCenterY) / 20, 0), 1)
+        if topDistance >= 60 { alpha = 0 }
+        if atRest { alpha = 1 }
 
         centerYConstraint?.constant = baseCenterY
         capsule.transform = CGAffineTransform(
@@ -495,10 +441,6 @@ final class LCSetGoCapsuleController: NSObject {
         capsule.isHidden = alpha <= 0.01
         capsule.isUserInteractionEnabled = alpha > 0.5
 
-        // Throttled对照 log: model vs presentation side by
-        // side; at rest it also proves capsule/label alignment
-        // (capsule frame vs label frame, same centerY, row
-        // above the search bar).
         if topDistance > 10 { loggedRestAlignment = false }
         let now = Date().timeIntervalSince1970
         if now - lastSyncLogTime >= 0.4,
@@ -512,16 +454,19 @@ final class LCSetGoCapsuleController: NSObject {
             let capsuleFrame = CGRect(
                 x: navView.bounds.width - 16 - 36,
                 y: targetY - 18, width: 36, height: 36)
+            let alignDiff = labelFrame.map {
+                String(format: "%.1f", targetY - $0.midY)
+            } ?? "nil"
             lcSetGoLog("capsule sync mode=\(followMode) "
-                + "containerClass=\(largeTitleContainer.map { NSStringFromClass(type(of: $0)) } ?? "none") "
-                + "labelModelFrame=\(modelFrame.map { "\($0)" } ?? "none") "
-                + "labelPresFrame=\(visual.map { "\($0.presFrame)" } ?? "nil") "
-                + "presCenterY=\(visual.map { "\(Int($0.center.y))" } ?? "nil") "
-                + "presOpacity=\(visual.map { String(format: "%.2f", $0.opacity) } ?? "nil") "
+                + "labelFont=\(label.map { "\(Int($0.font.pointSize))" } ?? "nil") "
+                + "labelFrame=\(labelFrame.map { "\($0)" } ?? "none") "
+                + "searchFrame=\(searchFrame.map { "\($0)" } ?? "none") "
+                + "searchTopOffset=\(String(format: "%.1f", searchTopOffset)) "
                 + "capsuleFrame=\(capsuleFrame) capsuleCenterY=\(Int(targetY)) "
+                + "alignDiff=\(alignDiff) "
                 + "capsuleAlpha=\(String(format: "%.2f", alpha)) "
-                + "searchFrame=\(searchBarFrame(in: navBar, navView: navView)) "
-                + "topDistance=\(Int(topDistance)) baseCenterY=\(Int(baseCenterY))")
+                + "topDistance=\(Int(topDistance)) baseCenterY=\(Int(baseCenterY)) "
+                + "topCenterY=\(Int(topCenterY))")
         }
     }
 
@@ -620,10 +565,10 @@ final class LCSetGoPanelViewController: UIViewController {
         versionDetail.textColor = .secondaryLabel
         versionDetail.numberOfLines = 0
 
-        // Diagnostic (1.0.8): which follow path is live, so a
-        // screenshot tells us container/presentation/offset.
+        // Diagnostic (1.0.9): follow path + selected large-title
+        // label font size, so a screenshot proves the anchor.
         let modeLabel = UILabel()
-        modeLabel.text = "跟随模式：\(LCSetGoCapsuleController.shared.followMode)"
+        modeLabel.text = LCSetGoCapsuleController.shared.diagnosticText
         modeLabel.font = .systemFont(ofSize: 12)
         modeLabel.textColor = .tertiaryLabel
 
