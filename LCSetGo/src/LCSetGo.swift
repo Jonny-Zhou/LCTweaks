@@ -1,3 +1,15 @@
+// LCSetGo 1.14.1 — update-check cache busting
+// (Jonny: 面板 1.13.0、服务器 1.14.0 仍报已最新):
+// every check/download request now carries a
+// millisecond timestamp query + Cache-Control /
+// Pragma no-cache on both the API-first route and
+// the raw fallback, over an ephemeral session with
+// no local cache, so neither the raw CDN's 5-minute
+// cache nor a local/proxy cache can hand back the
+// previous version.json or dylib. Panel fourth
+// card retitled 窗口控制按钮 / （单窗口） two lines
+// (Jonny).
+//
 // LCSetGo 1.14.0 — yellow/green like ZC (Jonny:
 // 改成一样): red close, yellow minimize, green
 // maximize/restore. Upstream proof: the window
@@ -232,7 +244,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.14.0"
+    static let version = "1.14.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2629,7 +2641,7 @@ final class LCSetGoPanelViewController: UIViewController {
             makeCard(title: "隐藏快捷栏", control: quickDockSwitch))
         let gridRow2 = makeRow(
             makeCard(title: "窗口控制按钮", control: controlsSwitch),
-            makeCard(title: "窗口控制按钮（非多任务）",
+            makeCard(title: "窗口控制按钮\n（单窗口）",
                      control: globalButtons))
 
         let stack = UIStackView(arrangedSubviews: [
@@ -2649,39 +2661,61 @@ final class LCSetGoPanelViewController: UIViewController {
 
     // MARK: Update check / install (SourceBox plugin route)
 
-    /// GitHub raw serves a 5-minute CDN cache that ignores
-    /// query strings, so the 1.0.2 timestamp bust did nothing
-    /// and a fresh publish stayed invisible for minutes
-    /// (Jonny, 1.0.3). 1.0.4: fetch through the GitHub API
-    /// contents endpoint (no CDN cache) first, raw as fallback.
-    private static func apiRequest(_ url: URL) -> URLRequest {
-        var request = URLRequest(url: url)
+    /// 1.14.1 (Jonny: 面板 1.13.0、服务器 1.14.0
+    /// 仍报已最新): every update request — API first,
+    /// raw fallback, version.json and dylib alike —
+    /// carries a millisecond timestamp query plus
+    /// Cache-Control / Pragma no-cache, over an
+    /// ephemeral session with no local cache. Neither
+    /// the raw CDN's 5-minute cache nor a local or
+    /// proxy cache can hand back the previous build.
+    private static let updateSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    private static func bustCache(_ url: URL) -> URL {
+        var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        var items = components?.queryItems ?? []
+        items.append(URLQueryItem(
+            name: "t",
+            value: String(Int(Date().timeIntervalSince1970 * 1000))))
+        components?.queryItems = items
+        return components?.url ?? url
+    }
+
+    private static func noCacheRequest(
+        _ url: URL, timeout: TimeInterval
+    ) -> URLRequest {
+        var request = URLRequest(url: bustCache(url))
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/vnd.github.raw+json",
-                         forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         request.setValue("LCSetGo/\(LCSetGoInfo.version)",
                          forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeout
+        return request
+    }
+
+    private static func apiRequest(_ url: URL) -> URLRequest {
+        var request = noCacheRequest(url, timeout: 20)
+        request.setValue("application/vnd.github.raw+json",
+                         forHTTPHeaderField: "Accept")
         return request
     }
 
     private static func freshRequest(_ url: URL) -> URLRequest {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(
-            name: "t", value: String(Int(Date().timeIntervalSince1970)))]
-        var request = URLRequest(url: components?.url ?? url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("LCSetGo/\(LCSetGoInfo.version)",
-                         forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 30
-        return request
+        noCacheRequest(url, timeout: 30)
     }
 
     /// API first, raw fallback. Returns data + which route
     /// served it ("api" / "raw") for the log.
     static func fetch(api: URL, raw: URL) async throws -> (Data, String) {
         do {
-            let (data, response) = try await URLSession.shared.data(
+            let (data, response) = try await Self.updateSession.data(
                 for: apiRequest(api))
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             guard status == 200, !data.isEmpty else {
@@ -2692,7 +2726,7 @@ final class LCSetGoPanelViewController: UIViewController {
             return (data, "api")
         } catch {
             lcSetGoLog("api fetch failed (\(error.localizedDescription)), fallback raw")
-            let (data, response) = try await URLSession.shared.data(
+            let (data, response) = try await Self.updateSession.data(
                 for: freshRequest(raw))
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             guard status == 200, !data.isEmpty else {
@@ -2761,7 +2795,7 @@ final class LCSetGoPanelViewController: UIViewController {
             } catch {
                 lcSetGoLog("global copy toggle failed: \(error.localizedDescription)")
                 let alert = UIAlertController(
-                    title: "窗口控制按钮（非多任务）",
+                    title: "窗口控制按钮（单窗口）",
                     message: error.localizedDescription,
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "好", style: .default))
@@ -2847,7 +2881,7 @@ final class LCSetGoPanelViewController: UIViewController {
                 }
                 if !looksLikeTarget(data), route == "raw" {
                     lcSetGoLog("download via raw looks stale (no \(target)), retry api")
-                    let (retry, retryResponse) = try await URLSession.shared.data(
+                    let (retry, retryResponse) = try await Self.updateSession.data(
                         for: Self.apiRequest(LCSetGoInfo.apiDylibURL))
                     let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? -1
                     if retryStatus == 200 { data = retry; route = "api-retry" }
