@@ -1,3 +1,9 @@
+// LCSetGo 1.12.1 — scroll hide/show removed
+// (Jonny: 齿轮进左上胶囊后用不到了). The old
+// top-right capsule is only the fail-closed
+// fallback now and stays put on the App page;
+// no scroll observation, no alpha fading.
+//
 // LCSetGo 1.12.0 — gear moves into the top-left
 // capsule, replacing 「？」 (Jonny). Upstream proof:
 // the capsule is not a SwiftUI toolbar —
@@ -158,9 +164,10 @@
 // 1.6.0 crash loop.
 //
 // Scope (Jonny, step by step, nothing extra):
-//   1. A settings capsule at the top-right of LC's
-//      App page only; scrolling the grid hides it,
-//      back to top shows it again.
+//   1. A settings gear in the top-left capsule of
+//      LC's App page (1.12.0), replacing 「？」; the
+//      old top-right capsule is fail-closed
+//      fallback only.
 //   2. Tapping it opens a panel: version, one update
 //      button right of the version (all states on the
 //      button, notes in the restart alert), online
@@ -179,15 +186,15 @@
 //      own switch, host's own hideDock/showDock
 //      driven from add/remove hooks.
 //
-// Safety (DockGo lessons): the capsule stays a plain subview
-// driven by KVO, never hooked. The one hook (1.1.0) replaces
+// Safety (DockGo lessons): the capsule stays a plain subview,
+// never hooked. The one hook (1.1.0) replaces
 // a single host method whose body is copied verbatim from
 // upstream; class/method/property lookups are all runtime
 // checked and fail closed to the original implementation.
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.12.0"
+    static let version = "1.12.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -541,39 +548,10 @@ final class LCSetGoCapsuleController: NSObject {
 
     private var capsule: UIView?
     private weak var hostView: UIView?
-    private var centerYConstraint: NSLayoutConstraint?
-    private var scrollObservation: NSKeyValueObservation?
-    private weak var observedScrollView: UIScrollView?
-    /// 1.0.10: ONE input only — topDistance, the grid's
-    /// scroll distance from rest. Jonny's device log proved
-    /// every other anchor bogus: the nav bar contains NO
-    /// large-title label at all (only the 17pt small title
-    /// and the search label), and searchFrame jumps between
-    /// (y=165,h=45) and (y=113,h=0), flipping modes and
-    /// teleporting the capsule between centerY 142/137/61
-    /// with alpha 1/0. topDistance is the one continuous
-    /// quantity in the log: 0 at rest, 55-60 fully collapsed,
-    /// negative on rubber-band pull-down.
-    ///
-    /// 1.0.14 simplified (Jonny: "你改成只要向上滑动就隐藏
-    /// 吧"): no more simulating being pushed by the search
-    /// bar. The capsule never moves — centerY stays 138 —
-    /// it just fades out as soon as the grid scrolls up and
-    /// fades back in on return to top.
-    ///
-    ///   centerY = 138
-    ///   alpha   = 1 - clamp((topDistance - 8) / 24, 0, 1)
-    ///
-    /// 138 is the measured "App" glyph center at rest
-    /// (Jonny confirmed rest position in 1.0.12). Fully
-    /// hidden and untappable past topDistance 32.
+    /// Fallback capsule centerY: measured "App" glyph
+    /// center at rest (Jonny confirmed in 1.0.12).
     private static let baseCenterY: CGFloat = 138
-    private var topDistance: CGFloat = 0
-    private var displayLink: CADisplayLink?
     private weak var appListVC: UIViewController?
-    private var lastSyncLogTime: TimeInterval = 0
-    private var lastLoggedCenterY: CGFloat = -999
-    private var lastLoggedAlpha: CGFloat = -999
     private var timer: Timer?
     private var started = false
     // 1.11.0 auto update check (Jonny): throttled to
@@ -657,16 +635,6 @@ final class LCSetGoCapsuleController: NSObject {
         }
         for root in roots {
             if let found = search(root) { return found }
-        }
-        return nil
-    }
-
-    private func findScrollView(in view: UIView) -> UIScrollView? {
-        for sub in view.subviews {
-            if let collection = sub as? UICollectionView { return collection }
-        }
-        for sub in view.subviews {
-            if let found = findScrollView(in: sub) { return found }
         }
         return nil
     }
@@ -820,28 +788,15 @@ final class LCSetGoCapsuleController: NSObject {
               appList.isViewLoaded, appList.view.window != nil,
               let navView = appList.navigationController?.view else {
             capsule?.isHidden = true
-            displayLink?.isPaused = true
             return
         }
-        if displayLink == nil {
-            let link = CADisplayLink(target: self,
-                                     selector: #selector(displayTick))
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        }
-        displayLink?.isPaused = false
         appListVC = appList
         // 1.12.0 tick backstop for toolbar rebuilds
         // the hooks don't cover (installing spinner).
         gearInBar = swapHelpForGear(in: appList, why: "tick")
-        // Capsule lives in the navigation view, driven
-        // per-frame from topDistance only (see syncCapsule).
+        // Fallback capsule lives in the navigation view.
         if hostView !== navView || capsule?.superview !== navView {
             attach(to: appList, navView: navView)
-        }
-        if let scroll = findScrollView(in: appList.view) {
-            topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-            if scroll !== observedScrollView { observe(scroll) }
         }
         syncCapsule()
         maybeAutoCheckUpdate()
@@ -896,14 +851,17 @@ final class LCSetGoCapsuleController: NSObject {
     /// presented); otherwise keep it pending for the
     /// next refresh tick.
     private func presentPendingUpdateIfNeeded() {
-        // Frontmost = old capsule visible, or (1.12.0)
-        // gear in bar and grid near the top.
-        let frontmost = (capsule.map {
+        // Frontmost = App tab selected, App page in a
+        // window, gear placed (in bar or fallback
+        // capsule visible), nothing else presented.
+        // (1.12.1: no scroll position involved.)
+        let frontmost = gearInBar || (capsule.map {
                 !$0.isHidden && $0.alpha > 0.5
             } ?? false)
-            || (gearInBar && topDistance < 32)
         guard let pending = pendingUpdate,
+              selectedTab() == "apps",
               let appList = appListVC,
+              appList.isViewLoaded, appList.view.window != nil,
               appList.presentedViewController == nil,
               frontmost
         else { return }
@@ -942,11 +900,9 @@ final class LCSetGoCapsuleController: NSObject {
         let capsule = makeCapsule()
         capsule.translatesAutoresizingMaskIntoConstraints = false
         navView.addSubview(capsule)
-        let centerY = capsule.centerYAnchor.constraint(
-            equalTo: navView.topAnchor, constant: Self.baseCenterY)
-        centerYConstraint = centerY
         NSLayoutConstraint.activate([
-            centerY,
+            capsule.centerYAnchor.constraint(
+                equalTo: navView.topAnchor, constant: Self.baseCenterY),
             capsule.trailingAnchor.constraint(
                 equalTo: navView.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             capsule.heightAnchor.constraint(equalToConstant: 36),
@@ -957,26 +913,12 @@ final class LCSetGoCapsuleController: NSObject {
         lcSetGoLog("capsule attached to navigation view")
     }
 
-    @objc private func displayTick() {
-        if let scroll = observedScrollView {
-            topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-        }
-        syncCapsule()
-    }
-
-    /// Synchronous capsule sync, CADisplayLink-driven.
-    /// Single input: topDistance. No modes, no label, no
-    /// search-bar or bar-height anchor — the device log
-    /// proved all of those jump or don't exist. 1.0.14:
-    /// capsule never moves, scroll up fades it out, back
-    /// to top fades it in:
-    ///   centerY = 138
-    ///   alpha   = 1 - clamp((topDistance - 8) / 24, 0, 1)
+    /// Fallback capsule visibility only: gear in the
+    /// top-left bar hides it; otherwise it stays
+    /// visible on the App page (1.12.1 removed the
+    /// scroll-up fade).
     private func syncCapsule() {
         guard let capsule, let navView = hostView else { return }
-        // 1.12.0: gear in the top-left capsule — the
-        // old top-right capsule stays hidden. It is
-        // only the fallback when the swap fails.
         if gearInBar {
             capsule.alpha = 0
             capsule.isHidden = true
@@ -986,24 +928,10 @@ final class LCSetGoCapsuleController: NSObject {
         if navView.subviews.last !== capsule {
             navView.bringSubviewToFront(capsule)
         }
-        let targetY = Self.baseCenterY
-        let alpha = 1 - min(max((topDistance - 8) / 24, 0), 1)
-        centerYConstraint?.constant = Self.baseCenterY
         capsule.transform = .identity
-        capsule.alpha = alpha
-        capsule.isHidden = alpha <= 0.01
-        capsule.isUserInteractionEnabled = alpha > 0.5
-        let now = Date().timeIntervalSince1970
-        if now - lastSyncLogTime >= 0.4,
-           abs(targetY - lastLoggedCenterY) >= 4
-            || abs(alpha - lastLoggedAlpha) >= 0.1 {
-            lastSyncLogTime = now
-            lastLoggedCenterY = targetY
-            lastLoggedAlpha = alpha
-            lcSetGoLog("capsule sync topDistance=\(Int(topDistance)) "
-                + "capsuleCenterY=\(Int(targetY)) "
-                + "capsuleAlpha=\(String(format: "%.2f", alpha))")
-        }
+        capsule.alpha = 1
+        capsule.isHidden = false
+        capsule.isUserInteractionEnabled = true
     }
 
     private func makeCapsule() -> UIView {
@@ -1041,25 +969,6 @@ final class LCSetGoCapsuleController: NSObject {
             button.trailingAnchor.constraint(equalTo: blur.contentView.trailingAnchor),
         ])
         return blur
-    }
-
-    // MARK: Scroll hide/show (KVO only, no host hooks)
-
-    private func observe(_ scroll: UIScrollView) {
-        scrollObservation?.invalidate()
-        observedScrollView = scroll
-        scrollObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
-            self?.scrollMoved(scrollView)
-        }
-        lcSetGoLog("observing App grid scroll insetTop=\(scroll.adjustedContentInset.top)")
-        scrollMoved(scroll)
-    }
-
-    private func scrollMoved(_ scroll: UIScrollView) {
-        topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-        // DisplayLink does the per-frame sync; this keeps
-        // topDistance fresh between frames.
-        syncCapsule()
     }
 
     private func openPanel(
