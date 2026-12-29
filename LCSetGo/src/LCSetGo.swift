@@ -1,4 +1,4 @@
-// LCSetGo 1.0.1 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.2 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,7 +16,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.1"
+    static let version = "1.0.2"
     static let buildDate = "2026-12-29"
     static let versionJSONURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
@@ -57,7 +57,13 @@ final class LCSetGoCapsuleController: NSObject {
     private var centerYConstraint: NSLayoutConstraint?
     private var scrollObservation: NSKeyValueObservation?
     private weak var observedScrollView: UIScrollView?
-    private var capsuleVisible = true
+    /// Capsule centerY on the large-title row (scroll distance 0)
+    /// and at the top button row (fully pushed up). Scroll moves
+    /// the capsule 1:1 between the two, like the large title
+    /// being pushed up by the search bar (1.0.2).
+    private var baseCenterY: CGFloat = 120
+    private var topCenterY: CGFloat = 70
+    private var topDistance: CGFloat = 0
     private var loggedFrame = ""
     private var timer: Timer?
     private var started = false
@@ -141,7 +147,6 @@ final class LCSetGoCapsuleController: NSObject {
             attach(to: appList, navView: navView)
         }
         positionCapsule(appList: appList, navView: navView)
-        if capsuleVisible { capsule?.isHidden = false }
         if let scroll = findScrollView(in: appList.view) {
             if scroll !== observedScrollView { observe(scroll) }
             else { scrollMoved(scroll) }
@@ -170,7 +175,7 @@ final class LCSetGoCapsuleController: NSObject {
         ])
         self.capsule = capsule
         hostView = navView
-        capsuleVisible = true
+        topDistance = 0
         lcSetGoLog("capsule attached to navigation view")
     }
 
@@ -195,30 +200,65 @@ final class LCSetGoCapsuleController: NSObject {
     }
 
     private func positionCapsule(appList: UIViewController, navView: UIView) {
-        guard let capsule, let centerYConstraint else { return }
+        guard let capsule else { return }
         navView.bringSubviewToFront(capsule)
-        let targetY: CGFloat
+        // Top button row center: safe area top + half the 44pt bar.
+        topCenterY = navView.safeAreaInsets.top + 22
         var source = "fallback"
-        if let navBar = appList.navigationController?.navigationBar,
+        if topDistance < 4,
+           let navBar = appList.navigationController?.navigationBar,
            let label = largeTitleLabel(in: navBar) {
-            // Align with the large title row itself.
-            targetY = label.convert(label.bounds, to: navView).midY
+            // Align with the large title row itself. Only sampled
+            // at the top: mid-scroll the label itself is moving,
+            // and the cached base row must stay put so the capsule
+            // can track the scroll 1:1 against it.
+            baseCenterY = label.convert(label.bounds, to: navView).midY
             source = "largeTitle '\(label.text ?? "")'"
-        } else {
-            // No label (collapsed / layout changed): estimate the
-            // large-title row from the safe area — small bar (44)
-            // plus half the large-title row (~26) below it. The
-            // capsule is hidden while collapsed anyway.
-            targetY = navView.safeAreaInsets.top + 44 + 26
+        } else if topDistance < 4 {
+            // No label (layout changed): estimate the large-title
+            // row from the safe area — small bar (44) plus half
+            // the large-title row (~26) below it.
+            baseCenterY = navView.safeAreaInsets.top + 44 + 26
         }
-        if abs(centerYConstraint.constant - targetY) > 0.5 {
-            centerYConstraint.constant = targetY
+        if baseCenterY < topCenterY + 20 {
+            baseCenterY = topCenterY + 52
         }
-        let frameDesc = "\(source) centerY=\(Int(targetY)) frame=\(capsule.frame)"
+        applyScrollLinkage()
+        let frameDesc = "\(source) baseCenterY=\(Int(baseCenterY)) topCenterY=\(Int(topCenterY)) frame=\(capsule.frame)"
         if frameDesc != loggedFrame {
             loggedFrame = frameDesc
             lcSetGoLog("capsule position \(frameDesc)")
         }
+    }
+
+    /// Continuous scroll linkage (1.0.2): the capsule rides up
+    /// 1:1 with the grid's scroll distance, exactly like the
+    /// large title being pushed up by the search bar, and rides
+    /// back down on the way back — rubber-band included, since
+    /// with few apps the offset change IS the gesture. No
+    /// threshold jump. Alpha fades over the last stretch before
+    /// the top button row so it slips away under the bar instead
+    /// of popping.
+    private func applyScrollLinkage() {
+        guard let capsule, let centerYConstraint else { return }
+        let travel = max(baseCenterY - topCenterY, 1)
+        let pushed = min(max(topDistance, 0), travel)
+        centerYConstraint.constant = baseCenterY - pushed
+        // Fade over the final 24pt of travel, fully gone 8pt
+        // past the top row.
+        let fadeStart = travel - 24
+        let fadeEnd = travel + 8
+        let alpha: CGFloat
+        if topDistance <= fadeStart {
+            alpha = 1
+        } else if topDistance >= fadeEnd {
+            alpha = 0
+        } else {
+            alpha = 1 - (topDistance - fadeStart) / (fadeEnd - fadeStart)
+        }
+        capsule.alpha = alpha
+        capsule.isHidden = alpha <= 0.01
+        capsule.isUserInteractionEnabled = alpha > 0.5
     }
 
     private func makeCapsule() -> UIView {
@@ -264,46 +304,9 @@ final class LCSetGoCapsuleController: NSObject {
         scrollMoved(scroll)
     }
 
-    // Hide/show synced with the large title collapsing, by
-    // absolute distance from the top — no direction deltas
-    // (1.0.0's delta accumulation was flaky). iOS collapses the
-    // large title over roughly the first 40-50pt of scroll;
-    // with few apps the grid only rubber-bands, so the hide
-    // threshold stays small: a light drag hides, release back
-    // to top shows. Hysteresis band prevents flicker.
-    private static let hideThreshold: CGFloat = 44
-    private static let showThreshold: CGFloat = 18
-
     private func scrollMoved(_ scroll: UIScrollView) {
-        let topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
-        if topDistance > Self.hideThreshold {
-            if capsuleVisible {
-                lcSetGoLog("capsule hide topDistance=\(Int(topDistance))")
-            }
-            setCapsuleVisible(false)
-        } else if topDistance < Self.showThreshold {
-            if !capsuleVisible {
-                lcSetGoLog("capsule show topDistance=\(Int(topDistance))")
-            }
-            setCapsuleVisible(true)
-        }
-    }
-
-    private func setCapsuleVisible(_ visible: Bool) {
-        guard visible != capsuleVisible, let capsule else {
-            capsuleVisible = visible
-            return
-        }
-        capsuleVisible = visible
-        capsule.isHidden = false
-        UIView.animate(withDuration: 0.25, delay: 0,
-                       options: [.beginFromCurrentState, .allowUserInteraction]) {
-            capsule.alpha = visible ? 1 : 0
-            capsule.transform = visible ? .identity
-                : CGAffineTransform(translationX: 0, y: -12)
-        } completion: { _ in
-            if !visible { capsule.isHidden = true }
-        }
+        topDistance = scroll.contentOffset.y + scroll.adjustedContentInset.top
+        applyScrollLinkage()
     }
 
     private func openPanel() {
@@ -339,10 +342,6 @@ final class LCSetGoPanelViewController: UIViewController {
                 self?.dismiss(animated: true)
             })
 
-        let versionTitle = UILabel()
-        versionTitle.text = "LCSetGo \(LCSetGoInfo.version)"
-        versionTitle.font = .systemFont(ofSize: 22, weight: .bold)
-
         let versionDetail = UILabel()
         versionDetail.text = "版本 \(LCSetGoInfo.version)（\(LCSetGoInfo.buildDate)）\nLiveContainer 设置插件"
         versionDetail.font = .systemFont(ofSize: 15)
@@ -375,7 +374,7 @@ final class LCSetGoPanelViewController: UIViewController {
                                for: .primaryActionTriggered)
 
         let stack = UIStackView(arrangedSubviews: [
-            versionTitle, versionDetail, statusLabel, notesLabel,
+            versionDetail, statusLabel, notesLabel,
             checkButton, updateButton,
         ])
         stack.axis = .vertical
@@ -394,11 +393,24 @@ final class LCSetGoPanelViewController: UIViewController {
 
     // MARK: Update check / install (SourceBox plugin route)
 
+    /// GitHub raw serves a 5-minute CDN cache; a fresh publish
+    /// was invisible to the update check (1.0.1). Bust it with a
+    /// timestamp query and a no-cache request policy.
+    private static func freshRequest(_ url: URL) -> URLRequest {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(
+            name: "t", value: String(Int(Date().timeIntervalSince1970)))]
+        var request = URLRequest(url: components?.url ?? url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        return request
+    }
+
     private func checkForUpdate() {
         setBusy(true, status: "正在检查更新…")
         Task { @MainActor in
             do {
-                let (data, response) = try await URLSession.shared.data(from: LCSetGoInfo.versionJSONURL)
+                let (data, response) = try await URLSession.shared.data(
+                    for: Self.freshRequest(LCSetGoInfo.versionJSONURL))
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 guard status == 200,
                       let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -434,7 +446,8 @@ final class LCSetGoPanelViewController: UIViewController {
         setBusy(true, status: "正在下载 LCSetGo \(target)…")
         Task { @MainActor in
             do {
-                let (data, response) = try await URLSession.shared.data(from: LCSetGoInfo.dylibURL)
+                let (data, response) = try await URLSession.shared.data(
+                    for: Self.freshRequest(LCSetGoInfo.dylibURL))
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 guard status == 200, data.count > 10_000 else {
                     throw NSError(domain: "LCSetGo", code: status,

@@ -1,10 +1,10 @@
 # LCSetGo（LiveContainer 设置插件）
 
-LC UIAddOn 插件。1.0.1 范围：LC App 界面右上角齿轮胶囊，
-上滑隐藏、回顶出现；点击打开面板，含版本信息、更新信息与在线更新。
+LC UIAddOn 插件。1.0.2 范围：LC App 界面右上角齿轮胶囊，
+随滚动被顶上去、回滚落回，与 App 大标题联动；点击打开面板，含版本信息、更新信息与在线更新。
 设置项后续版本一步一步加。
 
-- 版本：1.0.1（2026-12-29）
+- 版本：1.0.2（2026-12-29）
 - 产物：`LCSetGo.dylib`（arm64，iOS 16+）
 - 数据/日志：LC 容器 `Documents/LCSetGo/addon.log`
 - 更新通道：本目录 `version.json` + `LCSetGo.dylib` raw 直链
