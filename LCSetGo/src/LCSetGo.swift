@@ -1,3 +1,27 @@
+// LCSetGo 1.15.0 — minimize restore + gray dots
+// (Jonny): (1) Yellow-minimized virtual window
+// could not be restored from the App grid. Root
+// cause was ours: 1.10.2 suppressed addRunningApp
+// while 隐藏快捷栏 was on, but upstream restore
+// (bringMultitaskViewToFront -> findMultitaskView)
+// looks the window up in the dock manager's apps
+// list, NOT by scanning windows as 1.10.2 assumed
+// — suppressed app = empty list = tap finds
+// nothing. Now the add always reaches the host
+// (list intact, stock restore/minimize-all), and
+// only the dock's hosting view is suppressed:
+// found in the key window right after the host's
+// two-hop async show, animations removed, alpha
+// 0 + hidden instantly (not hideDock's 0.3s fade,
+// which was the visible flash), re-asserted on
+// the 0.7s tick. Switch off restores the view.
+// Identification failure fails closed: dock stays
+// visible, restore still works, log says why.
+// (2) Single-window (classic guest) and native
+// window yellow/green are gray + disabled (Jonny:
+// 单窗口没法最小化和切换窗口); red unchanged,
+// virtual windows keep full color.
+//
 // LCSetGo 1.14.1 — update-check cache busting
 // (Jonny: 面板 1.13.0、服务器 1.14.0 仍报已最新):
 // every check/download request now carries a
@@ -244,7 +268,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.14.1"
+    static let version = "1.15.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -552,7 +576,8 @@ final class LCSetGoGuestLights {
             capsule?.removeFromSuperview()
             let c = LCSetGoTrafficCapsule(
                 frame: CGRect(origin: .zero,
-                              size: LCSetGoTrafficLights.metrics.size))
+                              size: LCSetGoTrafficLights.metrics.size),
+                grayYellowGreen: true)
             c.isHidden = true
             c.alpha = 0
             c.onDot = { index in
@@ -868,6 +893,7 @@ final class LCSetGoCapsuleController: NSObject {
 
     private func refresh() {
         LCSetGoTrafficLights.tick()
+        LCSetGoQuickDock.tick()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
               appList.isViewLoaded, appList.view.window != nil,
@@ -1305,7 +1331,7 @@ enum LCSetGoDockCleanup {
     }
 }
 
-// MARK: - 隐藏LC快捷栏Dock (1.10.0)
+// MARK: - 隐藏快捷栏 (1.10.0)
 //
 // Reopened by Jonny after the 1.6.0 crash, on a
 // different route. Upstream facts (MultitaskDock-
@@ -1335,15 +1361,12 @@ enum LCSetGoDockCleanup {
 // its init force-unwraps the key window), mirror
 // the running-app UUID set from the same hooks
 // (host dedups adds and removeAlls removes, the
-// set mirrors that), and drive original hideDock /
-// showDock. Since 1.10.2, add while the switch is
-// on is suppressed outright (original never
-// called) so the host's two-hop async show never
-// starts and there is no flash to hide; suppressed
-// adds replay through the original when the switch
-// flips off. Hide re-assert after a suppressed add
-// stays as a belt for a dock already visible from
-// before the switch flipped on.
+// set mirrors that). 1.10.2 suppressed the add
+// itself to kill the show flash; 1.15.0 undoes
+// that — restore looks windows up in the host
+// apps list, so the add must land — and instead
+// suppresses only the dock hosting view, instantly
+// after the host's async show, no fade.
 //
 // Fail closed: class or any method missing -> no
 // hook at all, LC runs as stock. Switch off ->
@@ -1377,17 +1400,10 @@ enum LCSetGoQuickDock {
     }
     private static var runningUUIDs = Set<String>()
 
-    /// Adds suppressed while the switch is on
-    /// (1.10.2), replayed through the original add
-    /// when it flips off. View is weak: the guest
-    /// window owns it; a dead view replays as nil,
-    /// same as the native-window add path.
-    private struct SuppressedAdd {
-        let name: String
-        weak var view: UIView?
-    }
-    private static var suppressedAdds: [String: SuppressedAdd] = [:]
-    private static var suppressedOrder: [String] = []
+    /// The dock's hosting view, captured when found
+    /// in the key window (1.15.0). Weak: host owns it.
+    private static weak var dockView: UIView?
+    private static var dockViewLogged = false
     private static var originalAddIMP: IMP?
     private static var originalRemoveIMP: IMP?
     private static var originalShowIMP: IMP?
@@ -1428,44 +1444,27 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
             lcSetGoLog("quick dock add captured running=\(LCSetGoQuickDock.runningUUIDs.count) hide=\(LCSetGoQuickDock.hideEnabled)")
-            if LCSetGoQuickDock.hideEnabled {
-                // 1.10.2: never let the add reach the
-                // host, so its async append+showDock
-                // never runs and the dock cannot flash.
-                // Remember it for replay on switch-off.
-                let key = uuid as String
-                if LCSetGoQuickDock.suppressedAdds[key] == nil {
-                    LCSetGoQuickDock.suppressedOrder.append(key)
-                }
-                LCSetGoQuickDock.suppressedAdds[key] =
-                    SuppressedAdd(name: name as String, view: view)
-                lcSetGoLog("quick dock add suppressed uuid=\(key) suppressed=\(LCSetGoQuickDock.suppressedAdds.count)")
-                LCSetGoQuickDock.reassertHide(dock, why: "add")
-                return
-            }
-            LCSetGoQuickDock.suppressedAdds.removeValue(forKey: uuid as String)
-            LCSetGoQuickDock.suppressedOrder.removeAll { $0 == (uuid as String) }
+            // 1.15.0: the add ALWAYS reaches the host.
+            // Suppressing it (1.10.2) emptied the apps
+            // list that bringMultitaskViewToFront
+            // restores from, so a minimized window
+            // could not come back from the App grid.
+            // Only the dock view is suppressed, right
+            // after the host's async show lands.
             LCSetGoQuickDock.callOriginalAdd(dock, name: name, uuid: uuid, view: view)
+            if LCSetGoQuickDock.hideEnabled {
+                LCSetGoQuickDock.suppressDockViewSoon(why: "add")
+            }
         }
         method_setImplementation(addMethod, imp_implementationWithBlock(addBlock))
 
         let removeBlock: @convention(block) (NSObject, NSString) -> Void = { dock, uuid in
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.remove(uuid as String)
-            // A suppressed add never reached the host;
-            // drop it so switch-off does not replay a
-            // dead app. Original remove still runs:
-            // host removeAll on a missing UUID is a
-            // no-op, and apps added before the switch
-            // flipped on still need their real remove.
-            if LCSetGoQuickDock.suppressedAdds.removeValue(forKey: uuid as String) != nil {
-                LCSetGoQuickDock.suppressedOrder.removeAll { $0 == (uuid as String) }
-                lcSetGoLog("quick dock suppressed add dropped on remove uuid=\(uuid) suppressed=\(LCSetGoQuickDock.suppressedAdds.count)")
-            }
             LCSetGoQuickDock.callOriginalRemove(dock, uuid: uuid)
             if LCSetGoQuickDock.hideEnabled,
                !LCSetGoQuickDock.runningUUIDs.isEmpty {
-                LCSetGoQuickDock.reassertHide(dock, why: "remove")
+                LCSetGoQuickDock.suppressDockViewSoon(why: "remove")
             }
         }
         method_setImplementation(removeMethod, imp_implementationWithBlock(removeBlock))
@@ -1477,6 +1476,7 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             guard !LCSetGoQuickDock.hideEnabled else {
                 lcSetGoLog("quick dock showDock suppressed")
+                LCSetGoQuickDock.suppressDockViewSoon(why: "showDock")
                 return
             }
             LCSetGoQuickDock.callOriginalShow(dock)
@@ -1487,6 +1487,7 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             guard !LCSetGoQuickDock.hideEnabled else {
                 lcSetGoLog("quick dock showDockFromHidden suppressed")
+                LCSetGoQuickDock.suppressDockViewSoon(why: "showDockFromHidden")
                 return
             }
             LCSetGoQuickDock.callOriginalShowFromHidden(dock)
@@ -1498,6 +1499,7 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             guard !LCSetGoQuickDock.hideEnabled else {
                 lcSetGoLog("quick dock toggleDockVisibility suppressed")
+                LCSetGoQuickDock.suppressDockViewSoon(why: "toggleDockVisibility")
                 return
             }
             LCSetGoQuickDock.callOriginalToggleVisibility(dock)
@@ -1508,86 +1510,131 @@ enum LCSetGoQuickDock {
         lcSetGoLog("quick dock hook installed class=\(NSStringFromClass(cls)) hide=\(hideEnabled)")
     }
 
-    /// The host's show path is two main-queue hops
-    /// (append, then show); land after both, then
-    /// run the host's own hideDock. hideDock's
-    /// isVisible guard makes a redundant call a
-    /// no-op.
-    private static func reassertHide(_ dock: NSObject, why: String) {
+    /// Find the dock's hosting view: showDock adds
+    /// it directly to the key window, so it is a
+    /// direct subview next to the root VC's view,
+    /// narrow (dock width) and tall. Anything else
+    /// (alerts live in their own windows, guest
+    /// windows inside windowHostingView) does not
+    /// match. Fail closed: not found = dock stays
+    /// visible, restore unaffected, log once.
+    private static func findDockView() -> UIView? {
+        if let dockView, dockView.window != nil {
+            return dockView
+        }
+        guard let scene = UIApplication.shared.connectedScenes
+                .first(where: { $0 is UIWindowScene }) as? UIWindowScene,
+              let window = scene.windows.first(where: { $0.isKeyWindow })
+                ?? scene.windows.first else { return nil }
+        let rootView = window.rootViewController?.view
+        let candidates = window.subviews.filter { v in
+            v !== rootView
+                && v.frame.width >= 40 && v.frame.width <= 200
+                && v.frame.height >= 60
+                && !(v is LCSetGoTrafficCapsule)
+        }
+        // Prefer a hosting-controller view at an edge.
+        let found = candidates.first {
+            NSStringFromClass(type(of: $0)).contains("HostingController")
+        } ?? (candidates.count == 1 ? candidates.first : nil)
+        if let found {
+            dockView = found
+            if !dockViewLogged {
+                dockViewLogged = true
+                lcSetGoLog("quick dock view found class=\(NSStringFromClass(type(of: found))) frame=\(found.frame)")
+            }
+        } else if hideEnabled, !runningUUIDs.isEmpty, !dockViewLogged {
+            dockViewLogged = true
+            lcSetGoLog("quick dock view not found candidates=\(candidates.map { NSStringFromClass(type(of: $0)) + " \($0.frame)" })")
+        }
+        return found
+    }
+
+    /// Instant suppression, no fade: remove the
+    /// host's show animation and hide in the same
+    /// main-queue turn it lands, before it can
+    /// render a visible frame (hideDock's 0.3s
+    /// fade was the 1.10.1 flash).
+    private static func suppressDockViewNow(why: String) {
+        guard hideEnabled, let view = findDockView() else { return }
+        view.layer.removeAllAnimations()
+        view.alpha = 0
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+    }
+
+    /// Host show is two main-queue hops after add
+    /// (append, then showDock's own async). Land
+    /// after both, plus two short belts for the
+    /// animation window. Switch re-checked each
+    /// time so flipping off inside wins.
+    private static func suppressDockViewSoon(why: String) {
         DispatchQueue.main.async {
             DispatchQueue.main.async {
-                guard hideEnabled else { return }
-                lcSetGoLog("quick dock hide reassert why=\(why) running=\(runningUUIDs.count)")
-                callOriginalHide(dock)
+                suppressDockViewNow(why: why)
             }
         }
-        // Belt for the show/hide animation race (both
-        // animate alpha over 0.3s; hideDock's isVisible
-        // guard makes this a no-op once settled, and
-        // hideEnabled is re-checked so flipping the
-        // switch off inside the window wins).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak dock] in
-            guard let dock, hideEnabled, !runningUUIDs.isEmpty else { return }
-            lcSetGoLog("quick dock hide reassert delayed why=\(why) running=\(runningUUIDs.count)")
-            callOriginalHide(dock)
+        for delay in [0.05, 0.35] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                suppressDockViewNow(why: why)
+            }
+        }
+    }
+
+    /// 0.7s tick backstop (capsule controller):
+    /// keep the dock view suppressed while the
+    /// switch is on; if it flips off, never leave
+    /// our hidden flag behind (host only ever
+    /// fades alpha, hidden=true is ours).
+    static func tick() {
+        guard installed else { return }
+        if hideEnabled {
+            if !runningUUIDs.isEmpty {
+                suppressDockViewNow(why: "tick")
+            }
+        } else if let view = dockView, view.isHidden {
+            view.isHidden = false
+            view.isUserInteractionEnabled = true
+            if !runningUUIDs.isEmpty {
+                view.alpha = 1
+            }
+            lcSetGoLog("quick dock view restored by tick")
         }
     }
 
     /// Switch flipped in the panel: hide or restore
-    /// right away, plus one delayed re-assert to
-    /// cover a show/hide animation still in flight
-    /// (both originals guard on isVisible, so the
-    /// retry is a no-op when already settled).
+    /// the dock view right away. The host list is
+    /// never touched either way (1.15.0).
     static func switchFlipped() {
         guard installed, let dock = manager else {
             lcSetGoLog("quick dock switch=\(hideEnabled) manager not captured yet, applies on next app open")
             return
         }
-        guard !runningUUIDs.isEmpty else {
-            lcSetGoLog("quick dock switch=\(hideEnabled) no running apps, nothing to \(hideEnabled ? "hide" : "restore")")
-            return
-        }
         lcSetGoLog("quick dock switch=\(hideEnabled) running=\(runningUUIDs.count)")
         if hideEnabled {
-            callOriginalHide(dock)
+            suppressDockViewNow(why: "switchOn")
+            suppressDockViewSoon(why: "switchOn")
         } else {
-            // 1.10.2: replay adds suppressed while the
-            // switch was on, in arrival order, through
-            // the original add. Its async append only
-            // self-shows when the host list reaches
-            // exactly one app, so drive showDock after
-            // the appends land (double main.async) as
-            // well; showDock guards !isVisible.
-            let replay = suppressedOrder.compactMap { key -> (String, SuppressedAdd)? in
-                guard runningUUIDs.contains(key),
-                      let entry = suppressedAdds[key] else { return nil }
-                return (key, entry)
-            }
-            suppressedAdds.removeAll()
-            suppressedOrder.removeAll()
-            if !replay.isEmpty {
-                lcSetGoLog("quick dock replaying suppressed adds count=\(replay.count)")
-                for (key, entry) in replay {
-                    callOriginalAdd(dock, name: entry.name as NSString,
-                                    uuid: key as NSString, view: entry.view)
+            if let view = findDockView() {
+                view.layer.removeAllAnimations()
+                view.isHidden = false
+                view.isUserInteractionEnabled = true
+                if !runningUUIDs.isEmpty {
+                    view.alpha = 1
+                    view.transform = .identity
                 }
-                DispatchQueue.main.async { [weak dock] in
-                    DispatchQueue.main.async { [weak dock] in
-                        guard let dock, !hideEnabled,
-                              !runningUUIDs.isEmpty else { return }
-                        lcSetGoLog("quick dock show after replay running=\(runningUUIDs.count)")
-                        callOriginalShow(dock)
+            }
+            if !runningUUIDs.isEmpty {
+                callOriginalShow(dock)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak dock] in
+                    guard let dock, !hideEnabled,
+                          !runningUUIDs.isEmpty else { return }
+                    callOriginalShow(dock)
+                    if let view = findDockView() {
+                        view.isHidden = false
+                        view.alpha = 1
                     }
                 }
-            }
-            callOriginalShow(dock)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak dock] in
-            guard let dock, !runningUUIDs.isEmpty else { return }
-            if hideEnabled {
-                callOriginalHide(dock)
-            } else {
-                callOriginalShow(dock)
             }
         }
     }
@@ -1682,7 +1729,12 @@ final class LCSetGoTrafficCapsule: UIView {
     var onDot: ((Int) -> Void)?
     private var dots: [UIButton] = []
 
-    override init(frame: CGRect) {
+    /// 1.15.0 (Jonny): single-window (classic guest)
+    /// and native windows cannot minimize or switch
+    /// windows, so yellow/green are gray + disabled
+    /// there; red unchanged. Virtual windows keep
+    /// full color.
+    init(frame: CGRect, grayYellowGreen: Bool = false) {
         super.init(frame: frame)
         // zContainer verbatim: regular glass, NOT interactive
         // (1.8.1 — interactive glass carries a fill tint that
@@ -1707,11 +1759,15 @@ final class LCSetGoTrafficCapsule: UIView {
         blur.frame = bounds
         addSubview(blur)
 
-        // ZC's bright (open) colors, verbatim.
+        // ZC's bright (open) colors, verbatim; gray
+        // pair where minimize/maximize do not exist.
+        let gray = UIColor(white: 0.45, alpha: 1)
         let colors = [
             UIColor(red: 1.000, green: 0.045, blue: 0.096, alpha: 1),
-            UIColor(red: 1.000, green: 0.790, blue: 0.000, alpha: 1),
-            UIColor(red: 0.000, green: 0.794, blue: 0.281, alpha: 1),
+            grayYellowGreen ? gray
+                : UIColor(red: 1.000, green: 0.790, blue: 0.000, alpha: 1),
+            grayYellowGreen ? gray
+                : UIColor(red: 0.000, green: 0.794, blue: 0.281, alpha: 1),
         ]
         let labels = ["关闭", "最小化", "最大化"]
         for index in 0..<3 {
@@ -1720,6 +1776,10 @@ final class LCSetGoTrafficCapsule: UIView {
             dot.backgroundColor = colors[index]
             dot.layer.cornerCurve = .continuous
             dot.accessibilityLabel = labels[index]
+            if grayYellowGreen, index > 0 {
+                dot.isEnabled = false
+                dot.accessibilityLabel = labels[index] + "（不可用）"
+            }
             dot.addAction(UIAction { [weak self] _ in
                 self?.onDot?(index)
             }, for: .primaryActionTriggered)
@@ -2201,7 +2261,8 @@ enum LCSetGoTrafficLights {
         }
         state.capsule?.removeFromSuperview()
         let capsule = LCSetGoTrafficCapsule(
-            frame: CGRect(origin: .zero, size: metrics.size))
+            frame: CGRect(origin: .zero, size: metrics.size),
+            grayYellowGreen: isNativeWindow(vc))
         capsule.isHidden = true
         capsule.alpha = 0
         capsule.onDot = { [weak vc] index in
