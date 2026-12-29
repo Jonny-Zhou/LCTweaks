@@ -68,7 +68,7 @@
 //      (never found), SwiftUI resets tabBarMinimize
 //      Behavior every tick, and 9 apps do not fill the
 //      screen so scrolling never triggers anything.
-//      隐藏多任务 Dock now locates the Dock view by
+//      隐藏快捷栏 Dock now locates the Dock view by
 //      geometry (narrow strip direct window subview)
 //      and hides it outright on switch-on, own edge
 //      pan wakes it, collapsing re-hides. 折叠底部
@@ -587,7 +587,7 @@ enum LCSetGoWindowBar {
 }
 
 
-// MARK: - 隐藏多任务 Dock (1.2.0, fixed 1.6.0)
+// MARK: - 隐藏快捷栏 Dock (1.2.0, fixed 1.6.0)
 //
 // 1.5.0 device log proved the manager route dead:
 // "dock hide: manager class not found" — the host class
@@ -1687,7 +1687,7 @@ final class LCSetGoPanelViewController: UIViewController {
         // 1.2.0 second setting: 隐藏 Dock. Independent Set
         // key; host LCHideCollapsedDock semantics untouched.
         let hideDockLabel = UILabel()
-        hideDockLabel.text = "隐藏多任务 Dock"
+        hideDockLabel.text = "隐藏快捷栏 Dock"
         hideDockLabel.font = .systemFont(ofSize: 16)
         let hideDockSwitch = UISwitch()
         hideDockSwitch.isOn = LCSetGoDockHide.hideEnabled
@@ -1703,7 +1703,7 @@ final class LCSetGoPanelViewController: UIViewController {
         hideDockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let hideDockNote = UILabel()
-        hideDockNote.text = "开启后多任务 Dock 立即隐藏；从屏幕左/右边缘向内滑找回，点 ∨ 收起后再次隐藏"
+        hideDockNote.text = "开启后快捷栏 Dock 立即隐藏；从屏幕左/右边缘向内滑找回，点 ∨ 收起后再次隐藏"
         hideDockNote.font = .systemFont(ofSize: 12)
         hideDockNote.textColor = .tertiaryLabel
         hideDockNote.numberOfLines = 0
