@@ -1,3 +1,29 @@
+// LCSetGo 1.19.0 — 5-tap hidden toggle +
+// version-label flicker fix (Jonny device video:
+// 都改成5下吧，感觉3下隐私性不高；显示/隐藏时
+// 版本号刷新重影). Blank AND footer now need 5
+// taps both ways: our counter goes 3 -> 5 and the
+// stock footer recognizer (numberOfTapsRequired
+// = 3 upstream, the only tap recognizer on
+// LCAppGridLabel) is raised to 5 every tick, else
+// footer unlock would still fire at 3. Stock
+// unlockHiddenApps guards already-unlocked and
+// its recognizer was added before ours, so at
+// tap 5 unlocked it no-ops, then we re-hide.
+// Flicker root: host display() batch-updates /
+// reloads on show/hide; reused cells kept our
+// version label with the PREVIOUS app's text
+// until the next 0.7s tick (ghost overlap), and
+// the tick re-set text/frame/isHidden +
+// bringSubviewToFront unconditionally, redrawing
+// during the host animation. Fix: hook the
+// cell's own prepareForReuse to clear/hide our
+// label+dot, mutate only on change, dedupe
+// tagged subviews, disable layer actions while
+// decorating, and burst-decorate right after an
+// unlock-state flip so new cells get versions
+// immediately instead of up to 0.7s later.
+//
 // LCSetGo 1.18.3 — fix self-update download path
 // (Jonny device 1.18.1 updating to 1.18.2 failed:
 // addon.log api 403, github download stale).
@@ -387,7 +413,7 @@ import Combine
 import LocalAuthentication
 
 enum LCSetGoInfo {
-    static let version = "1.18.3"
+    static let version = "1.19.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -1033,7 +1059,7 @@ enum LCSetGoHiddenApps {
                 if success {
                     let ok = setUnlocked(true)
                     lcSetGoLog("hidden apps unlocked "
-                        + "(blank 3 taps) ok=\(ok)")
+                        + "(blank 5 taps) ok=\(ok)")
                 } else if let laError
                         = evaluationError as? LAError,
                         laError.code == .userCancel
@@ -1372,6 +1398,23 @@ final class LCSetGoCapsuleController: NSObject,
                   icon.bounds.width > 20
             else { continue }
             decorated += 1
+            installReuseClearHook(on: type(of: cell))
+            // 1.19.0: no implicit layer animation
+            // while the host batch-updates show/hide.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            // Dedupe: a reused cell must never carry
+            // two of our labels/dots (ghost overlap).
+            for tag in [Self.versionLabelTag,
+                        Self.runningDotTag] {
+                let tagged = content.subviews.filter {
+                    $0.tag == tag
+                }
+                for extra in tagged.dropFirst() {
+                    extra.removeFromSuperview()
+                }
+            }
 
             // Version under the name.
             let versionLabel: UILabel
@@ -1389,18 +1432,25 @@ final class LCSetGoCapsuleController: NSObject,
                 versionLabel.isUserInteractionEnabled = false
                 content.addSubview(versionLabel)
             }
-            versionLabel.frame = CGRect(
+            let versionFrame = CGRect(
                 x: 1, y: icon.frame.maxY + 21,
                 width: content.bounds.width - 2, height: 12)
-            if showVersion,
-               let version = versionForApp(named: name) {
-                versionLabel.text = version
-                versionLabel.isHidden = false
-                versioned += 1
-            } else {
-                versionLabel.text = nil
-                versionLabel.isHidden = true
+            if versionLabel.frame != versionFrame {
+                versionLabel.frame = versionFrame
             }
+            // Change-only mutation (1.19.0): setting
+            // the same text/visibility every tick
+            // redraws mid host-animation = flicker.
+            let wantedText = showVersion
+                ? versionForApp(named: name) : nil
+            if versionLabel.text != wantedText {
+                versionLabel.text = wantedText
+            }
+            let versionHidden = wantedText == nil
+            if versionLabel.isHidden != versionHidden {
+                versionLabel.isHidden = versionHidden
+            }
+            if !versionHidden { versioned += 1 }
 
             // Running dot, icon top-left.
             let dot: UIView
@@ -1420,13 +1470,19 @@ final class LCSetGoCapsuleController: NSObject,
             // 18pt (1.5x), center on the icon's
             // top-left rounded corner (min + 5),
             // tucked in instead of floating out.
-            dot.frame = CGRect(
+            let dotFrame = CGRect(
                 x: icon.frame.minX - 4, y: icon.frame.minY - 4,
                 width: 18, height: 18)
-            dot.isHidden = !showDot || !running.contains(name)
+            if dot.frame != dotFrame { dot.frame = dotFrame }
+            let dotHidden = !showDot || !running.contains(name)
+            if dot.isHidden != dotHidden {
+                dot.isHidden = dotHidden
+            }
             if !dot.isHidden { dotted += 1 }
-            content.bringSubviewToFront(versionLabel)
-            content.bringSubviewToFront(dot)
+            if content.subviews.last !== dot {
+                content.bringSubviewToFront(versionLabel)
+                content.bringSubviewToFront(dot)
+            }
         }
         let state = "cells=\(decorated) running=\(dotted) "
             + "versioned=\(versioned) dotSwitch=\(showDot) "
@@ -1437,11 +1493,96 @@ final class LCSetGoCapsuleController: NSObject,
             lcSetGoLog("app grid decor \(state)")
         }
         attachRelockTap(to: collection)
+        // 1.19.0: unlock-state flip (show/hide) ->
+        // burst-decorate so freshly inserted cells
+        // get versions now, not next tick.
+        if let unlocked = LCSetGoHiddenApps.isUnlocked,
+           unlocked != lastUnlockedForDecor {
+            let first = lastUnlockedForDecor == nil
+            lastUnlockedForDecor = unlocked
+            if !first { scheduleDecorBurst() }
+        }
     }
 
-    // MARK: Re-hide hidden apps (1.18.0, 3 taps 1.18.1)
+    private var lastUnlockedForDecor: Bool?
+    private var reuseHookInstalled = false
+
+    /// 1.19.0: reused cells must not show the
+    /// previous app's version/dot for up to a tick
+    /// (ghost text on show/hide). Hook the cell's
+    /// OWN prepareForReuse (upstream overrides it;
+    /// subclass-only, never the parent — 1.8.2
+    /// lesson), clear our tagged subviews after
+    /// the original runs. Fail-closed: any miss
+    /// leaves stock behavior.
+    private func installReuseClearHook(on cls: AnyClass) {
+        guard !reuseHookInstalled else { return }
+        reuseHookInstalled = true
+        let sel = #selector(
+            UICollectionViewCell.prepareForReuse)
+        guard let method = class_getInstanceMethod(
+            cls, sel) else {
+            lcSetGoLog("grid reuse hook skipped: "
+                + "prepareForReuse not found")
+            return
+        }
+        var count: UInt32 = 0
+        let methods = class_copyMethodList(cls, &count)
+        var own = false
+        if let methods {
+            for i in 0..<Int(count)
+            where method_getName(methods[i]) == sel {
+                own = true
+            }
+            free(methods)
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c)
+            (NSObject, Selector) -> Void
+        let versionTag = Self.versionLabelTag
+        let dotTag = Self.runningDotTag
+        let block: @convention(block) (NSObject) -> Void = { obj in
+            unsafeBitCast(original, to: Fn.self)(obj, sel)
+            guard let cell = obj as? UICollectionViewCell
+            else { return }
+            for sub in cell.contentView.subviews
+            where sub.tag == versionTag
+                || sub.tag == dotTag {
+                (sub as? UILabel)?.text = nil
+                sub.isHidden = true
+            }
+        }
+        let imp = imp_implementationWithBlock(block)
+        if own {
+            method_setImplementation(method, imp)
+            lcSetGoLog("grid reuse hook installed "
+                + "(own prepareForReuse)")
+        } else if class_addMethod(
+            cls, sel, imp,
+            method_getTypeEncoding(method)) {
+            lcSetGoLog("grid reuse hook added to subclass")
+        } else {
+            lcSetGoLog("grid reuse hook skipped (add failed)")
+        }
+    }
+
+    private func scheduleDecorBurst() {
+        for delay in [0.05, 0.2, 0.45] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay
+            ) { [weak self] in
+                guard let self, let appList = self.appListVC,
+                      appList.isViewLoaded,
+                      appList.view.window != nil
+                else { return }
+                self.decorateAppGrid(in: appList)
+            }
+        }
+    }
+
+    // MARK: Re-hide hidden apps (1.18.0, 5 taps 1.19.0)
     //
-    // Three taps on blank App-page area toggles:
+    // Five taps on blank App-page area toggles:
     // locked -> FaceID unlock (upstream
     // authenticateUser equivalent), unlocked ->
     // re-hide. Footer triple-tap while unlocked
@@ -1458,7 +1599,7 @@ final class LCSetGoCapsuleController: NSObject,
     // counter, so the stock unlock sequence never
     // counts toward re-hide; blank unlock taps
     // are consumed by the unlock itself (counter
-    // resets at 3, FaceID async), so showing can
+    // resets at 5, FaceID async), so showing can
     // never immediately re-hide.
 
     private func attachRelockTap(to collection: UICollectionView) {
@@ -1481,6 +1622,21 @@ final class LCSetGoCapsuleController: NSObject,
             ofKind: UICollectionView.elementKindSectionFooter)
         where NSStringFromClass(type(of: footer))
             .hasSuffix("LCAppGridLabel") {
+            // 1.19.0: raise the stock footer tap
+            // recognizer 3 -> 5 (Jonny: 3下隐私性
+            // 不高), else footer unlock fires at 3
+            // before our 5-count. It is the only
+            // stock tap recognizer on the label.
+            for recognizer in footer.gestureRecognizers ?? [] {
+                guard let stock = recognizer
+                        as? UITapGestureRecognizer,
+                      stock.name != "LCSetGoRelockTap",
+                      stock.numberOfTapsRequired == 3
+                else { continue }
+                stock.numberOfTapsRequired = 5
+                lcSetGoLog("hidden stock footer tap "
+                    + "raised 3 -> 5")
+            }
             let already = footer.gestureRecognizers?.contains {
                 $0.name == "LCSetGoRelockTap"
             } ?? false
@@ -1568,14 +1724,15 @@ final class LCSetGoCapsuleController: NSObject,
         relockTapCount += 1
         relockLastTapAt = now
         lcSetGoLog("hidden toggle tap "
-            + "\(relockTapCount)/3 "
+            + "\(relockTapCount)/5 "
             + "state=\(unlocked ? "unlocked" : "locked") "
             + "src=\(blank ? "blank" : "footer")")
-        guard relockTapCount >= 3 else { return }
+        guard relockTapCount >= 5 else { return }
         relockTapCount = 0
+        scheduleDecorBurst()
         if unlocked {
             if LCSetGoHiddenApps.relock() {
-                lcSetGoLog("hidden apps re-hidden (3 taps)")
+                lcSetGoLog("hidden apps re-hidden (5 taps)")
             } else {
                 lcSetGoLog("hidden relock failed: "
                     + "setter missing")
