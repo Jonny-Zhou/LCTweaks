@@ -1,3 +1,17 @@
+// LCSetGo 1.15.1 — panel cards compact + icons
+// (Jonny: 第四卡标题汇成一行、卡片都再调小点;
+// 标题前加图标，用 D 极简细线风的线框图标):
+// fourth card title back to one line
+// 窗口控制按钮（单窗口） (label shrinks to fit),
+// cards tightened — padding 14 -> 10, title-
+// control spacing 12 -> 8, title 16 -> 14pt,
+// grid/stack spacing 12 -> 10, corner 16 -> 14.
+// Each title gets a line-style SF Symbol before
+// it (D preview semantics, no filled tile):
+// 隐藏窗口栏 rectangle.topthird.inset.filled,
+// 隐藏快捷栏 sidebar.right, 窗口控制按钮
+// macwindow, 窗口控制按钮（单窗口） rectangle.
+//
 // LCSetGo 1.15.0 — minimize restore + gray dots
 // (Jonny): (1) Yellow-minimized virtual window
 // could not be restored from the App grid. Root
@@ -268,7 +282,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.15.0"
+    static let version = "1.15.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2608,38 +2622,68 @@ final class LCSetGoPanelViewController: UIViewController {
         // grid of rounded cards, name on top and the
         // control below; no note lines from now on.
         // Order: 隐藏窗口栏 / 隐藏快捷栏 /
-        // 窗口控制按钮 / 窗口控制按钮（非多任务）.
-        func makeCard(title: String, control: UIView) -> UIView {
+        // 窗口控制按钮 / 窗口控制按钮（单窗口）.
+        // 1.15.1 (Jonny): cards smaller — tighter
+        // padding/spacing, one-line titles, and a
+        // line-style SF Symbol before each title
+        // (D 极简细线风, no filled tile).
+        func makeCard(title: String, symbol: String,
+                      control: UIView) -> UIView {
             let card = UIView()
             card.backgroundColor = .secondarySystemGroupedBackground
-            card.layer.cornerRadius = 16
+            card.layer.cornerRadius = 14
             card.layer.cornerCurve = .continuous
             card.layer.borderWidth = 1
             card.layer.borderColor =
                 UIColor.separator.withAlphaComponent(0.5).cgColor
+            let icon = UIImageView(image: UIImage(
+                systemName: symbol,
+                withConfiguration: UIImage.SymbolConfiguration(
+                    pointSize: 15, weight: .regular)))
+            icon.tintColor = UIColor.label.withAlphaComponent(0.85)
+            icon.contentMode = .center
+            icon.setContentHuggingPriority(.required, for: .horizontal)
+            icon.setContentCompressionResistancePriority(
+                .required, for: .horizontal)
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 20),
+                icon.heightAnchor.constraint(equalToConstant: 18),
+            ])
             let label = UILabel()
             label.text = title
-            label.font = .systemFont(ofSize: 16)
-            label.numberOfLines = 2
+            label.font = .systemFont(ofSize: 14)
+            label.numberOfLines = 1
             label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.8
+            label.minimumScaleFactor = 0.7
+            label.setContentCompressionResistancePriority(
+                .defaultLow, for: .horizontal)
+            let titleRow = UIStackView(
+                arrangedSubviews: [icon, label])
+            titleRow.axis = .horizontal
+            titleRow.alignment = .center
+            titleRow.spacing = 5
             let inner = UIStackView(
-                arrangedSubviews: [label, control])
+                arrangedSubviews: [titleRow, control])
             inner.axis = .vertical
             inner.alignment = .leading
-            inner.spacing = 12
+            inner.spacing = 8
             inner.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(inner)
             NSLayoutConstraint.activate([
                 inner.topAnchor.constraint(
-                    equalTo: card.topAnchor, constant: 14),
+                    equalTo: card.topAnchor, constant: 10),
                 inner.leadingAnchor.constraint(
-                    equalTo: card.leadingAnchor, constant: 14),
+                    equalTo: card.leadingAnchor, constant: 10),
                 inner.trailingAnchor.constraint(
                     lessThanOrEqualTo: card.trailingAnchor,
-                    constant: -14),
+                    constant: -10),
                 inner.bottomAnchor.constraint(
-                    equalTo: card.bottomAnchor, constant: -14),
+                    equalTo: card.bottomAnchor, constant: -10),
+                // Cap the title row so the one-line
+                // label shrinks instead of overflowing
+                // the card (fourth card + icon).
+                titleRow.widthAnchor.constraint(
+                    lessThanOrEqualTo: inner.widthAnchor),
             ])
             return card
         }
@@ -2704,27 +2748,34 @@ final class LCSetGoPanelViewController: UIViewController {
             row.axis = .horizontal
             row.alignment = .fill
             row.distribution = .fillEqually
-            row.spacing = 12
+            row.spacing = 10
             return row
         }
         let gridRow1 = makeRow(
-            makeCard(title: "隐藏窗口栏", control: hideBarSwitch),
-            makeCard(title: "隐藏快捷栏", control: quickDockSwitch))
+            makeCard(title: "隐藏窗口栏",
+                     symbol: "rectangle.topthird.inset.filled",
+                     control: hideBarSwitch),
+            makeCard(title: "隐藏快捷栏",
+                     symbol: "sidebar.right",
+                     control: quickDockSwitch))
         let gridRow2 = makeRow(
-            makeCard(title: "窗口控制按钮", control: controlsSwitch),
-            makeCard(title: "窗口控制按钮\n（单窗口）",
+            makeCard(title: "窗口控制按钮",
+                     symbol: "macwindow",
+                     control: controlsSwitch),
+            makeCard(title: "窗口控制按钮（单窗口）",
+                     symbol: "rectangle",
                      control: globalButtons))
 
         let stack = UIStackView(arrangedSubviews: [
             versionRow, gridRow1, gridRow2,
         ])
         stack.axis = .vertical
-        stack.spacing = 12
-        stack.setCustomSpacing(24, after: versionRow)
+        stack.spacing = 10
+        stack.setCustomSpacing(16, after: versionRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
             stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
         ])
