@@ -1,3 +1,9 @@
+// LCSetGo 1.17.1 — 已安装/卸载 capsules same
+// size as a UISwitch (Jonny: 应该跟开关大小
+// 一样): each capsule pinned to the switch's
+// intrinsic 51x31, equal width/height, aligned
+// with the switches in the other cards.
+//
 // LCSetGo 1.17.0 — panel switches for the grid
 // decorations (Jonny: 在面板里，加上两个开关吧。
 // 多任务标识、软件版本): 多任务标识 controls the
@@ -320,7 +326,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.17.0"
+    static let version = "1.17.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -3018,6 +3024,19 @@ final class LCSetGoPanelViewController: UIViewController {
         globalButtons.axis = .horizontal
         globalButtons.alignment = .center
         globalButtons.spacing = 8
+        // 1.17.1 (Jonny): capsules same size as
+        // the switches (UISwitch intrinsic 51x31),
+        // equal width/height, aligned with the
+        // other cards' switches.
+        for button in [globalInstallButton,
+                       globalUninstallButton] {
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(
+                    equalToConstant: 51),
+                button.heightAnchor.constraint(
+                    equalToConstant: 31),
+            ])
+        }
 
         func makeRow(_ left: UIView, _ right: UIView) -> UIStackView {
             let row = UIStackView(arrangedSubviews: [left, right])
@@ -3163,7 +3182,7 @@ final class LCSetGoPanelViewController: UIViewController {
         config.cornerStyle = .capsule
         config.buttonSize = .small
         config.contentInsets = NSDirectionalEdgeInsets(
-            top: 6, leading: 14, bottom: 6, trailing: 14)
+            top: 6, leading: 4, bottom: 6, trailing: 4)
         config.baseBackgroundColor = color
         config.baseForegroundColor = .white
         return config
