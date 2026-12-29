@@ -1,4 +1,4 @@
-// LCSetGo 1.0.3 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.0.4 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -16,8 +16,19 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.0.3"
+    static let version = "1.0.4"
     static let buildDate = "2026-12-29"
+    // 1.0.4: update check/download go through the GitHub API
+    // contents endpoint first — raw.githubusercontent.com sits
+    // behind a 5-minute CDN cache that ignores query strings,
+    // so a fresh publish stayed invisible for minutes even
+    // with the 1.0.2 timestamp bust. The API has no such cache
+    // (unauthenticated limit 60/hr/IP is plenty for a manual
+    // check); raw remains as fallback if the API fails.
+    static let apiVersionJSONURL = URL(string:
+        "https://api.github.com/repos/Jonny-Zhou/LCTweaks/contents/LCSetGo/version.json")!
+    static let apiDylibURL = URL(string:
+        "https://api.github.com/repos/Jonny-Zhou/LCTweaks/contents/LCSetGo/LCSetGo.dylib")!
     static let versionJSONURL = URL(string:
         "https://raw.githubusercontent.com/Jonny-Zhou/LCTweaks/main/LCSetGo/version.json")!
     static let dylibURL = URL(string:
@@ -480,30 +491,72 @@ final class LCSetGoPanelViewController: UIViewController {
 
     // MARK: Update check / install (SourceBox plugin route)
 
-    /// GitHub raw serves a 5-minute CDN cache; a fresh publish
-    /// was invisible to the update check (1.0.1). Bust it with a
-    /// timestamp query and a no-cache request policy.
+    /// GitHub raw serves a 5-minute CDN cache that ignores
+    /// query strings, so the 1.0.2 timestamp bust did nothing
+    /// and a fresh publish stayed invisible for minutes
+    /// (Jonny, 1.0.3). 1.0.4: fetch through the GitHub API
+    /// contents endpoint (no CDN cache) first, raw as fallback.
+    private static func apiRequest(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github.raw+json",
+                         forHTTPHeaderField: "Accept")
+        request.setValue("LCSetGo/\(LCSetGoInfo.version)",
+                         forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 20
+        return request
+    }
+
     private static func freshRequest(_ url: URL) -> URLRequest {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(
             name: "t", value: String(Int(Date().timeIntervalSince1970)))]
         var request = URLRequest(url: components?.url ?? url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("LCSetGo/\(LCSetGoInfo.version)",
+                         forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
         return request
+    }
+
+    /// API first, raw fallback. Returns data + which route
+    /// served it ("api" / "raw") for the log.
+    private static func fetch(api: URL, raw: URL) async throws -> (Data, String) {
+        do {
+            let (data, response) = try await URLSession.shared.data(
+                for: apiRequest(api))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard status == 200, !data.isEmpty else {
+                throw NSError(domain: "LCSetGo", code: status,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                            "GitHub API 返回 \(status)"])
+            }
+            return (data, "api")
+        } catch {
+            lcSetGoLog("api fetch failed (\(error.localizedDescription)), fallback raw")
+            let (data, response) = try await URLSession.shared.data(
+                for: freshRequest(raw))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard status == 200, !data.isEmpty else {
+                throw NSError(domain: "LCSetGo", code: status,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                            "服务器返回 \(status)"])
+            }
+            return (data, "raw")
+        }
     }
 
     private func checkForUpdate() {
         setBusy(true, status: "正在检查更新…")
         Task { @MainActor in
             do {
-                let (data, response) = try await URLSession.shared.data(
-                    for: Self.freshRequest(LCSetGoInfo.versionJSONURL))
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                guard status == 200,
-                      let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let (data, route) = try await Self.fetch(
+                    api: LCSetGoInfo.apiVersionJSONURL,
+                    raw: LCSetGoInfo.versionJSONURL)
+                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let remote = object["version"] as? String else {
-                    throw NSError(domain: "LCSetGo", code: status,
-                                  userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(status)"])
+                    throw NSError(domain: "LCSetGo", code: -1,
+                                  userInfo: [NSLocalizedDescriptionKey: "更新信息解析失败"])
                 }
                 let notes = object["notes"] as? String ?? ""
                 latestVersion = remote
@@ -519,7 +572,7 @@ final class LCSetGoPanelViewController: UIViewController {
                 }
                 notesLabel.text = notes.isEmpty ? nil : "更新信息：\(notes)"
                 notesLabel.isHidden = notes.isEmpty
-                lcSetGoLog("update check remote=\(remote) current=\(LCSetGoInfo.version)")
+                lcSetGoLog("update check via=\(route) remote=\(remote) current=\(LCSetGoInfo.version)")
             } catch {
                 statusLabel.text = "检查更新失败：\(error.localizedDescription)"
                 lcSetGoLog("update check failed: \(error.localizedDescription)")
@@ -533,14 +586,30 @@ final class LCSetGoPanelViewController: UIViewController {
         setBusy(true, status: "正在下载 LCSetGo \(target)…")
         Task { @MainActor in
             do {
-                let (data, response) = try await URLSession.shared.data(
-                    for: Self.freshRequest(LCSetGoInfo.dylibURL))
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                guard status == 200, data.count > 10_000 else {
-                    throw NSError(domain: "LCSetGo", code: status,
-                                  userInfo: [NSLocalizedDescriptionKey:
-                                                "插件更新下载失败：服务器返回 \(status)，请重试"])
+                var (data, route) = try await Self.fetch(
+                    api: LCSetGoInfo.apiDylibURL,
+                    raw: LCSetGoInfo.dylibURL)
+                // Stale-package guard: the target version string
+                // is baked into the dylib; if the raw CDN handed
+                // back the previous build, retry through the API
+                // instead of installing the old version.
+                func looksLikeTarget(_ blob: Data) -> Bool {
+                    blob.count > 10_000
+                        && blob.range(of: Data(target.utf8)) != nil
                 }
+                if !looksLikeTarget(data), route == "raw" {
+                    lcSetGoLog("download via raw looks stale (no \(target)), retry api")
+                    let (retry, retryResponse) = try await URLSession.shared.data(
+                        for: Self.apiRequest(LCSetGoInfo.apiDylibURL))
+                    let retryStatus = (retryResponse as? HTTPURLResponse)?.statusCode ?? -1
+                    if retryStatus == 200 { data = retry; route = "api-retry" }
+                }
+                guard looksLikeTarget(data) else {
+                    throw NSError(domain: "LCSetGo", code: -4,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                                "插件更新下载失败：下载到的不是 \(target) 版，请稍后重试"])
+                }
+                lcSetGoLog("self-update download via=\(route) bytes=\(data.count)")
                 let fm = FileManager.default
                 let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 let addOns = docs.appending(path: "Tweaks", directoryHint: .isDirectory)
