@@ -1,4 +1,4 @@
-// LCSetGo 1.3.0 — LiveContainer UIAddOn plugin.
+// LCSetGo 1.4.0 — LiveContainer UIAddOn plugin.
 //
 // Scope (Jonny, step by step, nothing extra):
 //   1. A "设置" capsule at the top-right of LC's App page only.
@@ -28,6 +28,18 @@
 //      (LinkPass route, key lcTabBarMinimizeOnScroll).
 //      Set sets the same behavior on the host
 //      UITabBarController from the plugin.
+//   7. 1.4.0: "红绿灯" — zContainer's top-left window
+//      controls capsule, copied with its iPhone metrics
+//      (open 80x32 at 12,10, dots 18 pitch 24 inset 7,
+//      bright colors, glass). Shows when a guest window
+//      opens / comes front, hides after 5s, a tap on the
+//      clock's half of the status bar shows it again
+//      (ZC route: VirtualWindowsHostView
+//      handleStatusBarTapAction, leading half only, the
+//      other half still scrolls the guest to top).
+//      Red closes the guest window (host closeWindow);
+//      yellow/green are placeholders with no action yet
+//      (Jonny: 待定). Switch in the panel, default on.
 //
 // Safety (DockGo lessons): the capsule stays a plain subview
 // driven by KVO, never hooked. The one hook (1.1.0) replaces
@@ -37,7 +49,7 @@
 import UIKit
 
 enum LCSetGoInfo {
-    static let version = "1.3.0"
+    static let version = "1.4.0"
     static let buildDate = "2026-12-29"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -128,6 +140,7 @@ final class LCSetGoCapsuleController: NSObject {
         lcSetGoLog("capsule controller started")
         LCSetGoWindowBar.install()
         LCSetGoDockHide.install()
+        LCSetGoTrafficLights.install()
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabChanged),
             name: Notification.Name("LCUITabSelectionDidChangeNotification"), object: nil)
@@ -194,6 +207,7 @@ final class LCSetGoCapsuleController: NSObject {
     private func refresh() {
         LCSetGoDockHide.apply()
         LCSetGoDockFold.apply()
+        LCSetGoTrafficLights.tick()
         guard selectedTab() == "apps",
               let appList = findAppListViewController(),
               appList.isViewLoaded, appList.view.window != nil,
@@ -761,6 +775,448 @@ enum LCSetGoDockFold {
     }
 }
 
+// MARK: - 红绿灯 (1.4.0)
+//
+// zContainer's window-controls capsule over a guest
+// window's top-left corner, copied with ZC's own numbers
+// (MultitaskSupport/DecoratedAppSceneViewController.m):
+//   iPhone open metrics: origin 12,10, size 80x32,
+//     dots 18, pitch 24, inset 7 (pad: 10,10, 116x44,
+//     dots 26, pitch 35.5, inset 9.5)
+//   bright colors: red 1/.045/.096, yellow 1/.79/0,
+//     green 0/.794/.281; Liquid Glass capsule (iOS 26+,
+//     thin material below); touch slop 12, nearest dot
+//     wins a tap
+//   reveal: fade in 0.2, stay 5s, fade out 0.3; each
+//     reveal restarts the count (generation counter)
+//   placement over a window reaching the screen top:
+//     y = statusBarHeight - 2 + origin.y in screen
+//     coordinates (ZC's status-bar clearance), x =
+//     safe-area leading + origin.x
+//   status-bar tap: leading (clock) half reveals and
+//     consumes, other half passes through so the guest
+//     still scrolls to top (ZC VirtualWindowsHostView
+//     handleStatusBarTapAction + xPosition check)
+//
+// Set differences, all Jonny's calls: the capsule is
+// always in its open form (no closed mini-dot state —
+// "打开app，显示在左上角，5秒隐藏，点击左上角时间
+// 出现"), red closes the guest window via the host's
+// closeWindow, yellow/green are placeholders with no
+// action yet (待定 — tapping one only restarts the 5s
+// so red stays reachable). It shows whether or not
+// 隐藏窗口栏 is on; with the bar hidden it is the close
+// entry. Panel switch, default on.
+//
+// Guest windows are found the same way 隐藏窗口栏 finds
+// them (hosting view subviews' _viewDelegate + VC tree).
+// Reveal triggers: window first seen visible, hidden ->
+// visible, alpha 0 -> 1 (minimize restore), becoming
+// the frontmost visible window, plus a hook on the
+// host init so a fresh window reveals without waiting
+// for the 0.7s tick. Any host lookup failure fails
+// closed: no capsule, no hook, LC runs as stock.
+final class LCSetGoTrafficCapsule: UIView {
+    var onDot: ((Int) -> Void)?
+    private var dots: [UIButton] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            effect = glass
+        } else {
+            effect = UIBlurEffect(style: .systemThinMaterial)
+        }
+        let blur = UIVisualEffectView(effect: effect)
+        blur.isUserInteractionEnabled = false
+        blur.layer.cornerRadius = frame.height / 2
+        blur.layer.cornerCurve = .continuous
+        blur.clipsToBounds = true
+        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blur.frame = bounds
+        addSubview(blur)
+
+        // ZC's bright (open) colors, verbatim.
+        let colors = [
+            UIColor(red: 1.000, green: 0.045, blue: 0.096, alpha: 1),
+            UIColor(red: 1.000, green: 0.790, blue: 0.000, alpha: 1),
+            UIColor(red: 0.000, green: 0.794, blue: 0.281, alpha: 1),
+        ]
+        let labels = ["关闭", "黄色（待定）", "绿色（待定）"]
+        for index in 0..<3 {
+            let dot = UIButton(type: .custom)
+            dot.tag = index
+            dot.backgroundColor = colors[index]
+            dot.layer.cornerCurve = .continuous
+            dot.accessibilityLabel = labels[index]
+            dot.addAction(UIAction { [weak self] _ in
+                self?.onDot?(index)
+            }, for: .primaryActionTriggered)
+            addSubview(dot)
+            dots.append(dot)
+        }
+        accessibilityLabel = "红绿灯"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let m = LCSetGoTrafficLights.metrics
+        for dot in dots {
+            let x = m.inset + CGFloat(dot.tag) * m.pitch
+            dot.frame = CGRect(x: x, y: (bounds.height - m.dot) / 2,
+                               width: m.dot, height: m.dot)
+            dot.layer.cornerRadius = m.dot / 2
+        }
+    }
+
+    /// ZC: touches count a little past the edges, and a
+    /// tap goes to the nearest dot (they are small).
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -12, dy: -12).contains(point)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha >= 0.01, isUserInteractionEnabled,
+              self.point(inside: point, with: event) else {
+            return super.hitTest(point, with: event)
+        }
+        return dots.min {
+            hypot(point.x - $0.center.x, point.y - $0.center.y)
+                < hypot(point.x - $1.center.x, point.y - $1.center.y)
+        } ?? super.hitTest(point, with: event)
+    }
+}
+
+enum LCSetGoTrafficLights {
+    /// Set's own key, standard defaults, default ON
+    /// (Jonny: 加不加开关都无所谓 — added so it can be
+    /// turned off, on until he says otherwise).
+    static let defaultsKey = "LCSetGoTrafficLights"
+
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? true
+    }
+
+    /// ZC open metrics (phone / pad), copied verbatim.
+    struct Metrics {
+        let origin: CGPoint
+        let size: CGSize
+        let dot: CGFloat
+        let pitch: CGFloat
+        let inset: CGFloat
+    }
+    static var metrics: Metrics {
+        UIDevice.current.userInterfaceIdiom == .phone
+            ? Metrics(origin: CGPoint(x: 12, y: 10),
+                      size: CGSize(width: 80, height: 32),
+                      dot: 18, pitch: 24, inset: 7)
+            : Metrics(origin: CGPoint(x: 10, y: 10),
+                      size: CGSize(width: 116, height: 44),
+                      dot: 26, pitch: 35.5, inset: 9.5)
+    }
+
+    private final class WindowState {
+        weak var vc: UIViewController?
+        weak var capsule: LCSetGoTrafficCapsule?
+        var generation = 0
+        var wasVisible = false
+        var wasFrontmost = false
+    }
+    private static var states: [ObjectIdentifier: WindowState] = [:]
+    private static var installed = false
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        hookGuestInit()
+        hookStatusBarTap()
+        lcSetGoLog("traffic lights installed on=\(enabled)")
+    }
+
+    /// Fresh guest window: attach + reveal as soon as its
+    /// view is in the hierarchy, no tick wait.
+    private static func hookGuestInit() {
+        let sel = Selector(("initWindowName:bundleId:dataUUID:rootVC:"))
+        guard let cls = NSClassFromString("DecoratedAppSceneViewController"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("traffic lights: guest init hook skipped (not found)")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (NSObject, Selector, NSString,
+                                       NSString, NSString,
+                                       UIViewController) -> NSObject?
+        let block: @convention(block) (NSObject, NSString, NSString,
+                                       NSString, UIViewController)
+            -> NSObject? = { obj, name, bundle, uuid, root in
+            let result = unsafeBitCast(original, to: Fn.self)(
+                obj, sel, name, bundle, uuid, root)
+            if let vc = result as? UIViewController {
+                for delay in [0.1, 0.6] {
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + delay) {
+                        if vc.viewIfLoaded?.window != nil {
+                            reveal(vc, why: "open")
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    /// Tap on the clock's half of the status bar reveals
+    /// the frontmost guest's capsule and consumes the
+    /// tap; the other half (or switch off, or no visible
+    /// guest) goes to the original handler so the guest
+    /// still scrolls to top. ZC's exact route.
+    private static func hookStatusBarTap() {
+        let sel = Selector(("handleStatusBarTapAction:"))
+        guard let cls = NSClassFromString("VirtualWindowsHostView"),
+              let method = class_getInstanceMethod(cls, sel) else {
+            lcSetGoLog("traffic lights: status bar tap hook skipped (not found)")
+            return
+        }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (NSObject, Selector, UIAction) -> Bool
+        let block: @convention(block) (NSObject, UIAction) -> Bool = { obj, action in
+            if enabled, let front = frontmostGuest() {
+                // xPosition is private; without it, any tap
+                // reveals (ZC's fallback).
+                var leading = true
+                if action.responds(to: Selector(("xPosition"))),
+                   let x = action.value(forKey: "xPosition") as? NSNumber,
+                   let width = front.viewIfLoaded?.window?.bounds.width {
+                    leading = x.doubleValue < Double(width) / 2
+                }
+                if leading {
+                    reveal(front, why: "statusBarTap")
+                    return true
+                }
+            }
+            return unsafeBitCast(original, to: Fn.self)(obj, sel, action)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    /// All guest window VCs, hosting view first (its
+    /// subview order is the window stacking order).
+    private static func guestWindows() -> [UIViewController] {
+        var found: [UIViewController] = []
+        var seen = Set<ObjectIdentifier>()
+        func add(_ vc: UIViewController?) {
+            guard let vc, seen.insert(ObjectIdentifier(vc)).inserted,
+                  NSStringFromClass(type(of: vc))
+                    == "DecoratedAppSceneViewController" else { return }
+            found.append(vc)
+        }
+        if let managerClass = NSClassFromString("MultitaskDockManager") as? NSObject.Type,
+           managerClass.responds(to: Selector(("shared"))),
+           let manager = managerClass.perform(Selector(("shared")))?
+               .takeUnretainedValue() as? NSObject,
+           let hosting = manager.value(forKey: "windowHostingView") as? UIView {
+            for sub in hosting.subviews {
+                add(sub.perform(Selector(("_viewDelegate")))?
+                    .takeUnretainedValue() as? UIViewController)
+            }
+        }
+        func collect(_ vc: UIViewController) {
+            add(vc)
+            vc.children.forEach(collect)
+            if let presented = vc.presentedViewController {
+                collect(presented)
+            }
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if let root = window.rootViewController { collect(root) }
+            }
+        }
+        return found
+    }
+
+    private static func isVisible(_ vc: UIViewController) -> Bool {
+        guard let view = vc.viewIfLoaded, view.window != nil,
+              !view.isHidden, view.alpha > 0.05 else { return false }
+        return true
+    }
+
+    private static func frontmostGuest() -> UIViewController? {
+        guestWindows().last(where: isVisible)
+    }
+
+    /// 0.7s tick from the capsule controller: attach to
+    /// new windows, reveal on open / restore / becoming
+    /// frontmost, keep placement and stacking fresh,
+    /// drop state for windows that are gone.
+    static func tick() {
+        let windows = guestWindows()
+        let front = windows.last(where: isVisible)
+        var alive = Set<ObjectIdentifier>()
+        for vc in windows {
+            let id = ObjectIdentifier(vc)
+            alive.insert(id)
+            let visible = isVisible(vc)
+            let state = states[id] ?? {
+                let s = WindowState()
+                s.vc = vc
+                states[id] = s
+                return s
+            }()
+            guard enabled else {
+                state.capsule?.isHidden = true
+                state.wasVisible = visible
+                state.wasFrontmost = vc === front
+                continue
+            }
+            if visible {
+                let capsule = attachIfNeeded(vc, state: state)
+                place(capsule, in: vc)
+                vc.viewIfLoaded?.bringSubviewToFront(capsule)
+                if !state.wasVisible {
+                    reveal(vc, why: "visible")
+                } else if vc === front && !state.wasFrontmost {
+                    reveal(vc, why: "frontmost")
+                }
+            } else {
+                state.capsule?.isHidden = true
+            }
+            state.wasVisible = visible
+            state.wasFrontmost = vc === front
+        }
+        states = states.filter { alive.contains($0.key) && $0.value.vc != nil }
+    }
+
+    private static func attachIfNeeded(
+        _ vc: UIViewController, state: WindowState
+    ) -> LCSetGoTrafficCapsule {
+        if let capsule = state.capsule, capsule.superview === vc.viewIfLoaded {
+            return capsule
+        }
+        let capsule = LCSetGoTrafficCapsule(
+            frame: CGRect(origin: .zero, size: metrics.size))
+        capsule.isHidden = true
+        capsule.alpha = 0
+        capsule.onDot = { [weak vc] index in
+            guard let vc else { return }
+            dotTapped(index, in: vc)
+        }
+        vc.viewIfLoaded?.addSubview(capsule)
+        state.capsule = capsule
+        lcSetGoLog("traffic lights attached window=\(vc.title ?? "?")")
+        return capsule
+    }
+
+    /// ZC placement: over a window reaching the screen
+    /// top, screen y = statusBarHeight - 2 + origin.y,
+    /// x = safe-area leading + origin.x; a floating
+    /// window just gets origin inside itself. Converted
+    /// into the guest view's coordinates either way.
+    private static func place(_ capsule: LCSetGoTrafficCapsule,
+                              in vc: UIViewController) {
+        guard let view = vc.viewIfLoaded else { return }
+        let m = metrics
+        var frame = CGRect(origin: m.origin, size: m.size)
+        if let window = view.window {
+            let originInWindow = view.convert(CGPoint.zero, to: window)
+            let reachesTop = originInWindow.y < 1
+                || (vc.value(forKey: "isMaximized") as? NSNumber)?.boolValue == true
+            if reachesTop {
+                let statusHeight = window.windowScene?
+                    .statusBarManager?.statusBarFrame.height ?? 0
+                let screenY = max(statusHeight - 2, 0) + m.origin.y
+                frame.origin.y = max(m.origin.y, screenY - originInWindow.y)
+                let screenX = window.safeAreaInsets.left + m.origin.x
+                frame.origin.x = max(m.origin.x, screenX - originInWindow.x)
+            }
+        }
+        if capsule.frame != frame { capsule.frame = frame }
+    }
+
+    /// Show for 5s (ZC reveal: fade in 0.2, fade out
+    /// 0.3, generation counter so only the latest
+    /// reveal's timer hides).
+    static func reveal(_ vc: UIViewController, why: String) {
+        guard enabled, isVisible(vc) else { return }
+        let id = ObjectIdentifier(vc)
+        let state = states[id] ?? {
+            let s = WindowState()
+            s.vc = vc
+            states[id] = s
+            return s
+        }()
+        let capsule = attachIfNeeded(vc, state: state)
+        place(capsule, in: vc)
+        vc.viewIfLoaded?.bringSubviewToFront(capsule)
+        state.generation += 1
+        let generation = state.generation
+        capsule.isHidden = false
+        UIView.animate(withDuration: 0.2) { capsule.alpha = 1 }
+        lcSetGoLog("traffic lights reveal why=\(why) window=\(vc.title ?? "?")")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak vc] in
+            guard let vc, let state = states[ObjectIdentifier(vc)],
+                  state.generation == generation,
+                  let capsule = state.capsule else { return }
+            UIView.animate(withDuration: 0.3, animations: {
+                capsule.alpha = 0
+            }, completion: { _ in
+                if state.generation == generation, capsule.alpha == 0 {
+                    capsule.isHidden = true
+                }
+            })
+        }
+    }
+
+    private static func dotTapped(_ index: Int, in vc: UIViewController) {
+        switch index {
+        case 0:
+            // Red: close this guest window (host method,
+            // same one its own window-bar button calls).
+            let sel = Selector(("closeWindow"))
+            guard vc.responds(to: sel) else {
+                lcSetGoLog("traffic lights red: closeWindow not found")
+                return
+            }
+            lcSetGoLog("traffic lights red close window=\(vc.title ?? "?")")
+            if let capsule = states[ObjectIdentifier(vc)]?.capsule {
+                capsule.isHidden = true
+                capsule.alpha = 0
+            }
+            _ = vc.perform(sel)
+        default:
+            // Yellow/green: placeholders, no action yet
+            // (Jonny: 待定). Restart the 5s only.
+            lcSetGoLog("traffic lights dot=\(index) placeholder, no action")
+            reveal(vc, why: "placeholder")
+        }
+    }
+
+    /// Panel switch flipped: off hides every capsule now,
+    /// on reveals the frontmost guest.
+    static func switchFlipped() {
+        if enabled {
+            if let front = frontmostGuest() {
+                reveal(front, why: "switchOn")
+            }
+        } else {
+            for state in states.values {
+                state.generation += 1
+                state.capsule?.isHidden = true
+                state.capsule?.alpha = 0
+            }
+        }
+        lcSetGoLog("traffic lights switch=\(enabled)")
+    }
+}
+
 // MARK: - Panel: version + update info + online update only
 
 final class LCSetGoPanelViewController: UIViewController {
@@ -866,6 +1322,30 @@ final class LCSetGoPanelViewController: UIViewController {
         foldDockNote.textColor = .tertiaryLabel
         foldDockNote.numberOfLines = 0
 
+        // 1.4.0 fourth setting: 红绿灯. Default on;
+        // red closes the guest, yellow/green pending.
+        let lightsLabel = UILabel()
+        lightsLabel.text = "红绿灯"
+        lightsLabel.font = .systemFont(ofSize: 16)
+        let lightsSwitch = UISwitch()
+        lightsSwitch.isOn = LCSetGoTrafficLights.enabled
+        lightsSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(
+                toggle.isOn, forKey: LCSetGoTrafficLights.defaultsKey)
+            LCSetGoTrafficLights.switchFlipped()
+        }, for: .valueChanged)
+        let lightsRow = UIStackView(arrangedSubviews: [lightsLabel, lightsSwitch])
+        lightsRow.axis = .horizontal
+        lightsRow.alignment = .center
+        lightsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let lightsNote = UILabel()
+        lightsNote.text = "打开应用时左上角显示红绿灯，5 秒后隐藏；点左上角时间再出现。红色关闭应用，黄色和绿色待定"
+        lightsNote.font = .systemFont(ofSize: 12)
+        lightsNote.textColor = .tertiaryLabel
+        lightsNote.numberOfLines = 0
+
         statusLabel.text = "尚未检查更新"
         statusLabel.font = .systemFont(ofSize: 15)
         statusLabel.textColor = .secondaryLabel
@@ -894,6 +1374,7 @@ final class LCSetGoPanelViewController: UIViewController {
         let stack = UIStackView(arrangedSubviews: [
             versionDetail, modeLabel, hideBarRow, hideBarNote,
             hideDockRow, hideDockNote, foldDockRow, foldDockNote,
+            lightsRow, lightsNote,
             statusLabel, notesLabel, checkButton, updateButton,
         ])
         stack.axis = .vertical
@@ -904,7 +1385,9 @@ final class LCSetGoPanelViewController: UIViewController {
         stack.setCustomSpacing(6, after: hideDockRow)
         stack.setCustomSpacing(14, after: hideDockNote)
         stack.setCustomSpacing(6, after: foldDockRow)
-        stack.setCustomSpacing(24, after: foldDockNote)
+        stack.setCustomSpacing(14, after: foldDockNote)
+        stack.setCustomSpacing(6, after: lightsRow)
+        stack.setCustomSpacing(24, after: lightsNote)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
