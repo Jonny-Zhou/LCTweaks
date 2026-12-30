@@ -1,3 +1,9 @@
+// LCSetGo 1.26.0 — 「共N个 App」计数标签 (网格
+// footer LCAppGridLabel) 壁纸模式同 App 名称显示
+// 逻辑: 白字+加强阴影 (alpha 0.65+layer radius2,
+// 深浅同); 非壁纸恢复原生 secondaryLabel 无阴影。
+// 运行时遍历 footer supplementary, 找不到
+// fail-closed (Jonny 装测通过)。
 // LCSetGo 1.25.0 — 壁纸深色调暗 25% (黑色遮罩,
 // App 页+面板同步, 仅壁纸模式); 面板「自动图标
 // 颜色」开关默认开, 跟随系统深浅写宿主
@@ -518,7 +524,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.25.0"
+    static let version = "1.26.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2424,6 +2430,7 @@ final class LCSetGoCapsuleController: NSObject,
             lastGridDecorLog = state
             lcSetGoLog("app grid decor \(state)")
         }
+        styleAppCountFooter(in: collection)
         attachRelockTap(to: collection)
         // 1.19.0: unlock-state flip (show/hide) ->
         // burst-decorate so freshly inserted cells
@@ -2436,6 +2443,76 @@ final class LCSetGoCapsuleController: NSObject,
         }
     }
 
+
+    /// 1.26.0 (Jonny): 「共N个App」counter footer
+    /// follows the app-name caption logic —
+    /// wallpaper mode white + strong shadow
+    /// (alpha 0.65, layer radius 2) in both
+    /// appearances; off wallpaper back to stock
+    /// secondaryLabel, no shadow. The counter is
+    /// the grid's section-footer LCAppGridLabel
+    /// (upstream configure header:false sets
+    /// secondaryLabel/center); its label may also
+    /// carry tip lines, styled together. Found by
+    /// runtime traversal every tick, change-only,
+    /// fail-closed when absent (scrolled off /
+    /// host shape changed = no-op, never crash).
+    /// Host configure() resets the color on
+    /// display(), the tick re-asserts.
+    private var lastCountFooterLog = ""
+
+    private func styleAppCountFooter(
+        in collection: UICollectionView
+    ) {
+        let onWallpaper = wallpaperApplied
+        let captionShadow = UIColor.black
+            .withAlphaComponent(0.65)
+        var styled = 0
+        for footer in collection.visibleSupplementaryViews(
+            ofKind: UICollectionView.elementKindSectionFooter)
+        where NSStringFromClass(type(of: footer))
+            .hasSuffix("LCAppGridLabel") {
+            guard let label = footer.subviews
+                    .compactMap({ $0 as? UILabel })
+                    .first(where: {
+                        !($0.text ?? "").isEmpty
+                    })
+            else { continue }
+            styled += 1
+            if onWallpaper {
+                if label.textColor != .white {
+                    label.textColor = .white
+                }
+                if label.shadowColor != captionShadow {
+                    label.shadowColor = captionShadow
+                }
+                let offset = CGSize(width: 0, height: 1)
+                if label.shadowOffset != offset {
+                    label.shadowOffset = offset
+                }
+                if label.layer.shadowRadius != 2 {
+                    label.layer.shadowColor =
+                        UIColor.black.cgColor
+                    label.layer.shadowOpacity = 0.65
+                    label.layer.shadowRadius = 2
+                    label.layer.shadowOffset = offset
+                    label.layer.masksToBounds = false
+                }
+            } else if label.shadowColor != nil
+                        || label.layer.shadowRadius != 0 {
+                label.textColor = .secondaryLabel
+                label.shadowColor = nil
+                label.layer.shadowOpacity = 0
+                label.layer.shadowRadius = 0
+            }
+        }
+        let state = "found=\(styled) "
+            + "wallpaper=\(onWallpaper)"
+        if state != lastCountFooterLog {
+            lastCountFooterLog = state
+            lcSetGoLog("app count footer \(state)")
+        }
+    }
 
     /// Single-cell decoration, shared by the tick
     /// and the layoutSubviews hook (1.19.1).
