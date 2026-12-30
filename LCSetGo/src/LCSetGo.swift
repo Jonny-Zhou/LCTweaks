@@ -1,3 +1,4 @@
+// LCSetGo 1.24.1 — 紧急回滚：1.24.0 本地构建缺 libswiftUIKit 依赖真机闪退，发布包回退 1.23.0 代码（版本串改 1.24.1 过防旧校验）；源码保留两处 UI 改动，修构建后重发。
 // LCSetGo 1.24.0 — 文案与颜色微调 (Jonny):
 // 齿轮长按菜单「恢复默认壁纸」改名为「默认壁纸」;
 // 隐藏App右侧「隐藏」按钮文字由蓝色改红色。
@@ -496,7 +497,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.24.0"
+    static let version = "1.24.1"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
