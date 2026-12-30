@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios ]
+install-name:    '/System/Library/Frameworks/UIKit.framework/UIKit'
+current-version: 9127.1.13
+compatibility-version: 1
+exports:
+  - targets:         [ arm64-ios ]
+    symbols:         [ '_$s5UIKit21UICornerConfigurationV7capsule13maximumRadiusACSdSg_tFZ', '_$s5UIKit21UICornerConfigurationVMa', '_$sSo6UIViewC5UIKitE19cornerConfigurationAC08UICornerD0Vvs' ]
+...
