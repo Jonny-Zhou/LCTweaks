@@ -1,3 +1,12 @@
+// LCSetGo 1.24.2 — 修复构建后重发两处 UI 改动
+// (齿轮菜单「默认壁纸」、隐藏按钮红色), Jonny
+// 真机装测确认不闪退。教训: 1.24.0 本地构建
+// 社区 SDK libswiftUIKit.tbd 为空壳 + dynamic_lookup
+// 掩盖缺失 + availability 桩误报系统版本, 产物
+// 缺依赖/flat 绑定, 真机闪退并紧急回滚 1.24.1。
+// 本地构建须用 build-support/ 的 os_version_check.c
+// 与 custom tbd, 产物与上一稳定版逐项对齐依赖与
+// 符号绑定, 真机装测通过才可发布。
 // LCSetGo 1.24.1 — 紧急回滚：1.24.0 本地构建缺 libswiftUIKit 依赖真机闪退，发布包回退 1.23.0 代码（版本串改 1.24.1 过防旧校验）；源码保留两处 UI 改动，修构建后重发。
 // LCSetGo 1.24.0 — 文案与颜色微调 (Jonny):
 // 齿轮长按菜单「恢复默认壁纸」改名为「默认壁纸」;
@@ -497,7 +506,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.24.1"
+    static let version = "1.24.2"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
