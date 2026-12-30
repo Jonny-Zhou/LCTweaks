@@ -1,3 +1,8 @@
+// LCSetGo 1.24.0 — 文案与颜色微调 (Jonny):
+// 齿轮长按菜单「恢复默认壁纸」改名为「默认壁纸」;
+// 隐藏App右侧「隐藏」按钮文字由蓝色改红色。
+// 均为 Set 自有 UI, 不动 constructor 与耦合逻辑。
+//
 // LCSetGo 1.23.0 — 隐藏按钮 (Jonny: 在隐藏App
 // 右侧加个「隐藏」，随隐藏App出现，点击「隐藏」
 // 等同于连点5下空白处). Upstream hidden section
@@ -491,7 +496,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.23.0"
+    static let version = "1.24.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -2789,7 +2794,7 @@ final class LCSetGoCapsuleController: NSObject,
                     forTextStyle: .headline)
                 b.titleLabel?.adjustsFontForContentSizeCategory
                     = true
-                b.setTitleColor(.systemBlue, for: .normal)
+                b.setTitleColor(.systemRed, for: .normal)
                 b.accessibilityLabel = "隐藏"
                 b.translatesAutoresizingMaskIntoConstraints
                     = false
@@ -3323,7 +3328,7 @@ final class LCSetGoCapsuleController: NSObject,
         var restoreAttrs: UIMenuElement.Attributes = []
         if !hasWallpaper { restoreAttrs.insert(.disabled) }
         let restore = UIAction(
-            title: "恢复默认壁纸",
+            title: "默认壁纸",
             image: UIImage(systemName: "arrow.uturn.backward"),
             attributes: restoreAttrs) {
             [weak self] _ in self?.restoreWallpaper()
