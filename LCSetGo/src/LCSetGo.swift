@@ -1,3 +1,15 @@
+// LCSetGo 1.25.0 — 壁纸深色调暗 25% (黑色遮罩,
+// App 页+面板同步, 仅壁纸模式); 面板「自动图标
+// 颜色」开关默认开, 跟随系统深浅写宿主
+// darkModeIcon, 图标自动深浅变体; 面板原生液态
+// 玻璃 + 自绘壁纸背景按屏幕全尺寸对齐 (透壁纸,
+// 拖动不重影, 半拉全拉同透度); 面板分组 (窗口/
+// 桌面/系统) 双列无框行, 原生开关; 改名多任务
+// 控制按钮 / 单任务控制按钮, 单任务改开关
+// (开=安装/关=卸载); 「屏幕悬浮按钮」开关默认
+// 关, ZC HomeButton 搬运, 点击回 LC 桌面, 长按
+// 退出所有应用, 双击预留; 壁纸模式 App 名称固定
+// 白字+加强阴影, 版本号白字稍淡 (Jonny 装测通过)。
 // LCSetGo 1.24.2 — 修复构建后重发两处 UI 改动
 // (齿轮菜单「默认壁纸」、隐藏按钮红色), Jonny
 // 真机装测确认不闪退。教训: 1.24.0 本地构建
@@ -506,7 +518,7 @@ import LocalAuthentication
 import PhotosUI
 
 enum LCSetGoInfo {
-    static let version = "1.24.2"
+    static let version = "1.25.0"
     static let buildDate = "2026-12-30"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -606,6 +618,7 @@ public func lcSetGoStart(_ pathPtr: UnsafePointer<CChar>?) {
                 lcSetGoGuestLog("liveProcess guest, host lights cover, inactive")
                 return
             }
+            LCSetGoFloatingButton.startGuest()
             LCSetGoGuestLights.start()
             return
         }
@@ -739,7 +752,7 @@ final class LCSetGoGuestLights {
     /// guest it backgrounds (so it saves), 0.3s save
     /// window, then relaunch the host UI. exit(0) only
     /// if the host relaunch route is missing.
-    private static func leaveToHost() {
+    static func leaveToHost() {
         guard !leaving else { return }
         leaving = true
         lcSetGoGuestLog("lights red leave to host")
@@ -888,6 +901,14 @@ enum LCSetGoGridDecor {
         let defaults = UserDefaults.standard
         return defaults.object(forKey: dotDefaultsKey) == nil
             || defaults.bool(forKey: dotDefaultsKey)
+    }
+
+    static let autoIconDefaultsKey = "LCSetGoAutoIconColor"
+
+    static var autoIconEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: autoIconDefaultsKey) == nil
+            || defaults.bool(forKey: autoIconDefaultsKey)
     }
 
     static var versionEnabled: Bool {
@@ -2129,6 +2150,8 @@ final class LCSetGoCapsuleController: NSObject,
         lcSetGoLog("start step multitaskmode done")
         LCSetGoAutoSign.install()
         lcSetGoLog("start step autosign done")
+        LCSetGoFloatingButton.installHost()
+        lcSetGoLog("start step floatingbutton done")
         installGearHooks()
         lcSetGoLog("start step gearbar done")
         NotificationCenter.default.addObserver(
@@ -2459,6 +2482,59 @@ final class LCSetGoCapsuleController: NSObject,
             }
         }
 
+        // 1.25.0 续11 (Jonny): wallpaper mode
+        // caption readability. Name fixed white
+        // + shadow in both appearances (light-mode
+        // black names vanish on dark wallpaper
+        // areas); version white 0.8 + shadow.
+        // Non-wallpaper: name untouched unless our
+        // shadow is present (wallpaper removed /
+        // reused cell), then restore host .label.
+        // Re-asserted every decorateCell (tick +
+        // layout hook), change-only, fail-closed
+        // via wallpaperApplied (actually applied,
+        // not just file present).
+        let onWallpaper = wallpaperApplied
+        // 续12: stronger shadow so white captions
+        // stay readable on light wallpaper areas.
+        let captionShadow = UIColor.black
+            .withAlphaComponent(0.65)
+        if onWallpaper {
+            if nameLabel.textColor != .white {
+                nameLabel.textColor = .white
+            }
+            if nameLabel.shadowColor != captionShadow {
+                nameLabel.shadowColor = captionShadow
+            }
+            let offset = CGSize(width: 0, height: 1)
+            if nameLabel.shadowOffset != offset {
+                nameLabel.shadowOffset = offset
+            }
+            // 续13 (Jonny): semibold too heavy,
+            // back to stock regular weight; the
+            // stronger shadow alone carries it.
+            let regular = UIFont.systemFont(
+                ofSize: nameLabel.font.pointSize)
+            if nameLabel.font != regular {
+                nameLabel.font = regular
+            }
+            if nameLabel.layer.shadowRadius != 2 {
+                nameLabel.layer.shadowColor =
+                    UIColor.black.cgColor
+                nameLabel.layer.shadowOpacity = 0.65
+                nameLabel.layer.shadowRadius = 2
+                nameLabel.layer.shadowOffset = offset
+                nameLabel.layer.masksToBounds = false
+            }
+        } else if nameLabel.shadowColor != nil {
+            nameLabel.textColor = .label
+            nameLabel.shadowColor = nil
+            nameLabel.font = .systemFont(
+                ofSize: nameLabel.font.pointSize)
+            nameLabel.layer.shadowOpacity = 0
+            nameLabel.layer.shadowRadius = 0
+        }
+
         // Version under the name.
         let versionLabel: UILabel
         if let existing = content.viewWithTag(
@@ -2489,6 +2565,37 @@ final class LCSetGoCapsuleController: NSObject,
                           cachedOnly: cachedOnly) : nil
         if versionLabel.text != wantedText {
             versionLabel.text = wantedText
+        }
+        // 1.25.0 续11: version caption follows
+        // the name (white 0.8 + shadow on
+        // wallpaper, stock secondaryLabel off).
+        let wantedVersionColor: UIColor = onWallpaper
+            ? UIColor.white.withAlphaComponent(0.8)
+            : .secondaryLabel
+        if versionLabel.textColor != wantedVersionColor {
+            versionLabel.textColor = wantedVersionColor
+        }
+        let wantedVersionShadow: UIColor? = onWallpaper
+            ? captionShadow : nil
+        if versionLabel.shadowColor != wantedVersionShadow {
+            versionLabel.shadowColor = wantedVersionShadow
+        }
+        if onWallpaper {
+            let offset = CGSize(width: 0, height: 1)
+            if versionLabel.shadowOffset != offset {
+                versionLabel.shadowOffset = offset
+            }
+            if versionLabel.layer.shadowRadius != 2 {
+                versionLabel.layer.shadowColor =
+                    UIColor.black.cgColor
+                versionLabel.layer.shadowOpacity = 0.65
+                versionLabel.layer.shadowRadius = 2
+                versionLabel.layer.shadowOffset = offset
+                versionLabel.layer.masksToBounds = false
+            }
+        } else if versionLabel.layer.shadowRadius != 0 {
+            versionLabel.layer.shadowOpacity = 0
+            versionLabel.layer.shadowRadius = 0
         }
         let versionHidden = wantedText == nil
         if versionLabel.isHidden != versionHidden {
@@ -3046,6 +3153,7 @@ final class LCSetGoCapsuleController: NSObject,
         // 1.12.0 tick backstop for toolbar rebuilds
         // the hooks don't cover (installing spinner).
         gearInBar = swapHelpForGear(in: appList, why: "tick")
+        syncAutoIconColor(in: appList)
         applyWallpaper(in: appList)
         decorateAppGrid(in: appList)
         // Fallback capsule lives in the navigation view.
@@ -3305,9 +3413,22 @@ final class LCSetGoCapsuleController: NSObject,
         else { return }
         let tag = 9103
         if let image = loadWallpaperImage() {
+            // 1.25.0 (Jonny): dark mode dims the
+            // wallpaper 25% via black overlay, same
+            // as ZC. Wallpaper mode only; tick +
+            // gear hook re-apply on trait flips.
+            let dimmed = collection.traitCollection
+                .userInterfaceStyle == .dark
             if let current = collection.backgroundView
                     as? UIImageView,
                current.tag == tag, current.image === image {
+                let overlay = current.viewWithTag(9104)
+                let alpha: CGFloat = dimmed ? 0.25 : 0
+                if let overlay, overlay.alpha != alpha {
+                    UIView.animate(withDuration: 0.25) {
+                        overlay.alpha = alpha
+                    }
+                }
                 return
             }
             let view = UIImageView(image: image)
@@ -3315,6 +3436,14 @@ final class LCSetGoCapsuleController: NSObject,
             view.contentMode = .scaleAspectFill
             view.clipsToBounds = true
             view.isUserInteractionEnabled = false
+            let overlay = UIView()
+            overlay.tag = 9104
+            overlay.backgroundColor = .black
+            overlay.alpha = dimmed ? 0.25 : 0
+            overlay.isUserInteractionEnabled = false
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.frame = view.bounds
+            view.addSubview(overlay)
             collection.backgroundView = view
             collection.backgroundColor = .clear
             if !wallpaperApplied {
@@ -3326,6 +3455,32 @@ final class LCSetGoCapsuleController: NSObject,
             collection.backgroundColor = .systemBackground
             wallpaperApplied = false
             lcSetGoLog("wallpaper removed, stock background")
+        }
+    }
+
+    /// 1.25.0 (Jonny): 自动图标颜色, default on.
+    /// Host picks light/dark icon variants from
+    /// app-group defaults key darkModeIcon
+    /// (manual toggle upstream); when on, mirror
+    /// the system style into it. Fail-closed:
+    /// no app group -> leave host untouched.
+    private func syncAutoIconColor(
+        in appList: UIViewController
+    ) {
+        guard LCSetGoGridDecor.autoIconEnabled,
+              let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+              cls.responds(to: Selector(("appGroupID"))),
+              let gid = cls.perform(Selector(("appGroupID")))?
+                .takeUnretainedValue() as? String,
+              let suite = UserDefaults(suiteName: gid)
+        else { return }
+        let dark = appList.traitCollection
+            .userInterfaceStyle == .dark
+        if suite.object(forKey: "darkModeIcon") == nil
+            || suite.bool(forKey: "darkModeIcon") != dark {
+            suite.set(dark, forKey: "darkModeIcon")
+            lcSetGoLog("auto icon color dark=\(dark)")
         }
     }
 
@@ -3469,6 +3624,7 @@ final class LCSetGoCapsuleController: NSObject,
         if let sheet = nav.sheetPresentationController {
             sheet.detents = [.medium(), .large()]
             sheet.prefersGrabberVisible = true
+            // 续7: 容器系统默认 dimmed, 面板自绘背景
         }
         appList.present(nav, animated: true)
         lcSetGoLog("panel opened")
@@ -4792,6 +4948,53 @@ enum LCSetGoTrafficLights {
         }
     }
 
+    /// 屏幕悬浮按钮 tap (1.25.0): back to the LC
+    /// desktop = minimize every guest window, the
+    /// host dock manager's own minimizeAllWindows
+    /// when captured; otherwise the window bar's
+    /// minimizeWindow per visible virtual guest.
+    /// Native guests have no minimize entry (see
+    /// dotTapped) — logged, left as-is. Fail closed.
+    static func goHome() {
+        if let manager = LCSetGoQuickDock.capturedManager {
+            let sel = Selector(("minimizeAllWindowsExcept:"))
+            if manager.responds(to: sel) {
+                lcSetGoLog("floating button go home via minimizeAllWindows")
+                _ = manager.perform(sel, with: nil)
+                return
+            }
+        }
+        var minimized = 0
+        for vc in guestWindows() where isVisible(vc) {
+            if isNativeWindow(vc) {
+                lcSetGoLog("floating button go home: native window no minimize, skipped")
+                continue
+            }
+            let sel = Selector(("minimizeWindow"))
+            if vc.responds(to: sel) {
+                _ = vc.perform(sel)
+                minimized += 1
+            }
+        }
+        lcSetGoLog("floating button go home minimized=\(minimized)")
+    }
+
+    /// 屏幕悬浮按钮 long-press (1.25.0): exit every
+    /// app. Land on the desktop first (ZC rhythm),
+    /// then close each guest through the red dot's
+    /// own path (virtual closeWindow, native
+    /// terminate + scene-session destruction).
+    static func closeAllApps() {
+        goHome()
+        let windows = guestWindows()
+        lcSetGoLog("floating button close all count=\(windows.count)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            for vc in windows.reversed() {
+                dotTapped(0, in: vc)
+            }
+        }
+    }
+
     /// 窗口控制按钮 flipped: off hides every capsule
     /// now, on reveals the frontmost guest.
     static func switchFlipped() {
@@ -4892,6 +5095,620 @@ enum LCSetGoGlobalCopy {
     }
 }
 
+// MARK: - 屏幕悬浮按钮 (1.25.0, Jonny)
+//
+// ZC's HomeButton ported to the plugin: one 52pt
+// glass button in its own pass-through window
+// (alert+1, never key), AssistiveTouch rings,
+// pan to move with edge settle (edge + fraction
+// persisted in the app-group defaults, shared
+// host<->classic guest), 5s dimming. ZC dims to
+// invisible and wakes on any screen touch via a
+// sendEvent hook; the plugin dims to 0.35 instead
+// so no UIApplication hook is needed and the
+// button stays findable/tappable.
+//
+// Actions (Jonny): tap = back to the LC desktop
+// (host: minimize all guest windows; classic
+// guest: leave to host), long-press = exit all
+// apps (host: close every guest; classic guest:
+// leave to host, ending the guest), double-tap
+// reserved, no action yet. Single tap waits the
+// 0.3s double-tap window, as ZC does.
+//
+// Switch default OFF: off = no window, no timer,
+// nothing mounted. Host flip mirrors to the
+// app-group suite; a classic guest reads it at
+// start (flipping on while a guest already runs
+// takes effect on its next launch; flipping off
+// is picked up by the guest tick and unmounts).
+// Multitask guests are covered by the host-side
+// button (their windows live in the host).
+
+enum LCSetGoFloatingButton {
+    static let defaultsKey = "LCSetGoFloatingButton"
+    private static let placementKey =
+        "LCSetGoFloatingButtonPlacement"
+
+    static var enabled: Bool {
+        if let shared = LCSetGoTrafficLights.sharedDefaults(),
+           shared.object(forKey: defaultsKey) != nil {
+            return shared.bool(forKey: defaultsKey)
+        }
+        return UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private static var window: LCSetGoFloatingWindow?
+    private static var controller:
+        LCSetGoFloatingViewController?
+    private static var timer: Timer?
+    private static var isGuest = false
+
+    static func installHost() {
+        // Mirror the host switch for classic guests.
+        LCSetGoTrafficLights.sharedDefaults()?.set(
+            UserDefaults.standard.bool(forKey: defaultsKey),
+            forKey: defaultsKey)
+        guard enabled else {
+            lcSetGoLog("floating button off, not mounted")
+            return
+        }
+        start(guest: false)
+    }
+
+    static func startGuest() {
+        guard enabled else {
+            lcSetGoGuestLog("floating button off, not mounted")
+            return
+        }
+        start(guest: true)
+    }
+
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        LCSetGoTrafficLights.sharedDefaults()?.set(
+            on, forKey: defaultsKey)
+        lcSetGoLog("floating button switch=\(on)")
+        if on {
+            start(guest: false)
+        } else {
+            teardown()
+        }
+    }
+
+    private static func start(guest: Bool) {
+        isGuest = guest
+        guard window == nil else {
+            window?.isHidden = false
+            controller?.showButton()
+            return
+        }
+        guard let scene = mainScene() else {
+            log("floating button: no scene, retry on tick")
+            startTimer()
+            return
+        }
+        let vc = LCSetGoFloatingViewController()
+        vc.onTap = {
+            if isGuest {
+                LCSetGoGuestLights.leaveToHost()
+            } else {
+                LCSetGoTrafficLights.goHome()
+            }
+        }
+        vc.onLongPress = {
+            if isGuest {
+                log("floating button long press: exit guest")
+                LCSetGoGuestLights.leaveToHost()
+            } else {
+                LCSetGoTrafficLights.closeAllApps()
+            }
+        }
+        vc.onDoubleTap = {
+            log("floating button double tap (reserved)")
+        }
+        let win = LCSetGoFloatingWindow(windowScene: scene)
+        win.setValue(2001, forKey: "windowLevel") // .alert + 1, via KVC: UIWindowLevel arithmetic pulls Swift-overlay symbols outside the verified tbd set
+        win.backgroundColor = .clear
+        win.rootViewController = vc
+        win.isHidden = false
+        controller = vc
+        window = win
+        startTimer()
+        log("floating button mounted guest=\(guest)")
+    }
+
+    private static func teardown() {
+        timer?.invalidate()
+        timer = nil
+        window?.isHidden = true
+        window = nil
+        controller = nil
+        log("floating button unmounted")
+    }
+
+    private static func startTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(
+            withTimeInterval: 0.7, repeats: true) { _ in
+            tick()
+        }
+    }
+
+    private static func tick() {
+        guard enabled else {
+            teardown()
+            return
+        }
+        if window == nil {
+            start(guest: isGuest)
+            return
+        }
+        if window?.windowScene == nil,
+           let scene = mainScene() {
+            window?.windowScene = scene
+        }
+        window?.isHidden = false
+    }
+
+    private static func mainScene() -> UIWindowScene? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene,
+                  ws.session.role == .windowApplication
+            else { continue }
+            return ws
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+    }
+
+    private static func log(_ message: String) {
+        if isGuest {
+            lcSetGoGuestLog(message)
+        } else {
+            lcSetGoLog(message)
+        }
+    }
+
+    // Placement: edge 0 left / 1 right / 2 top /
+    // 3 bottom + fraction along it (ZC's model,
+    // own key so ZC's button keeps its own place).
+    static func savedPlacement() -> (edge: Int, fraction: CGFloat) {
+        let dict = LCSetGoTrafficLights.sharedDefaults()?
+            .dictionary(forKey: placementKey)
+            ?? UserDefaults.standard.dictionary(
+                forKey: placementKey)
+        guard let edge = dict?["edge"] as? NSNumber,
+              let fraction = dict?["fraction"] as? NSNumber,
+              (0...3).contains(edge.intValue) else {
+            return (1, 0.62)
+        }
+        return (edge.intValue,
+                min(max(CGFloat(fraction.doubleValue), 0), 1))
+    }
+
+    static func savePlacement(edge: Int, fraction: CGFloat) {
+        let dict: [String: Any] = [
+            "edge": edge, "fraction": Double(fraction),
+        ]
+        LCSetGoTrafficLights.sharedDefaults()?.set(
+            dict, forKey: placementKey)
+        UserDefaults.standard.set(dict, forKey: placementKey)
+    }
+}
+
+/// Pass-through window: touches missing the button
+/// go to the windows below (ZC verbatim).
+final class LCSetGoFloatingWindow: UIWindow {
+    override func hitTest(
+        _ point: CGPoint, with event: UIEvent?
+    ) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit == self || hit == rootViewController?.view {
+            return nil
+        }
+        return hit
+    }
+
+    override var canBecomeKey: Bool { false }
+}
+
+final class LCSetGoFloatingViewController: UIViewController {
+    var onTap: (() -> Void)?
+    var onLongPress: (() -> Void)?
+    var onDoubleTap: (() -> Void)?
+
+    private let button = LCSetGoFloatingButtonView()
+    private var pendingTap: DispatchWorkItem?
+    private var isDragging = false
+    private var suppressNextTap = false
+    private var dragOffset = CGPoint.zero
+    private var dimGeneration: UInt = 0
+    private var edge = 1
+    private var fraction: CGFloat = 0.62
+
+    private static let edgeMargin: CGFloat = 6
+    private static let dimDelay: TimeInterval = 5
+    private static let dimAlpha: CGFloat = 0.35
+    private static let flingCarry: CGFloat = 0.12
+
+    override func loadView() {
+        let view = UIView()
+        view.backgroundColor = .clear
+        self.view = view
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        reloadPlacement()
+        button.addTarget(
+            self, action: #selector(touchedDown),
+            for: .touchDown)
+        button.addTarget(
+            self, action: #selector(pressed),
+            for: .touchUpInside)
+        button.addTarget(
+            self, action: #selector(letGo),
+            for: [.touchUpOutside, .touchCancel])
+        button.addGestureRecognizer(UIPanGestureRecognizer(
+            target: self, action: #selector(dragged(_:))))
+        let longPress = UILongPressGestureRecognizer(
+            target: self, action: #selector(longPressed(_:)))
+        longPress.minimumPressDuration = 0.5
+        button.addGestureRecognizer(longPress)
+        view.addSubview(button)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        reloadPlacement()
+        view.setNeedsLayout()
+        dimSoon()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if !isDragging {
+            button.center = restingCenter(in: restingArea)
+        }
+    }
+
+    private var restingArea: CGRect {
+        let inset = LCSetGoFloatingButtonView.diameter / 2
+            + Self.edgeMargin
+        let safe = view.safeAreaInsets
+        let size = view.bounds.size
+        let top = safe.top + inset
+        let bottom = size.height - safe.bottom - inset
+        let area = CGRect(
+            x: inset, y: top,
+            width: max(size.width - inset * 2, 0),
+            height: max(bottom - top, 0))
+        if area.isNull || area.isEmpty {
+            return CGRect(
+                x: view.bounds.midX, y: view.bounds.midY,
+                width: 0, height: 0)
+        }
+        return area
+    }
+
+    private func reloadPlacement() {
+        let saved = LCSetGoFloatingButton.savedPlacement()
+        edge = saved.edge
+        fraction = saved.fraction
+    }
+
+    private func restingCenter(in area: CGRect) -> CGPoint {
+        let x = area.minX + area.width * fraction
+        let y = area.minY + area.height * fraction
+        switch edge {
+        case 0: return CGPoint(x: area.minX, y: y)
+        case 2: return CGPoint(x: x, y: area.minY)
+        case 3: return CGPoint(x: x, y: area.maxY)
+        default: return CGPoint(x: area.maxX, y: y)
+        }
+    }
+
+    private func settle(near point: CGPoint, in area: CGRect) {
+        let x = min(max(point.x, area.minX), area.maxX)
+        let y = min(max(point.y, area.minY), area.maxY)
+        let alongSide = area.height > 0
+            ? (y - area.minY) / area.height : 0.5
+        let alongTop = area.width > 0
+            ? (x - area.minX) / area.width : 0.5
+        let toLeft = x - area.minX
+        let toRight = area.maxX - x
+        // Sides win over top/bottom unless much
+        // closer (ZC side preference 3).
+        let toTop = (y - area.minY) * 3
+        let toBottom = (area.maxY - y) * 3
+        let nearest = min(
+            min(toLeft, toRight), min(toTop, toBottom))
+        if nearest == toLeft {
+            edge = 0; fraction = alongSide
+        } else if nearest == toRight {
+            edge = 1; fraction = alongSide
+        } else if nearest == toTop {
+            edge = 2; fraction = alongTop
+        } else {
+            edge = 3; fraction = alongTop
+        }
+        LCSetGoFloatingButton.savePlacement(
+            edge: edge, fraction: fraction)
+    }
+
+    @objc private func touchedDown() { brighten() }
+    @objc private func letGo() { dimSoon() }
+
+    @objc private func longPressed(
+        _ recognizer: UILongPressGestureRecognizer
+    ) {
+        guard recognizer.state == .began else { return }
+        pendingTap?.cancel()
+        pendingTap = nil
+        suppressNextTap = true
+        UIImpactFeedbackGenerator(style: .medium)
+            .impactOccurred()
+        dimSoon()
+        onLongPress?()
+    }
+
+    @objc private func pressed() {
+        if suppressNextTap {
+            suppressNextTap = false
+            dimSoon()
+            return
+        }
+        dimSoon()
+        UIImpactFeedbackGenerator(style: .light)
+            .impactOccurred()
+        if let pending = pendingTap {
+            pending.cancel()
+            pendingTap = nil
+            onDoubleTap?()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingTap = nil
+            self?.onTap?()
+        }
+        pendingTap = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.3, execute: work)
+    }
+
+    @objc private func dragged(_ pan: UIPanGestureRecognizer) {
+        let finger = pan.location(in: view)
+        switch pan.state {
+        case .began:
+            isDragging = true
+            dragOffset = CGPoint(
+                x: button.center.x - finger.x,
+                y: button.center.y - finger.y)
+            brighten()
+        case .changed:
+            let radius = LCSetGoFloatingButtonView.diameter / 2
+            let bounds = view.bounds.insetBy(
+                dx: radius, dy: radius)
+            button.center = CGPoint(
+                x: min(max(finger.x + dragOffset.x,
+                           bounds.minX), bounds.maxX),
+                y: min(max(finger.y + dragOffset.y,
+                           bounds.minY), bounds.maxY))
+        case .ended, .cancelled, .failed:
+            isDragging = false
+            suppressNextTap = true
+            let velocity = pan.velocity(in: view)
+            let heading = CGPoint(
+                x: button.center.x + velocity.x * Self.flingCarry,
+                y: button.center.y + velocity.y * Self.flingCarry)
+            let area = restingArea
+            settle(near: heading, in: area)
+            let target = restingCenter(in: area)
+            UIView.animate(
+                withDuration: 0.45, delay: 0,
+                usingSpringWithDamping: 0.78,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState,
+                          .allowUserInteraction]) {
+                self.button.center = target
+            }
+            dimSoon()
+        default:
+            break
+        }
+    }
+
+    private func brighten() {
+        dimGeneration += 1
+        UIView.animate(
+            withDuration: 0.15, delay: 0,
+            options: [.beginFromCurrentState,
+                      .allowUserInteraction]) {
+            self.button.alpha = 1
+        }
+    }
+
+    private func dimSoon() {
+        dimGeneration += 1
+        let generation = dimGeneration
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.dimDelay) { [weak self] in
+            guard let self,
+                  dimGeneration == generation,
+                  !isDragging, !button.isTracking
+            else { return }
+            UIView.animate(
+                withDuration: 0.3, delay: 0,
+                options: [.beginFromCurrentState,
+                          .allowUserInteraction]) {
+                self.button.alpha = Self.dimAlpha
+            }
+        }
+    }
+
+    func showButton() {
+        reloadPlacement()
+        view.setNeedsLayout()
+        button.isHidden = false
+        brighten()
+        dimSoon()
+    }
+
+    // Leave status bar / orientations to the app
+    // below (ZC verbatim approach).
+    private var appViewController: UIViewController? {
+        guard let ownWindow = viewIfLoaded?.window
+        else { return nil }
+        var appWindow: UIWindow?
+        for window in ownWindow.windowScene?.windows ?? [] {
+            if window == ownWindow || window.isHidden
+                || window.rootViewController == nil {
+                continue
+            }
+            if window.isKeyWindow {
+                appWindow = window
+                break
+            }
+            if appWindow == nil
+                && window.windowLevel.rawValue <= 0 {
+                appWindow = window
+            }
+        }
+        var controller = appWindow?.rootViewController
+        while let presented = controller?.presentedViewController,
+              !presented.isBeingDismissed {
+            controller = presented
+        }
+        return controller == self ? nil : controller
+    }
+
+    override var supportedInterfaceOrientations:
+        UIInterfaceOrientationMask {
+        appViewController?.supportedInterfaceOrientations ?? .all
+    }
+
+    override var childForStatusBarStyle: UIViewController? {
+        appViewController
+    }
+    override var childForStatusBarHidden: UIViewController? {
+        appViewController
+    }
+    override var childForHomeIndicatorAutoHidden:
+        UIViewController? {
+        appViewController
+    }
+    override var childForScreenEdgesDeferringSystemGestures:
+        UIViewController? {
+        appViewController
+    }
+}
+
+/// The button's face (ZC verbatim parameters):
+/// dark glass, AssistiveTouch rings 40/32/24 at
+/// 0.12/0.22/0.92 white, 0.32 tint, 0.22 rim,
+/// 0.9 pressed scale, 52pt diameter.
+final class LCSetGoFloatingButtonView: UIControl {
+    static let diameter: CGFloat = 52
+
+    private let face = UIView()
+    private static let rings: [(size: CGFloat, alpha: CGFloat)] =
+        [(40, 0.12), (32, 0.22), (24, 0.92)]
+    private static let tintAlpha: CGFloat = 0.32
+    private static let rimAlpha: CGFloat = 0.22
+    private static let pressedScale: CGFloat = 0.9
+
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(
+            x: frame.origin.x, y: frame.origin.y,
+            width: Self.diameter, height: Self.diameter))
+        face.frame = bounds
+        face.isUserInteractionEnabled = false
+        addSubview(face)
+        addGlass()
+        addRings()
+        isAccessibilityElement = true
+        accessibilityLabel = "屏幕悬浮按钮"
+        accessibilityTraits = .button
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func addGlass() {
+        var effect: UIVisualEffect?
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.tintColor = UIColor(
+                white: 0, alpha: Self.tintAlpha)
+            effect = glass
+        }
+        let glassView = UIVisualEffectView(effect: effect)
+        glassView.frame = face.bounds
+        glassView.isUserInteractionEnabled = false
+        if effect != nil {
+            if #available(iOS 26.0, *) {
+                glassView.cornerConfiguration = .capsule()
+            }
+        } else {
+            glassView.effect = UIBlurEffect(
+                style: .systemThinMaterialDark)
+            glassView.layer.cornerRadius = Self.diameter / 2
+            glassView.clipsToBounds = true
+            glassView.layer.borderWidth = 1
+            glassView.layer.borderColor = UIColor(
+                white: 1, alpha: Self.rimAlpha).cgColor
+            let tint = UIView(
+                frame: glassView.contentView.bounds)
+            tint.autoresizingMask =
+                [.flexibleWidth, .flexibleHeight]
+            tint.backgroundColor = UIColor(
+                white: 0, alpha: Self.tintAlpha)
+            glassView.contentView.addSubview(tint)
+            face.layer.shadowColor = UIColor.black.cgColor
+            face.layer.shadowOpacity = 0.2
+            face.layer.shadowRadius = 8
+            face.layer.shadowOffset = CGSize(width: 0, height: 2)
+            face.layer.shadowPath =
+                UIBezierPath(ovalIn: face.bounds).cgPath
+        }
+        face.addSubview(glassView)
+    }
+
+    private func addRings() {
+        let middle = CGPoint(
+            x: Self.diameter / 2, y: Self.diameter / 2)
+        for ring in Self.rings {
+            let view = UIView(frame: CGRect(
+                x: 0, y: 0,
+                width: ring.size, height: ring.size))
+            view.center = middle
+            view.backgroundColor = UIColor(
+                white: 1, alpha: ring.alpha)
+            view.layer.cornerRadius = ring.size / 2
+            view.isUserInteractionEnabled = false
+            face.addSubview(view)
+        }
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard isHighlighted != oldValue else { return }
+            let scale = isHighlighted ? Self.pressedScale : 1
+            UIView.animate(
+                withDuration: 0.15, delay: 0,
+                options: [.beginFromCurrentState,
+                          .allowUserInteraction]) {
+                self.face.transform = CGAffineTransform(
+                    scaleX: scale, y: scale)
+            }
+        }
+    }
+}
+
+
 // MARK: - Panel: version + settings + online update
 //
 // 1.5.0 (Jonny): one update button right of the version
@@ -4902,8 +5719,9 @@ enum LCSetGoGlobalCopy {
 
 final class LCSetGoPanelViewController: UIViewController {
     private let checkButton = UIButton(type: .system)
-    private let globalInstallButton = UIButton(type: .system)
-    private let globalUninstallButton = UIButton(type: .system)
+    /// 1.25.0 续3 (Jonny): 单窗口 = 开关胶囊,
+    /// 开 = 安装, 关 = 卸载 (was 安装/卸载双段胶囊).
+    private let globalSwitch = UISwitch()
     private var latestVersion: String?
     private var latestNotes = ""
     private var hasUpdate = false
@@ -4915,6 +5733,90 @@ final class LCSetGoPanelViewController: UIViewController {
     /// 1.13.0 (Jonny): opening the panel always runs
     /// one update check, no throttle.
     private var didPanelAutoCheck = false
+    /// 1.25.0 续8 (Jonny): panel wallpaper is
+    /// laid out at full screen size and offset
+    /// against the panel position, so it lines
+    /// up with the App-page wallpaper instead of
+    /// being aspectFill-squeezed into the panel.
+    private var panelWallpaperView: UIImageView?
+    private var panelWallpaperDim: UIView?
+    private var panelWallpaperLink: CADisplayLink?
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshGlobalSwitch()
+        alignPanelWallpaper()
+        startPanelWallpaperLink()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        panelWallpaperLink?.invalidate()
+        panelWallpaperLink = nil
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        alignPanelWallpaper()
+    }
+
+    override func traitCollectionDidChange(
+        _ previousTraitCollection: UITraitCollection?
+    ) {
+        super.traitCollectionDidChange(
+            previousTraitCollection)
+        panelWallpaperDim?.alpha =
+            traitCollection.userInterfaceStyle == .dark
+            ? 0.25 : 0
+    }
+
+    private func startPanelWallpaperLink() {
+        guard panelWallpaperView != nil,
+              panelWallpaperLink == nil else { return }
+        let link = CADisplayLink(
+            target: self,
+            selector: #selector(panelWallpaperTick))
+        link.add(to: .main, forMode: .common)
+        panelWallpaperLink = link
+    }
+
+    @objc private func panelWallpaperTick() {
+        alignPanelWallpaper()
+    }
+
+    /// Wallpaper frame = full screen, origin
+    /// shifted by -(panel origin on screen), so
+    /// the panel reveals exactly the slice of
+    /// wallpaper behind it. Presentation layer
+    /// keeps it glued during sheet drag and
+    /// present/dismiss animation.
+    private func alignPanelWallpaper() {
+        guard let wallpaperView = panelWallpaperView,
+              let window = view.window else { return }
+        let screenSize = window.windowScene?.screen
+            .bounds.size ?? window.bounds.size
+        guard screenSize.width > 0,
+              screenSize.height > 0 else { return }
+        let originInWindow: CGPoint
+        if let presented = view.layer.presentation(),
+           let windowPresented = window.layer
+            .presentation() {
+            originInWindow = presented.convert(
+                .zero, to: windowPresented)
+        } else {
+            originInWindow = view.convert(.zero, to: nil)
+        }
+        let frame = CGRect(
+            x: -(window.frame.origin.x
+                + originInWindow.x),
+            y: -(window.frame.origin.y
+                + originInWindow.y),
+            width: screenSize.width,
+            height: screenSize.height)
+        if wallpaperView.frame != frame {
+            wallpaperView.frame = frame
+        }
+    }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -4933,8 +5835,112 @@ final class LCSetGoPanelViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "LCSetGo"
-        view.backgroundColor = .systemGroupedBackground
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        // 1.25.0 续7 (Jonny 录屏): 自绘背景 —
+        // 面板内壁纸图 + 玻璃 + 固定 tint, 不透
+        // sheet 容器。拖动整块移动无重影, 半拉
+        // 全拉同透度。无壁纸 = 系统底色。
+        view.backgroundColor = .systemBackground
+        if let docs = FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first,
+           let wallpaper = UIImage(contentsOfFile:
+            docs.appending(path: "LCSetGo/wallpaper.jpg")
+                .path) {
+            // 1.25.0 续8 (Jonny): full-screen
+            // wallpaper inside a panel-sized clip
+            // container; alignPanelWallpaper()
+            // offsets it against the panel so it
+            // matches the App-page wallpaper
+            // position/scale (no squeeze).
+            let clip = UIView()
+            clip.clipsToBounds = true
+            clip.isUserInteractionEnabled = false
+            clip.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(clip)
+            NSLayoutConstraint.activate([
+                clip.topAnchor.constraint(
+                    equalTo: view.topAnchor),
+                clip.bottomAnchor.constraint(
+                    equalTo: view.bottomAnchor),
+                clip.leadingAnchor.constraint(
+                    equalTo: view.leadingAnchor),
+                clip.trailingAnchor.constraint(
+                    equalTo: view.trailingAnchor),
+            ])
+            let wallpaperView = UIImageView(
+                image: wallpaper)
+            wallpaperView.contentMode = .scaleAspectFill
+            wallpaperView.clipsToBounds = true
+            wallpaperView.frame = view.bounds
+            clip.addSubview(wallpaperView)
+            panelWallpaperView = wallpaperView
+            let dim = UIView()
+            dim.backgroundColor = .black
+            dim.alpha = traitCollection
+                .userInterfaceStyle == .dark ? 0.25 : 0
+            dim.isUserInteractionEnabled = false
+            dim.translatesAutoresizingMaskIntoConstraints = false
+            clip.addSubview(dim)
+            NSLayoutConstraint.activate([
+                dim.topAnchor.constraint(
+                    equalTo: clip.topAnchor),
+                dim.bottomAnchor.constraint(
+                    equalTo: clip.bottomAnchor),
+                dim.leadingAnchor.constraint(
+                    equalTo: clip.leadingAnchor),
+                dim.trailingAnchor.constraint(
+                    equalTo: clip.trailingAnchor),
+            ])
+            panelWallpaperDim = dim
+        }
+        let panelEffect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .clear)
+            glass.tintColor = UIColor.systemBackground
+                .withAlphaComponent(0.30)
+            panelEffect = glass
+        } else {
+            panelEffect = UIBlurEffect(
+                style: .systemUltraThinMaterial)
+        }
+        if let bar = navigationController?.navigationBar {
+            let appearance = UINavigationBarAppearance()
+            appearance.configureWithTransparentBackground()
+            bar.standardAppearance = appearance
+            bar.scrollEdgeAppearance = appearance
+        }
+        let panelGlass = UIVisualEffectView(
+            effect: panelEffect)
+        panelGlass.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panelGlass)
+        NSLayoutConstraint.activate([
+            panelGlass.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            panelGlass.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor),
+            panelGlass.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            panelGlass.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+        ])
+        let fixedTint = UIView()
+        fixedTint.backgroundColor = UIColor
+            .systemBackground.withAlphaComponent(0.45)
+        fixedTint.isUserInteractionEnabled = false
+        fixedTint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(fixedTint)
+        NSLayoutConstraint.activate([
+            fixedTint.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            fixedTint.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor),
+            fixedTint.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            fixedTint.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+        ])
+        navigationItem.rightBarButtonItem
+ = UIBarButtonItem(
             systemItem: .done, primaryAction: UIAction { [weak self] _ in
                 self?.dismiss(animated: true)
             })
@@ -4942,7 +5948,9 @@ final class LCSetGoPanelViewController: UIViewController {
         let versionDetail = UILabel()
         versionDetail.text = "版本 \(LCSetGoInfo.version)（\(LCSetGoInfo.buildDate)）\nLiveContainer 设置插件"
         versionDetail.font = .systemFont(ofSize: 15)
-        versionDetail.textColor = .secondaryLabel
+        // 1.25.0 续9 (Jonny): 主色与开关标题一致,
+        // 不要次级灰少一个色号 (深浅同)。
+        versionDetail.textColor = .label
         versionDetail.numberOfLines = 0
         versionDetail.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -4978,13 +5986,11 @@ final class LCSetGoPanelViewController: UIViewController {
         // (D 极简细线风, no filled tile).
         func makeCard(title: String, symbol: String,
                       control: UIView) -> UIView {
+            // 1.25.0 续4 (Jonny): 无框行 — 不要开关
+            // 后面那层圆角边框卡片 (C 版示例);
+            // 图标+标题+开关直接在面板玻璃上,
+            // 无卡片底/边框/圆角。
             let card = UIView()
-            card.backgroundColor = .secondarySystemGroupedBackground
-            card.layer.cornerRadius = 14
-            card.layer.cornerCurve = .continuous
-            card.layer.borderWidth = 1
-            card.layer.borderColor =
-                UIColor.separator.withAlphaComponent(0.5).cgColor
             let icon = UIImageView(image: UIImage(
                 systemName: symbol,
                 withConfiguration: UIImage.SymbolConfiguration(
@@ -5006,33 +6012,31 @@ final class LCSetGoPanelViewController: UIViewController {
             label.minimumScaleFactor = 0.7
             label.setContentCompressionResistancePriority(
                 .defaultLow, for: .horizontal)
-            let titleRow = UIStackView(
-                arrangedSubviews: [icon, label])
-            titleRow.axis = .horizontal
-            titleRow.alignment = .center
-            titleRow.spacing = 5
+            // 1.25.0 续2 (Jonny) 布局 C: one compact
+            // row — icon + title left, control right
+            // on the same line (was title over
+            // control, which stretched every card).
+            control.setContentHuggingPriority(
+                .required, for: .horizontal)
+            control.setContentCompressionResistancePriority(
+                .required, for: .horizontal)
             let inner = UIStackView(
-                arrangedSubviews: [titleRow, control])
-            inner.axis = .vertical
-            inner.alignment = .leading
-            inner.spacing = 8
+                arrangedSubviews: [icon, label, control])
+            inner.axis = .horizontal
+            inner.alignment = .center
+            inner.spacing = 5
             inner.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(inner)
             NSLayoutConstraint.activate([
                 inner.topAnchor.constraint(
-                    equalTo: card.topAnchor, constant: 10),
+                    equalTo: card.topAnchor, constant: 7),
                 inner.leadingAnchor.constraint(
-                    equalTo: card.leadingAnchor, constant: 10),
+                    equalTo: card.leadingAnchor, constant: 2),
                 inner.trailingAnchor.constraint(
-                    lessThanOrEqualTo: card.trailingAnchor,
-                    constant: -10),
+                    equalTo: card.trailingAnchor,
+                    constant: -2),
                 inner.bottomAnchor.constraint(
-                    equalTo: card.bottomAnchor, constant: -10),
-                // Cap the title row so the one-line
-                // label shrinks instead of overflowing
-                // the card (fourth card + icon).
-                titleRow.widthAnchor.constraint(
-                    lessThanOrEqualTo: inner.widthAnchor),
+                    equalTo: card.bottomAnchor, constant: -7),
             ])
             return card
         }
@@ -5096,47 +6100,17 @@ final class LCSetGoPanelViewController: UIViewController {
             lcSetGoLog("app version switch=\(toggle.isOn)")
         }, for: .valueChanged)
 
-        // 1.9.0: global copy install. 1.9.2 (Jonny):
-        // 安装 (blue) / 已安装 (green) / 卸载 (red)
-        // capsules in the 检查更新 style, below the
-        // card name since 1.13.0.
-        globalInstallButton.addAction(UIAction { [weak self] _ in
-            self?.globalCopyTapped(uninstall: false)
-        }, for: .primaryActionTriggered)
-        globalUninstallButton.addAction(UIAction { [weak self] _ in
-            self?.globalCopyTapped(uninstall: true)
-        }, for: .primaryActionTriggered)
-        refreshGlobalButtons()
-        let globalButtons = UIStackView(arrangedSubviews: [
-            globalInstallButton, globalUninstallButton,
-        ])
-        globalButtons.axis = .horizontal
-        globalButtons.alignment = .center
-        globalButtons.spacing = 8
-        // 1.17.1 (Jonny): capsules same size as
-        // the switches, equal width/height, aligned
-        // with the other cards' switches. 1.18.0:
-        // 51x31 was the classic UISwitch intrinsic;
-        // iOS 27 switches render bigger (screenshot:
-        // capsules taller than the switch), so
-        // measure a real switch and pin to that.
-        let switchSize = UISwitch().intrinsicContentSize
-        let capsuleWidth = switchSize.width > 0
-            ? switchSize.width : 51
-        let capsuleHeight = switchSize.height > 0
-            ? switchSize.height : 31
-        lcSetGoLog("panel capsule size "
-            + "\(capsuleWidth)x\(capsuleHeight) "
-            + "(switch intrinsic \(switchSize))")
-        for button in [globalInstallButton,
-                       globalUninstallButton] {
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(
-                    equalToConstant: capsuleWidth),
-                button.heightAnchor.constraint(
-                    equalToConstant: capsuleHeight),
-            ])
-        }
+        // 1.9.0: global copy install. 1.25.0 续3
+        // (Jonny): 开关胶囊, 开 = 安装 / 关 = 卸载,
+        // same toggle as every other card; state
+        // syncs from the real install state and a
+        // failed toggle rolls back (globalCopyToggled).
+        globalSwitch.isOn = LCSetGoGlobalCopy.isInstalled
+        globalSwitch.addAction(UIAction { [weak self] action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            self?.globalCopyToggled(toggle)
+        }, for: .valueChanged)
 
         func makeRow(_ left: UIView, _ right: UIView) -> UIStackView {
             let row = UIStackView(arrangedSubviews: [left, right])
@@ -5146,28 +6120,9 @@ final class LCSetGoPanelViewController: UIViewController {
             row.spacing = 10
             return row
         }
-        let gridRow1 = makeRow(
-            makeCard(title: "隐藏窗口栏",
-                     symbol: "rectangle.topthird.inset.filled",
-                     control: hideBarSwitch),
-            makeCard(title: "隐藏快捷栏",
-                     symbol: "sidebar.right",
-                     control: quickDockSwitch))
-        let gridRow2 = makeRow(
-            makeCard(title: "窗口控制按钮",
-                     symbol: "macwindow",
-                     control: controlsSwitch),
-            makeCard(title: "窗口控制按钮（单窗口）",
-                     symbol: "rectangle",
-                     control: globalButtons))
-        // 1.17.0: third row, six cards total.
-        let gridRow3 = makeRow(
-            makeCard(title: "多任务角标",
-                     symbol: "circle.fill",
-                     control: dotSwitch),
-            makeCard(title: "软件版本",
-                     symbol: "tag",
-                     control: versionSwitch))
+        // 1.25.0 续2: cards assembled grouped at
+        // the stack below (布局 C), not in switch
+        // definition order.
 
         // 1.20.0 (Jonny): 修复文件导入 master
         // switch, seventh card; on = every app's
@@ -5191,13 +6146,6 @@ final class LCSetGoPanelViewController: UIViewController {
             else { return }
             LCSetGoMultitaskMode.switchFlipped(toggle.isOn)
         }, for: .valueChanged)
-        let gridRow4 = makeRow(
-            makeCard(title: "修复文件导入",
-                     symbol: "tray.and.arrow.down",
-                     control: fixImportSwitch),
-            makeCard(title: "多任务模式",
-                     symbol: "rectangle.3.group",
-                     control: multitaskSwitch))
 
         // 1.21.0 (Jonny): 模块自动签名 switch,
         // ninth card, default on; launch scan
@@ -5209,19 +6157,103 @@ final class LCSetGoPanelViewController: UIViewController {
             else { return }
             LCSetGoAutoSign.switchFlipped(toggle.isOn)
         }, for: .valueChanged)
-        let gridRow5 = makeRow(
-            makeCard(title: "模块自动签名",
-                     symbol: "signature",
-                     control: autoSignSwitch),
-            UIView())
+        // 1.25.0 (Jonny): 自动图标颜色, default on.
+        let autoIconSwitch = UISwitch()
+        autoIconSwitch.isOn = LCSetGoGridDecor.autoIconEnabled
+        autoIconSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            UserDefaults.standard.set(
+                toggle.isOn,
+                forKey: LCSetGoGridDecor.autoIconDefaultsKey)
+            lcSetGoLog("auto icon color switch=\(toggle.isOn)")
+        }, for: .valueChanged)
 
+        // 1.25.0 (Jonny): 屏幕悬浮按钮 switch,
+        // default off; ZC HomeButton ported.
+        let floatingSwitch = UISwitch()
+        floatingSwitch.isOn = LCSetGoFloatingButton.enabled
+        floatingSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoFloatingButton.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        // 1.25.0 续2 (Jonny) 布局 C 修订: section
+        // headers + two-column compact cards;
+        // 窗口控制按钮（单窗口）full-width row
+        // (long name + capsule).
+        func makeSection(_ title: String) -> UILabel {
+            let header = UILabel()
+            header.text = title
+            // 1.25.0 续9 (Jonny): 分类标题加粗 +
+            // 主色与开关标题一致 (深浅同)。
+            // 1.25.0 续10 (Jonny): 分类标题字号
+            // 与版本行同大 (15pt), bold。
+            header.font = .systemFont(
+                ofSize: 15, weight: .bold)
+            header.textColor = .label
+            return header
+        }
+        let windowHeader = makeSection("窗口")
+        let desktopHeader = makeSection("桌面")
+        let systemHeader = makeSection("系统")
         let stack = UIStackView(arrangedSubviews: [
-            versionRow, gridRow1, gridRow2, gridRow3,
-            gridRow4, gridRow5,
+            versionRow,
+            windowHeader,
+            makeRow(
+                makeCard(title: "隐藏窗口栏",
+                         symbol: "rectangle.topthird.inset.filled",
+                         control: hideBarSwitch),
+                makeCard(title: "隐藏快捷栏",
+                         symbol: "sidebar.right",
+                         control: quickDockSwitch)),
+            // 1.25.0 续6 (Jonny): 改名后单任务
+            // 控制按钮变短, 不再整行, 回双列与
+            // 多任务控制按钮配对; 多任务模式
+            // 单列半宽, 右侧留空对齐。
+            makeRow(
+                makeCard(title: "多任务控制按钮",
+                         symbol: "macwindow",
+                         control: controlsSwitch),
+                makeCard(title: "单任务控制按钮",
+                         symbol: "rectangle",
+                         control: globalSwitch)),
+            makeRow(
+                makeCard(title: "多任务模式",
+                         symbol: "rectangle.3.group",
+                         control: multitaskSwitch),
+                UIView()),
+            desktopHeader,
+            makeRow(
+                makeCard(title: "多任务角标",
+                         symbol: "circle.fill",
+                         control: dotSwitch),
+                makeCard(title: "软件版本",
+                         symbol: "tag",
+                         control: versionSwitch)),
+            makeRow(
+                makeCard(title: "自动图标颜色",
+                         symbol: "circle.lefthalf.filled",
+                         control: autoIconSwitch),
+                makeCard(title: "屏幕悬浮按钮",
+                         symbol: "circle.circle",
+                         control: floatingSwitch)),
+            systemHeader,
+            makeRow(
+                makeCard(title: "修复文件导入",
+                         symbol: "tray.and.arrow.down",
+                         control: fixImportSwitch),
+                makeCard(title: "模块自动签名",
+                         symbol: "signature",
+                         control: autoSignSwitch)),
         ])
         stack.axis = .vertical
-        stack.spacing = 10
-        stack.setCustomSpacing(16, after: versionRow)
+        stack.spacing = 8
+        stack.setCustomSpacing(14, after: versionRow)
+        for header in [windowHeader, desktopHeader,
+                       systemHeader] {
+            stack.setCustomSpacing(6, after: header)
+        }
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -5319,71 +6351,36 @@ final class LCSetGoPanelViewController: UIViewController {
         return try await attempt(freshRequest(raw), route: "raw")
     }
 
-    /// Capsule in the 检查更新 style (same height,
-    /// corner radius and font size), tinted per state.
-    private func capsuleConfig(
-        title: String, color: UIColor
-    ) -> UIButton.Configuration {
-        var config = UIButton.Configuration.filled()
-        config.title = title
-        config.cornerStyle = .capsule
-        config.buttonSize = .small
-        config.contentInsets = NSDirectionalEdgeInsets(
-            top: 6, leading: 4, bottom: 6, trailing: 4)
-        config.baseBackgroundColor = color
-        config.baseForegroundColor = .white
-        return config
+    /// Sync the 单窗口 toggle from the real install
+    /// state (panel open + after every toggle, so a
+    /// failed install/uninstall rolls the switch back).
+    private func refreshGlobalSwitch() {
+        globalSwitch.setOn(
+            LCSetGoGlobalCopy.isInstalled, animated: true)
     }
 
-    private func refreshGlobalButtons() {
-        let installed = LCSetGoGlobalCopy.isInstalled
-        globalInstallButton.configuration = capsuleConfig(
-            title: installed ? "已安装" : "安装",
-            color: installed ? .systemGreen : .systemBlue)
-        globalInstallButton.titleLabel?.font =
-            .systemFont(ofSize: 13, weight: .medium)
-        // 已安装 is a status capsule, not an action.
-        // Keep isEnabled on so the green does not dim
-        // to the disabled gray; block touches instead.
-        globalInstallButton.isEnabled = true
-        globalInstallButton.isUserInteractionEnabled = !installed
-        globalInstallButton.setContentHuggingPriority(
-            .required, for: .horizontal)
-        globalInstallButton.setContentCompressionResistancePriority(
-            .required, for: .horizontal)
-        globalUninstallButton.configuration = capsuleConfig(
-            title: "卸载", color: .systemRed)
-        globalUninstallButton.titleLabel?.font =
-            .systemFont(ofSize: 13, weight: .medium)
-        globalUninstallButton.isHidden = !installed
-        globalUninstallButton.setContentHuggingPriority(
-            .required, for: .horizontal)
-        globalUninstallButton.setContentCompressionResistancePriority(
-            .required, for: .horizontal)
-    }
-
-    private func globalCopyTapped(uninstall: Bool) {
-        globalInstallButton.isEnabled = false
-        globalUninstallButton.isEnabled = false
+    private func globalCopyToggled(_ toggle: UISwitch) {
+        let install = toggle.isOn
+        toggle.isEnabled = false
         Task { @MainActor in
             do {
-                if uninstall {
-                    try LCSetGoGlobalCopy.uninstall()
-                } else {
+                if install {
                     try await LCSetGoGlobalCopy.install(
                         from: LCSetGoGlobalCopy.addOnDylib)
+                } else {
+                    try LCSetGoGlobalCopy.uninstall()
                 }
             } catch {
                 lcSetGoLog("global copy toggle failed: \(error.localizedDescription)")
                 let alert = UIAlertController(
-                    title: "窗口控制按钮（单窗口）",
+                    title: "单任务控制按钮",
                     message: error.localizedDescription,
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "好", style: .default))
                 present(alert, animated: true)
             }
-            globalUninstallButton.isEnabled = true
-            refreshGlobalButtons()
+            toggle.isEnabled = true
+            refreshGlobalSwitch()
         }
     }
 
