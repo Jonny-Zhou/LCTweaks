@@ -3,7 +3,7 @@
 LC UIAddOn 插件。App 界面右上角齿轮胶囊，点击打开设置面板，
 含版本信息与在线更新。
 
-- 版本：1.28.0（2026-12-31）
+- 版本：1.28.1（2026-12-31）
 - 产物：`LCSetGo.dylib`（arm64，iOS 16+）
 - 数据/日志：`Documents/LCSetGo/addon.log`，StikJIT 日志
   `Documents/LCStikJIT/addon.log`
@@ -22,7 +22,7 @@ LC UIAddOn 插件。App 界面右上角齿轮胶囊，点击打开设置面板�
   JIT 工具切到 StikDebug，关还原原选择；「导入配对文件」
   自动复制改名为 `Documents/LCStikJIT/pairingFile.plist`，
   按钮旁红「未导入」/绿「已导入」状态。引擎不内嵌
-  （插件瘦身），首次开启自动下载载荷（ZCJIT 1.0.2 /
+  （插件瘦身），首次开启自动下载载荷（多路线兜底，ZCJIT 1.0.2 /
   StikJIT 2.0.1，sha256 校验），面板显示载荷状态
   （未下载/下载中/已就绪/失败重试）。需 iOS 17.4+、开发者模式、
   LocalDevVPN 回环与配对文件。经典（单任务）模式暂不支持。
