@@ -1,3 +1,46 @@
+// 1.27.0 续6 (Jonny 2026-12-31): 去掉手动
+// 「解除占用」按钮 (自动解除够用); 模块自动
+// 签名增强 (证书判定/触发/扫描兜底, 见
+// LCSetGoAutoSign); 面板掉帧优化 (壁纸预模糊
+// 替代全屏玻璃实时模糊, displaylink 只在位移
+// 时更新) + 底部通底无圆角 (背景延伸至屏底,
+// 顶部保持圆角)。
+// LCSetGo 1.27.0 — StikJIT 合并进 Set (Jonny
+// 2026-12-31 批准): 独立插件 LCStikJIT 0.1.0
+// 多任务真机调通后并入。面板系统组整行:
+// 左「StikJIT」开关 (默认关) + 右「导入配对
+// 文件」按钮 (文件选择器, 自动复制改名为
+// Documents/LCStikJIT/pairingFile.plist)。
+// 开 = 拦截 stikjit:// 带 pid 链接 (多任务),
+// 内嵌 ZCJIT 1.0.2/StikJIT 2.0.1 引擎载荷
+// 播种签名后宿主进程 attach, 失败回退原链接
+// 交 StikDebug; 关 = 不装钩子/不预热, 链接
+// 原样放行; 经典无 pid 链接始终放行。宿主
+// UI 进程 only (global/guest 不跑)。含 1.26.1
+// global 自愈 (未单独发布, 本版取代)。
+// 1.27.0 续 (Jonny 2026-12-31): StikJIT 开关
+// 自动控制 LC 设置-JIT 工具: 开 = 保存原
+// LCJITEnablerType 后设为 1 (StikDebug, 拦截
+// 前提), 关 = 还原原值; 启动时开关已开则
+// 重申 =1 (原值记录保留), 关则不动。
+// 1.27.0 续2 (Jonny 真机反馈 2026-12-31):
+// StikJIT 开关与其它开关列对齐 (左半列卡片);
+// 多客体占用修复: 会话按 pid 跟踪去重, 每
+// intercept 独立线程 + 20s 看门狗超时回退原
+// 链接, 失败重试一次, 过期/已回退会话不再
+// 迟到 attach, observer 用完移除。
+// 1.27.0 续3 (Jonny 2026-12-31): 导入按钮
+// 左侧常显配对状态: 有配对文件绿「已导入」,
+// 无则红「未导入」, 字号略小于按钮 (面板
+// 打开/导入后刷新)。
+// LCSetGo 1.26.1 — global 自愈同步 (Jonny): 宿主
+// 启动时若 Tweaks/global 副本已存在、且与
+// UIAddOns 副本内容不一致 (FNV hash 记录比对,
+// 签名会改字节故不直接比两文件), 自动用
+// UIAddOns 覆盖同步 global (复用 install 复制+
+// 签名)。global 不存在不新建, 开关语义不变;
+// 闪退救援只覆盖 UIAddOns 一份, 重启后 global
+// 自己跟上。fail-closed, 日志 global heal。
 // LCSetGo 1.26.0 — 「共N个 App」计数标签 (网格
 // footer LCAppGridLabel) 壁纸模式同 App 名称显示
 // 逻辑: 白字+加强阴影 (alpha 0.65+layer radius2,
@@ -522,10 +565,11 @@ import UIKit
 import Combine
 import LocalAuthentication
 import PhotosUI
+import UniformTypeIdentifiers
 
 enum LCSetGoInfo {
-    static let version = "1.26.0"
-    static let buildDate = "2026-12-30"
+    static let version = "1.27.0"
+    static let buildDate = "2026-12-31"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
     // behind a 5-minute CDN cache that ignores query strings,
@@ -636,7 +680,11 @@ public func lcSetGoStart(_ pathPtr: UnsafePointer<CChar>?) {
             return
         }
         if hostUI {
+            LCSetGoGlobalCopy.healIfNeeded()
             LCSetGoCapsuleController.shared.start()
+            // 1.27.0: StikJIT host-UI only; switch
+            // off = no hook, no prewarm.
+            LCSetGoStikJIT.shared.startIfEnabled()
         } else {
             LCSetGoGuestLights.start()
         }
@@ -1345,8 +1393,18 @@ enum LCSetGoAutoSign {
         // Let the host UI settle first; signing is
         // async and the restart prompt needs a
         // presenter anyway.
+        lcSetGoLog("auto sign install enabled="
+            + "\(enabled) cert=\(hasCertificate()) "
+            + "signer=\(signerAvailable())")
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 2) {
+            checkIfEnabled(force: true)
+        }
+        // 续6: second pass catches modules imported
+        // while LC was launching / first scan raced
+        // the import, and unsticks a wedged inFlight.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 12) {
             checkIfEnabled(force: true)
         }
     }
@@ -1421,15 +1479,32 @@ enum LCSetGoAutoSign {
     }
 
     private static func hasCertificate() -> Bool {
-        guard let cls = NSClassFromString("LCSharedUtils")
+        // 续6: empty-string password is a real
+        // certificate (no-password .p12); the old
+        // !isEmpty check skipped signing entirely
+        // for those. Certificate present = password
+        // key exists (even empty) OR LCUtils has
+        // certificate data loaded.
+        if let cls = NSClassFromString("LCSharedUtils")
                 as? NSObject.Type,
-              cls.responds(to: Selector(
+           cls.responds(to: Selector(
                 ("certificatePassword"))),
-              let password = cls.perform(Selector(
+           cls.perform(Selector(
                 ("certificatePassword")))?
-                  .takeUnretainedValue() as? String
-        else { return false }
-        return !password.isEmpty
+                  .takeUnretainedValue() != nil {
+            return true
+        }
+        if let cls = NSClassFromString("LCUtils")
+                as? NSObject.Type,
+           cls.responds(to: Selector(
+                ("certificateData"))),
+           let data = cls.perform(Selector(
+                ("certificateData")))?
+                  .takeUnretainedValue() as? Data,
+           !data.isEmpty {
+            return true
+        }
+        return false
     }
 
     private static func signerAvailable() -> Bool {
@@ -1490,8 +1565,19 @@ enum LCSetGoAutoSign {
                         enumerator.skipDescendants()
                     } else if name.hasSuffix(".framework") {
                         enumerator.skipDescendants()
-                        if let executable = Bundle(url: url)?
-                            .executableURL,
+                        // 续6: manually imported frameworks
+                        // may lack CFBundleExecutable;
+                        // fall back to the conventional
+                        // binary name inside the bundle.
+                        let fallback = url.appending(
+                            path: String(name.dropLast(
+                                ".framework".count)))
+                        let executable = Bundle(url: url)?
+                            .executableURL
+                            ?? (fm.fileExists(
+                                atPath: fallback.path)
+                                ? fallback : nil)
+                        if let executable,
                            seen.insert(executable
                                .standardizedFileURL.path)
                                .inserted {
@@ -1725,6 +1811,17 @@ enum LCSetGoAutoSign {
             return
         }
         lcSetGoLog("auto sign signing count=\(urls.count)")
+        // 续6: if the host completion never fires,
+        // inFlight would wedge auto-sign for the
+        // whole launch; release after 60s.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 60) {
+            if inFlight {
+                inFlight = false
+                lcSetGoLog("auto sign inFlight watchdog "
+                    + "released (no completion in 60s)")
+            }
+        }
         let block: @convention(block)
             (Bool, NSError?) -> Void = { success, error in
             DispatchQueue.main.async {
@@ -3697,12 +3794,14 @@ final class LCSetGoCapsuleController: NSObject,
         let panel = LCSetGoPanelViewController()
         panel.pendingAutoInstall = autoInstall
         let nav = UINavigationController(rootViewController: panel)
-        nav.modalPresentationStyle = .pageSheet
-        if let sheet = nav.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-            // 续7: 容器系统默认 dimmed, 面板自绘背景
-        }
+        // 续10: stop patching pageSheet container
+        // (iOS 26 floating inset, white right/bottom
+        // persisted through 续9). Custom presentation:
+        // full-width, bottom-flush frame we own,
+        // top corners via own mask, drag detents.
+        nav.modalPresentationStyle = .custom
+        nav.transitioningDelegate =
+            LCSetGoPanelTransitioning.shared
         appList.present(nav, animated: true)
         lcSetGoLog("panel opened")
     }
@@ -5143,13 +5242,73 @@ enum LCSetGoGlobalCopy {
         } else {
             try fm.moveItem(at: staging, to: globalDylib)
         }
+        if let sourceHash = fileHash(source) {
+            UserDefaults.standard.set(sourceHash,
+                                      forKey: syncHashKey)
+        }
         lcSetGoLog("global copy installed from=\(source.lastPathComponent)")
+    }
+
+    /// 1.26.1 global 自愈同步: global 已存在且与
+    /// UIAddOns 内容不一致时, 用 UIAddOns 覆盖同步。
+    /// 签名会改文件字节, 两副本不能直接 hash 比对
+    /// (会每次启动都同步); 改记录上次同步时
+    /// UIAddOns 的 hash, UIAddOns 被手动覆盖/更新
+    /// 后 hash 变化即触发。global 不存在不新建。
+    private static let syncHashKey = "LCSetGoGlobalSyncSourceHash"
+    private static var healStarted = false
+
+    private static func fileHash(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              !data.isEmpty else { return nil }
+        var hash: UInt64 = 14695981039346656037
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return "\(data.count)-\(String(hash, radix: 16))"
+    }
+
+    static func healIfNeeded() {
+        guard !healStarted else { return }
+        healStarted = true
+        guard isInstalled else {
+            lcSetGoLog("global heal skipped, not installed")
+            return
+        }
+        guard let sourceHash = fileHash(addOnDylib) else {
+            lcSetGoLog("global heal skipped, no addOn copy")
+            return
+        }
+        let recorded = UserDefaults.standard
+            .string(forKey: syncHashKey)
+        // 已同步过这份 UIAddOns 且 global 大小一致
+        // = 内容一致, 跳过 (大小兜底 global 被换)。
+        let fm = FileManager.default
+        let addOnSize = (try? fm.attributesOfItem(
+            atPath: addOnDylib.path))?[.size] as? Int
+        let globalSize = (try? fm.attributesOfItem(
+            atPath: globalDylib.path))?[.size] as? Int
+        if recorded == sourceHash, addOnSize == globalSize {
+            lcSetGoLog("global heal skipped, in sync")
+            return
+        }
+        lcSetGoLog("global heal syncing recorded=\(recorded ?? "nil") source=\(sourceHash)")
+        Task {
+            do {
+                try await install(from: addOnDylib)
+                lcSetGoLog("global heal synced")
+            } catch {
+                lcSetGoLog("global heal failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     static func uninstall() throws {
         if isInstalled {
             try FileManager.default.removeItem(at: globalDylib)
         }
+        UserDefaults.standard.removeObject(forKey: syncHashKey)
         lcSetGoLog("global copy uninstalled")
     }
 
@@ -5794,6 +5953,254 @@ final class LCSetGoFloatingButtonView: UIControl {
 // in the restart alert, not the panel; the bottom big
 // button and status rows are gone.
 
+
+// MARK: - Panel custom presentation (续10)
+//
+// pageSheet on iOS 26 floats inset from edges and
+// its white container kept showing right/bottom
+// despite edge-attach/unclip patches (续7-续9).
+// Own the frame instead: full container width,
+// bottom flush, top corners masked on presented
+// view, dimming + grabber + drag between
+// medium/large heights, swipe-down dismiss.
+
+final class LCSetGoPanelTransitioning: NSObject,
+    UIViewControllerTransitioningDelegate {
+    static let shared = LCSetGoPanelTransitioning()
+    func presentationController(
+        forPresented presented: UIViewController,
+        presenting: UIViewController?,
+        source: UIViewController
+    ) -> UIPresentationController? {
+        LCSetGoPanelPresentationController(
+            presentedViewController: presented,
+            presenting: presenting)
+    }
+    func animationController(
+        forPresented presented: UIViewController,
+        presenting: UIViewController,
+        source: UIViewController
+    ) -> UIViewControllerAnimatedTransitioning? {
+        LCSetGoPanelAnimator(presenting: true)
+    }
+    func animationController(
+        forDismissed dismissed: UIViewController
+    ) -> UIViewControllerAnimatedTransitioning? {
+        LCSetGoPanelAnimator(presenting: false)
+    }
+}
+
+final class LCSetGoPanelAnimator: NSObject,
+    UIViewControllerAnimatedTransitioning {
+    private let presenting: Bool
+    init(presenting: Bool) { self.presenting = presenting }
+    func transitionDuration(
+        using context: UIViewControllerContextTransitioning?
+    ) -> TimeInterval { 0.35 }
+    func animateTransition(
+        using context: UIViewControllerContextTransitioning
+    ) {
+        let container = context.containerView
+        if presenting {
+            guard let toView = context.view(forKey: .to)
+            else { context.completeTransition(false); return }
+            let final = context.finalFrame(
+                for: context.viewController(forKey: .to)!)
+            // 续13 (Jonny): slide up only, no
+            // left-to-right expand. Lock final
+            // width/height before animating and
+            // lay out at final size first, so
+            // content/background never grow
+            // horizontally during presentation.
+            UIView.performWithoutAnimation {
+                toView.frame = final.offsetBy(
+                    dx: 0, dy: container.bounds.height)
+                toView.bounds.size = final.size
+                container.addSubview(toView)
+                toView.layoutIfNeeded()
+                toView.layer.removeAllAnimations()
+            }
+            UIView.animate(
+                withDuration: transitionDuration(using: context),
+                delay: 0,
+                options: [.curveEaseOut],
+                animations: {
+                    toView.frame = CGRect(
+                        x: final.origin.x,
+                        y: final.origin.y,
+                        width: final.width,
+                        height: final.height)
+                    toView.layoutIfNeeded()
+                },
+                completion: {
+                    context.completeTransition(!$0 ? false
+                        : !context.transitionWasCancelled)
+                })
+        } else {
+            guard let fromView = context.view(forKey: .from)
+            else { context.completeTransition(false); return }
+            UIView.animate(
+                withDuration: transitionDuration(using: context),
+                delay: 0,
+                options: [.curveEaseIn],
+                animations: {
+                    fromView.frame = fromView.frame.offsetBy(
+                        dx: 0, dy: container.bounds.height)
+                },
+                completion: { _ in
+                    context.completeTransition(
+                        !context.transitionWasCancelled)
+                })
+        }
+    }
+}
+
+final class LCSetGoPanelPresentationController:
+    UIPresentationController, UIGestureRecognizerDelegate {
+    private let dimming = UIView()
+    private let grabber = UIView()
+    private var heightOverride: CGFloat?
+    private var large = false
+    private var panning = false
+    private var panStartHeight: CGFloat = 0
+
+    private func mediumHeight(_ h: CGFloat) -> CGFloat {
+        max(480, h * 0.62)
+    }
+    private func largeHeight(_ h: CGFloat) -> CGFloat {
+        h - (containerView?.safeAreaInsets.top ?? 47) - 8
+    }
+    override var frameOfPresentedViewInContainerView: CGRect {
+        guard let c = containerView else { return .zero }
+        let h = heightOverride
+            ?? (large ? largeHeight(c.bounds.height)
+                      : mediumHeight(c.bounds.height))
+        return CGRect(x: 0, y: c.bounds.height - h,
+                      width: c.bounds.width, height: h)
+    }
+    override func presentationTransitionWillBegin() {
+        guard let c = containerView,
+              let presented = presentedView else { return }
+        dimming.frame = c.bounds
+        dimming.backgroundColor = UIColor.black
+            .withAlphaComponent(0.35)
+        dimming.alpha = 0
+        dimming.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        dimming.addGestureRecognizer(UITapGestureRecognizer(
+            target: self, action: #selector(dimmingTapped)))
+        c.insertSubview(dimming, at: 0)
+        presented.layer.cornerRadius = 38
+        presented.layer.maskedCorners =
+            [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        presented.clipsToBounds = true
+        // 续14 (Jonny): presented bg must NOT be
+        // white — ultraThin blur samples backdrop
+        // past the wallpaper's bottom edge and
+        // washes the bottom strip white. Clear:
+        // backdrop there is dimming + mirrored
+        // wallpaper extension, never white.
+        presented.backgroundColor = .clear
+        grabber.backgroundColor = UIColor.label
+            .withAlphaComponent(0.3)
+        grabber.layer.cornerRadius = 2.5
+        grabber.translatesAutoresizingMaskIntoConstraints = false
+        presented.addSubview(grabber)
+        NSLayoutConstraint.activate([
+            grabber.topAnchor.constraint(
+                equalTo: presented.topAnchor, constant: 8),
+            grabber.centerXAnchor.constraint(
+                equalTo: presented.centerXAnchor),
+            grabber.widthAnchor.constraint(equalToConstant: 36),
+            grabber.heightAnchor.constraint(equalToConstant: 5),
+        ])
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(panned(_:)))
+        pan.delegate = self
+        presented.addGestureRecognizer(pan)
+        presentedViewController.transitionCoordinator?
+            .animate(alongsideTransition: { _ in
+                self.dimming.alpha = 1
+            })
+    }
+    override func dismissalTransitionWillBegin() {
+        presentedViewController.transitionCoordinator?
+            .animate(alongsideTransition: { _ in
+                self.dimming.alpha = 0
+            })
+    }
+    override func containerViewWillLayoutSubviews() {
+        super.containerViewWillLayoutSubviews()
+        dimming.frame = containerView?.bounds ?? .zero
+        // 续13: during present/dismiss the
+        // animator owns the frame (vertical
+        // slide only); resetting here mid-
+        // transition caused horizontal expand.
+        if !panning,
+           presentedViewController
+               .transitionCoordinator == nil {
+            presentedView?.frame =
+                frameOfPresentedViewInContainerView
+        }
+    }
+    @objc private func dimmingTapped() {
+        presentedViewController.dismiss(animated: true)
+    }
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        // Drag only from top strip (grabber/nav
+        // area); content scroll/switches untouched.
+        touch.location(in: presentedView).y < 64
+    }
+    @objc private func panned(_ pan: UIPanGestureRecognizer) {
+        guard let c = containerView,
+              let presented = presentedView else { return }
+        let total = c.bounds.height
+        switch pan.state {
+        case .began:
+            panning = true
+            panStartHeight = presented.frame.height
+            // 续16: matte only, no effect swap
+            // during drag (switching flashed).
+        case .changed:
+            let h = min(largeHeight(total),
+                        max(240, panStartHeight
+                            - pan.translation(in: c).y))
+            heightOverride = h
+            presented.frame = CGRect(
+                x: 0, y: total - h,
+                width: c.bounds.width, height: h)
+            // 续11: force layout so background
+            // layers stretch with height now,
+            // not next runloop (bottom white).
+            presented.layoutIfNeeded()
+        case .ended, .cancelled:
+            panning = false
+            let velocity = pan.velocity(in: c).y
+            let h = presented.frame.height
+            if velocity > 900
+                || h < mediumHeight(total) - 140 {
+                presentedViewController.dismiss(animated: true)
+                return
+            }
+            large = abs(h - largeHeight(total))
+                < abs(h - mediumHeight(total))
+            heightOverride = nil
+            UIView.animate(withDuration: 0.3,
+                           delay: 0,
+                           options: [.curveEaseOut],
+                           animations: {
+                presented.frame =
+                    self.frameOfPresentedViewInContainerView
+                presented.layoutIfNeeded()
+            })
+        default:
+            break
+        }
+    }
+}
+
 final class LCSetGoPanelViewController: UIViewController {
     private let checkButton = UIButton(type: .system)
     /// 1.25.0 续3 (Jonny): 单窗口 = 开关胶囊,
@@ -5815,15 +6222,42 @@ final class LCSetGoPanelViewController: UIViewController {
     /// against the panel position, so it lines
     /// up with the App-page wallpaper instead of
     /// being aspectFill-squeezed into the panel.
+    /// 1.27.0 续3 (Jonny): pairing state label
+    /// left of the 导入配对文件 button; always
+    /// shown, green 已导入 / red 未导入.
+    private let pairingStateLabel = UILabel()
     private var panelWallpaperView: UIImageView?
+    private var panelWallpaperMirror: UIImageView?
     private var panelWallpaperDim: UIView?
     private var panelWallpaperLink: CADisplayLink?
+    /// 续16: panel background is matte only
+    /// (ultraThin frost, no glass switching —
+    /// swapping effects flashed).
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         refreshGlobalSwitch()
+        refreshPairingState()
+        // 续10: custom presentation owns frame;
+        // no ancestor unclip/container clearing.
+        navigationController?.view.backgroundColor = .clear
         alignPanelWallpaper()
         startPanelWallpaperLink()
+    }
+
+    /// 1.27.0 续3 (Jonny): pairing state left
+    /// of the import button, always shown:
+    /// green 已导入 when a pairing file exists
+    /// (LCStikJIT folder or any search path),
+    /// red 未导入 otherwise.
+    func refreshPairingState() {
+        if LCSetGoStikJIT.hasPairingFile() {
+            pairingStateLabel.text = "已导入"
+            pairingStateLabel.textColor = .systemGreen
+        } else {
+            pairingStateLabel.text = "未导入"
+            pairingStateLabel.textColor = .systemRed
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -5853,6 +6287,12 @@ final class LCSetGoPanelViewController: UIViewController {
         let link = CADisplayLink(
             target: self,
             selector: #selector(panelWallpaperTick))
+        // 续6: 60Hz is plenty for a background
+        // offset; ProMotion 120 doubled the work.
+        link.preferredFrameRateRange =
+            CAFrameRateRange(minimum: 30,
+                             maximum: 60,
+                             preferred: 60)
         link.add(to: .main, forMode: .common)
         panelWallpaperLink = link
     }
@@ -5883,15 +6323,37 @@ final class LCSetGoPanelViewController: UIViewController {
         } else {
             originInWindow = view.convert(.zero, to: nil)
         }
-        let frame = CGRect(
-            x: -(window.frame.origin.x
+        // 续7: frame writes (续5 known-good);
+        // skip sub-half-point jitter only.
+        // 续9: clip extends -80 leading, so
+        // wallpaper x shifts +80 in clip coords.
+        let target = CGRect(
+            x: 80 - (window.frame.origin.x
                 + originInWindow.x),
             y: -(window.frame.origin.y
                 + originInWindow.y),
             width: screenSize.width,
             height: screenSize.height)
-        if wallpaperView.frame != frame {
-            wallpaperView.frame = frame
+        let current = wallpaperView.frame
+        if abs(current.origin.x - target.origin.x) > 0.5
+            || abs(current.origin.y - target.origin.y) > 0.5
+            || current.size != target.size {
+            wallpaperView.frame = target
+        }
+        // 续14: mirrored copy below the wallpaper
+        // bottom edge, so blur sampling past the
+        // panel bottom sees wallpaper, not white.
+        if let mirror = panelWallpaperMirror {
+            let center = CGPoint(
+                x: target.origin.x + target.width / 2,
+                y: target.origin.y + target.height * 1.5)
+            if abs(mirror.center.x - center.x) > 0.5
+                || abs(mirror.center.y - center.y) > 0.5
+                || mirror.bounds.size != target.size {
+                mirror.bounds = CGRect(
+                    origin: .zero, size: target.size)
+                mirror.center = center
+            }
         }
     }
 
@@ -5916,7 +6378,10 @@ final class LCSetGoPanelViewController: UIViewController {
         // 面板内壁纸图 + 玻璃 + 固定 tint, 不透
         // sheet 容器。拖动整块移动无重影, 半拉
         // 全拉同透度。无壁纸 = 系统底色。
-        view.backgroundColor = .systemBackground
+        // 续14: no white base under the frost —
+        // wallpaper (or clear over dimming) is
+        // the backdrop everywhere, incl. bottom.
+        view.backgroundColor = .clear
         if let docs = FileManager.default.urls(
             for: .documentDirectory,
             in: .userDomainMask).first,
@@ -5931,6 +6396,10 @@ final class LCSetGoPanelViewController: UIViewController {
             // position/scale (no squeeze).
             let clip = UIView()
             clip.clipsToBounds = true
+            // 续7 通底: background extends +90
+            // below panel bottom (square, sheet
+            // provides top rounding); no ancestor
+            // unclip (续6 doubling regression).
             clip.isUserInteractionEnabled = false
             clip.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(clip)
@@ -5938,11 +6407,14 @@ final class LCSetGoPanelViewController: UIViewController {
                 clip.topAnchor.constraint(
                     equalTo: view.topAnchor),
                 clip.bottomAnchor.constraint(
-                    equalTo: view.bottomAnchor),
+                    equalTo: view.bottomAnchor,
+                    constant: 600),
                 clip.leadingAnchor.constraint(
-                    equalTo: view.leadingAnchor),
+                    equalTo: view.leadingAnchor,
+                    constant: -80),
                 clip.trailingAnchor.constraint(
-                    equalTo: view.trailingAnchor),
+                    equalTo: view.trailingAnchor,
+                    constant: 80),
             ])
             let wallpaperView = UIImageView(
                 image: wallpaper)
@@ -5951,6 +6423,13 @@ final class LCSetGoPanelViewController: UIViewController {
             wallpaperView.frame = view.bounds
             clip.addSubview(wallpaperView)
             panelWallpaperView = wallpaperView
+            let mirror = UIImageView(image: wallpaper)
+            mirror.contentMode = .scaleAspectFill
+            mirror.clipsToBounds = true
+            mirror.transform = CGAffineTransform(
+                scaleX: 1, y: -1)
+            clip.addSubview(mirror)
+            panelWallpaperMirror = mirror
             let dim = UIView()
             dim.backgroundColor = .black
             dim.alpha = traitCollection
@@ -5970,39 +6449,46 @@ final class LCSetGoPanelViewController: UIViewController {
             ])
             panelWallpaperDim = dim
         }
-        let panelEffect: UIVisualEffect
-        if #available(iOS 26.0, *) {
-            let glass = UIGlassEffect(style: .clear)
-            glass.tintColor = UIColor.systemBackground
-                .withAlphaComponent(0.30)
-            panelEffect = glass
-        } else {
-            panelEffect = UIBlurEffect(
-                style: .systemUltraThinMaterial)
-        }
+        // 续16 (Jonny): glass/matte switching
+        // flashed; matte only, even more
+        // transparent than 续14. Clear backing
+        // + mirrored wallpaper (续14) retained,
+        // so no white wash at the bottom.
+        let panelEffect = UIBlurEffect(
+            style: .systemUltraThinMaterial)
         if let bar = navigationController?.navigationBar {
             let appearance = UINavigationBarAppearance()
             appearance.configureWithTransparentBackground()
             bar.standardAppearance = appearance
             bar.scrollEdgeAppearance = appearance
         }
-        let panelGlass = UIVisualEffectView(
+        // 续12: frosted blur always on (wallpaper
+        // or not); extends past right/bottom so
+        // drag-up never exposes white.
+        let panelFrost = UIVisualEffectView(
             effect: panelEffect)
-        panelGlass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(panelGlass)
+        panelFrost.translatesAutoresizingMaskIntoConstraints = false
+        panelFrost.clipsToBounds = true
+        panelFrost.isUserInteractionEnabled = false
+        view.addSubview(panelFrost)
         NSLayoutConstraint.activate([
-            panelGlass.topAnchor.constraint(
+            panelFrost.topAnchor.constraint(
                 equalTo: view.topAnchor),
-            panelGlass.bottomAnchor.constraint(
-                equalTo: view.bottomAnchor),
-            panelGlass.leadingAnchor.constraint(
-                equalTo: view.leadingAnchor),
-            panelGlass.trailingAnchor.constraint(
-                equalTo: view.trailingAnchor),
+            panelFrost.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor,
+                constant: 600),
+            panelFrost.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor,
+                constant: -80),
+            panelFrost.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor,
+                constant: 80),
         ])
         let fixedTint = UIView()
+        fixedTint.clipsToBounds = true
         fixedTint.backgroundColor = UIColor
-            .systemBackground.withAlphaComponent(0.45)
+            .systemBackground.withAlphaComponent(
+                panelWallpaperView == nil ? 0.20 : 0.04)
         fixedTint.isUserInteractionEnabled = false
         fixedTint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(fixedTint)
@@ -6010,11 +6496,14 @@ final class LCSetGoPanelViewController: UIViewController {
             fixedTint.topAnchor.constraint(
                 equalTo: view.topAnchor),
             fixedTint.bottomAnchor.constraint(
-                equalTo: view.bottomAnchor),
+                equalTo: view.bottomAnchor,
+                constant: 600),
             fixedTint.leadingAnchor.constraint(
-                equalTo: view.leadingAnchor),
+                equalTo: view.leadingAnchor,
+                constant: -80),
             fixedTint.trailingAnchor.constraint(
-                equalTo: view.trailingAnchor),
+                equalTo: view.trailingAnchor,
+                constant: 80),
         ])
         navigationItem.rightBarButtonItem
  = UIBarButtonItem(
@@ -6255,6 +6744,81 @@ final class LCSetGoPanelViewController: UIViewController {
             else { return }
             LCSetGoFloatingButton.switchFlipped(toggle.isOn)
         }, for: .valueChanged)
+        // 1.27.0 (Jonny): StikJIT 整行, 系统组。
+        // 左开关 (默认关) + 右导入配对文件按钮。
+        let stikJITSwitch = UISwitch()
+        stikJITSwitch.isOn = LCSetGoStikJIT.enabled
+        stikJITSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoStikJIT.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        var importConfig = UIButton.Configuration.filled()
+        importConfig.title = "导入配对文件"
+        importConfig.cornerStyle = .capsule
+        importConfig.buttonSize = .small
+        importConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 6, leading: 14, bottom: 6, trailing: 14)
+        let importPairingButton = UIButton(type: .system)
+        importPairingButton.configuration = importConfig
+        importPairingButton.titleLabel?.font =
+            .systemFont(ofSize: 13, weight: .medium)
+        importPairingButton.setContentHuggingPriority(
+            .required, for: .horizontal)
+        importPairingButton.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+        importPairingButton.addAction(UIAction { [weak self] _ in
+            self?.importPairingTapped()
+        }, for: .primaryActionTriggered)
+        func makeStikJITRow() -> UIView {
+            // 1.27.0 续2 (Jonny): 开关与其它开关
+            // 同步对齐 — 左半列走 makeCard (与双列
+            // 左列同宽, 开关右缘同 x), 右半列放
+            // 导入按钮右对齐 (右缘同右列开关)。
+            // makeRow fillEqually spacing 10, 与
+            // 其它行完全一致; 行高 = makeCard 高。
+            let right = UIView()
+            importPairingButton.translatesAutoresizingMaskIntoConstraints = false
+            right.addSubview(importPairingButton)
+            // 1.27.0 续3 (Jonny): pairing state
+            // label left of the button (font a
+            // touch smaller than the button's
+            // 13pt); button right edge aligned.
+            pairingStateLabel.font =
+                .systemFont(ofSize: 11, weight: .semibold)
+            pairingStateLabel.setContentHuggingPriority(
+                .required, for: .horizontal)
+            pairingStateLabel
+                .setContentCompressionResistancePriority(
+                    .required, for: .horizontal)
+            pairingStateLabel
+                .translatesAutoresizingMaskIntoConstraints
+                = false
+            right.addSubview(pairingStateLabel)
+            NSLayoutConstraint.activate([
+                importPairingButton.trailingAnchor.constraint(
+                    equalTo: right.trailingAnchor,
+                    constant: -2),
+                importPairingButton.centerYAnchor.constraint(
+                    equalTo: right.centerYAnchor),
+                pairingStateLabel.trailingAnchor.constraint(
+                    equalTo: importPairingButton
+                        .leadingAnchor,
+                    constant: -8),
+                pairingStateLabel.centerYAnchor.constraint(
+                    equalTo: right.centerYAnchor),
+                pairingStateLabel.leadingAnchor.constraint(
+                    greaterThanOrEqualTo: right
+                        .leadingAnchor),
+            ])
+            refreshPairingState()
+            let mainRow = makeRow(
+                makeCard(title: "StikJIT",
+                         symbol: "bolt",
+                         control: stikJITSwitch),
+                right)
+            return mainRow
+        }
         // 1.25.0 续2 (Jonny) 布局 C 修订: section
         // headers + two-column compact cards;
         // 窗口控制按钮（单窗口）full-width row
@@ -6323,6 +6887,8 @@ final class LCSetGoPanelViewController: UIViewController {
                 makeCard(title: "模块自动签名",
                          symbol: "signature",
                          control: autoSignSwitch)),
+            // 1.27.0 (Jonny): StikJIT 独占一行。
+            makeStikJITRow(),
         ])
         stack.axis = .vertical
         stack.spacing = 8
@@ -6702,5 +7268,1236 @@ final class LCSetGoPanelViewController: UIViewController {
             if x != y { return x > y }
         }
         return false
+    }
+}
+
+// MARK: - StikJIT (1.27.0, merged from LCStikJIT 0.1.0)
+//
+// Standalone plugin proven on Jonny's device
+// 2026-12-31 (multitask guest, JIT opened), then
+// merged here per Jonny: panel switch (default
+// off) + import-pairing button, full-width row in
+// the system group.
+//
+// - Host UI process only: startIfEnabled is called
+//   from the hostUI branch of lcSetGoStart, so the
+//   global copy (inactive in host) and guest
+//   processes never run it.
+// - Switch off = no openURL hook installed, no
+//   prewarm, zero effect. Once installed (first
+//   switch-on) the hook cannot be uninstalled, so
+//   the callback re-checks the switch and passes
+//   every URL through while off.
+// - On: intercepts stikjit:// URLs carrying pid=
+//   (multitask flow), runs the proven ZCJIT payload
+//   (StikJIT 2.0.1, payload 1.0.2, zip sha256
+//   aa47b955…24ca verified at build time)
+//   unmodified in the host process: payload files
+//   embedded in this dylib, seeded to
+//   Documents/LCStikJIT/payload on first use,
+//   signed with the LC certificate when the LCUtils
+//   signer is available, then dlopened. ZCJITMain
+//   expects a LiveProcessHandler class (appex);
+//   the host has none, so a minimal one is
+//   registered dynamically (retrievedAppInfo + nil
+//   extensionContext), host process only, refusing
+//   to shadow the real appex class.
+// - Switch also drives LC's own JIT-tool setting
+//   (Jonny 2026-12-31): on = save the current
+//   app-group LCJITEnablerType, then set it to 1
+//   (StikDebug, the value that makes LC emit the
+//   stikjit:// pid URLs we intercept); off =
+//   restore the saved original. Launch with the
+//   switch persisted on re-applies =1 keeping the
+//   original record; off at launch = untouched.
+//   Suite via LCSharedUtils.appGroupID, same route
+//   as darkModeIcon (LC's appGroupUserDefault is
+//   UserDefaults(suiteName: appGroupID())). Suite
+//   unavailable = log only, interception still
+//   works, never crash.
+// - Classic URLs (no pid) always pass through.
+// - Any failure before attach falls back to
+//   opening the original stikjit:// URL
+//   (StikDebug). Fail-closed everywhere: missing
+//   class/method/pairing/payload = log + fallback,
+//   never crash the host.
+
+@_silgen_name("LCStikJITInstallOpenURLHook")
+func lcStikJITInstallOpenURLHook(
+    _ callback: @convention(c) (UnsafePointer<CChar>) -> Bool
+) -> Bool
+
+@_silgen_name("LCStikJITOpenOriginalURL")
+func lcStikJITOpenOriginalURL(_ url: UnsafePointer<CChar>)
+
+@_silgen_name("LCStikJITSeedPayload")
+func lcStikJITSeedPayload(_ baseDir: UnsafePointer<CChar>) -> Bool
+
+@_silgen_name("LCStikJITSetAppInfo")
+func lcStikJITSetAppInfo(_ info: NSDictionary) -> Bool
+
+/// Same log file as the standalone plugin:
+/// Documents/LCStikJIT/addon.log, prefix [StikJIT].
+/// 1.27.0 续4 (Jonny log 19M): writes serialized
+/// (concurrent sessions interleaved lines), file
+/// capped ~512K keeping the tail, repetitive
+/// payload spam coalesced into count summaries.
+private let lcStikJITLogLock = NSLock()
+private var lcStikJITSpamCounts: [String: Int] = [:]
+private var lcStikJITSpamLastSummary = Date()
+
+func lcStikJITLog(_ message: String) {
+    let spamKeys = [
+        "Handling signal",
+        "Failed to extract registers",
+    ]
+    lcStikJITLogLock.lock()
+    defer { lcStikJITLogLock.unlock() }
+    func flushSpam() {
+        guard !lcStikJITSpamCounts.isEmpty else {
+            return
+        }
+        let summary = lcStikJITSpamCounts
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key) x\($0.value)" }
+            .joined(separator: ", ")
+        lcStikJITSpamCounts = [:]
+        lcStikJITSpamLastSummary = Date()
+        lcStikJITWriteLogLine(
+            "payload spam coalesced: \(summary)")
+    }
+    if let key = spamKeys.first(where: {
+        message.contains($0)
+    }) {
+        lcStikJITSpamCounts[key, default: 0] += 1
+        let total = lcStikJITSpamCounts.values
+            .reduce(0, +)
+        if total >= 1000
+            || Date().timeIntervalSince(
+                lcStikJITSpamLastSummary) >= 30 {
+            flushSpam()
+        }
+        return
+    }
+    flushSpam()
+    lcStikJITWriteLogLine(message)
+}
+
+/// Caller holds lcStikJITLogLock.
+private func lcStikJITWriteLogLine(_ message: String) {
+    let fm = FileManager.default
+    guard let docs = fm.urls(for: .documentDirectory,
+                             in: .userDomainMask).first
+    else { return }
+    let dir = docs.appending(path: "LCStikJIT",
+                             directoryHint: .isDirectory)
+    try? fm.createDirectory(at: dir,
+                            withIntermediateDirectories: true)
+    let url = dir.appending(path: "addon.log")
+    if let size = (try? fm.attributesOfItem(
+            atPath: url.path)[.size] as? NSNumber)?
+            .intValue, size > 512 * 1024,
+       let data = try? Data(contentsOf: url) {
+        var tail = data.suffix(256 * 1024)
+        if let nl = tail.firstIndex(of: 0x0A) {
+            tail = tail[tail.index(after: nl)...]
+        }
+        try? Data(tail).write(to: url, options: .atomic)
+    }
+    let line = "\(Date()) [StikJIT] \(message)\n"
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? line.write(to: url, atomically: true,
+                        encoding: .utf8)
+    }
+}
+
+final class LCSetGoStikJIT {
+    static let shared = LCSetGoStikJIT()
+    static let defaultsKey = "LCSetGoStikJIT"
+    static let payloadVersion = "1.0.2"
+    static let engineVersion = "StikJIT 2.0.1"
+    /// LC 设置-JIT 工具, app-group defaults.
+    /// JITEnablerType: 0 SideJITServer, 1 StikDebug.
+    static let jitEnablerKey = "LCJITEnablerType"
+    static let stikDebugValue = 1
+    /// Saved original LCJITEnablerType (standard
+    /// defaults); absent = we hold no record.
+    static let originalJITEnablerKey =
+        "LCSetGoStikJITOriginalJITEnabler"
+
+    /// Panel switch, default off.
+    static var enabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    private let queue = DispatchQueue(
+        label: "app.jonny.lcsetgo.stikjit.serial",
+        qos: .userInitiated)
+    private var hookInstalled = false
+    private var prewarmed = false
+    // 1.27.0 续2 (Jonny 多客体占用): session
+    // lifecycle per pid. The payload's enableJIT
+    // blocks for the whole guest session and its
+    // ZCJITMain serializes on an internal queue
+    // (ZC runs one helper process per attach; in
+    // host we cannot), so a stale session can
+    // queue the next guest's attach past its JIT
+    // timeout ("StikDebug没有响应"). Sessions
+    // are tracked/deduped here, each intercept
+    // runs on its own thread, a watchdog falls
+    // back to the original URL, and a session
+    // that already fell back never attaches late.
+    private struct Session {
+        var startedAt = Date()
+        var attachedAt: Date?
+        var fellBack = false
+        var engineStarted = false
+        var superseded = false
+        var abandoned = false
+    }
+    private var sessions: [Int32: Session] = [:]
+    private var endedPIDs: [Int32: Date] = [:]
+    private let sessionLock = NSLock()
+    /// Serializes SetAppInfo + ZCJITMain: appInfo
+    /// is a single global the payload reads at
+    /// entry, so concurrent payload runs would
+    /// cross pid/pairing. Waiting sessions are
+    /// rescued by the watchdog, then skipped as
+    /// stale instead of attaching late.
+    private var payloadLock = NSLock()
+    static let attachWatchdogSeconds: TimeInterval = 35
+
+    private var docsDir: URL? {
+        FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first
+    }
+    private var baseDir: URL? {
+        docsDir?.appending(path: "LCStikJIT",
+                           directoryHint: .isDirectory)
+    }
+    private var payloadDir: URL? {
+        baseDir?.appending(path: "payload",
+                           directoryHint: .isDirectory)
+    }
+    private var zcjitBinary: URL? {
+        payloadDir?.appending(
+            path: "ZCJIT.framework/ZCJIT")
+    }
+    static var pairingDestination: URL? {
+        FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first?
+            .appending(path: "LCStikJIT/pairingFile.plist")
+    }
+
+    /// Host launch: switch off = nothing installed,
+    /// LC JIT tool untouched. Switch on = re-apply
+    /// StikDebug (original record kept), then hook.
+    func startIfEnabled() {
+        guard Self.enabled else {
+            lcSetGoLog("stikjit switch off, inactive")
+            return
+        }
+        Self.applyStikDebugTool(reason: "launch")
+        activate(reason: "launch")
+    }
+
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        lcSetGoLog("stikjit switch=\(on)")
+        lcStikJITLog("switch=\(on)")
+        if on {
+            applyStikDebugTool(reason: "panel")
+            shared.activate(reason: "panel")
+        } else {
+            restoreOriginalTool()
+        }
+        // Off: hook (if ever installed) passes every
+        // URL through; no prewarm, no attach.
+    }
+
+    // MARK: - LC JIT tool auto-select
+
+    /// App-group suite, same route as darkModeIcon:
+    /// LCSharedUtils.appGroupID -> suiteName. LC's
+    /// appGroupUserDefault is exactly that suite.
+    /// Nil fails closed (log, no crash).
+    private static func appGroupDefaults()
+        -> UserDefaults? {
+        guard let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+              cls.responds(to: Selector(("appGroupID"))),
+              let gid = cls.perform(
+                Selector(("appGroupID")))?
+                .takeUnretainedValue() as? String,
+              let suite = UserDefaults(suiteName: gid)
+        else { return nil }
+        return suite
+    }
+
+    /// Switch on (or launch re-apply): record the
+    /// current LCJITEnablerType once, then force
+    /// StikDebug (1) so LC emits stikjit:// pid
+    /// URLs. An existing record is never
+    /// overwritten, so launch re-apply and manual
+    /// tool changes while on cannot poison the
+    /// value restored on switch-off. Already 1
+    /// with no record records 1 (off restores 1,
+    /// i.e. stays StikDebug, as the user had it).
+    /// Missing key reads as 0 (SideJITServer, LC
+    /// default) and restores as explicit 0.
+    static func applyStikDebugTool(reason: String) {
+        guard let suite = appGroupDefaults() else {
+            lcStikJITLog(
+                "jit tool: app-group suite unavailable "
+                + "(\(reason)), cannot set StikDebug; "
+                + "interception still active")
+            lcSetGoLog(
+                "stikjit jit tool suite unavailable")
+            return
+        }
+        let current = suite.integer(
+            forKey: jitEnablerKey)
+        let hasRecord = UserDefaults.standard.object(
+            forKey: originalJITEnablerKey) != nil
+        if !hasRecord {
+            UserDefaults.standard.set(
+                current, forKey: originalJITEnablerKey)
+        }
+        if current != stikDebugValue {
+            suite.set(stikDebugValue,
+                      forKey: jitEnablerKey)
+            suite.synchronize()
+        }
+        let original = UserDefaults.standard.integer(
+            forKey: originalJITEnablerKey)
+        lcStikJITLog(
+            "jit tool (\(reason)): "
+            + "\(current)->\(stikDebugValue) "
+            + "(StikDebug), original saved=\(original)"
+            + (hasRecord ? " (record kept)" : ""))
+        lcSetGoLog(
+            "stikjit jit tool \(current)->"
+            + "\(stikDebugValue) original=\(original)")
+    }
+
+    /// Switch off: restore the saved original even
+    /// if the user changed the tool manually while
+    /// the switch was on (simple, predictable),
+    /// then clear the record. No record = leave
+    /// LC's setting untouched. Suite unavailable =
+    /// keep the record so a later off/on cycle can
+    /// still restore; log it.
+    static func restoreOriginalTool() {
+        guard UserDefaults.standard.object(
+            forKey: originalJITEnablerKey) != nil
+        else {
+            lcStikJITLog(
+                "jit tool restore: no saved original, "
+                + "LC setting untouched")
+            return
+        }
+        let original = UserDefaults.standard.integer(
+            forKey: originalJITEnablerKey)
+        guard let suite = appGroupDefaults() else {
+            lcStikJITLog(
+                "jit tool restore: app-group suite "
+                + "unavailable, record kept "
+                + "(original=\(original))")
+            lcSetGoLog(
+                "stikjit jit tool restore suite "
+                + "unavailable, record kept")
+            return
+        }
+        let current = suite.integer(
+            forKey: jitEnablerKey)
+        suite.set(original, forKey: jitEnablerKey)
+        suite.synchronize()
+        UserDefaults.standard.removeObject(
+            forKey: originalJITEnablerKey)
+        lcStikJITLog(
+            "jit tool restore: \(current)->\(original)"
+            + (current != stikDebugValue
+                ? " (tool was changed while switch on)"
+                : ""))
+        lcSetGoLog(
+            "stikjit jit tool restore "
+            + "\(current)->\(original)")
+    }
+
+    /// Remove stale result/progress files (payload
+    /// progress spam reached 9-15MB per file).
+    /// Folder stays: pairing, payload, DDI, log.
+    private func cleanStaleResultFiles() {
+        guard let baseDir else { return }
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(
+            atPath: baseDir.path)) ?? []
+        var removed = 0
+        for name in names
+        where name.hasPrefix("result-")
+            || name.hasPrefix("result.") {
+            try? fm.removeItem(
+                at: baseDir.appending(path: name))
+            removed += 1
+        }
+        if removed > 0 {
+            lcStikJITLog(
+                "cleaned \(removed) stale "
+                + "result/progress file(s)")
+        }
+    }
+
+    private func activate(reason: String) {
+        cleanStaleResultFiles()
+        if !hookInstalled {
+            let ok = lcStikJITInstallOpenURLHook { urlPtr in
+                let urlString = String(cString: urlPtr)
+                return LCSetGoStikJIT.shared
+                    .handleOpenURL(urlString)
+            }
+            hookInstalled = ok
+            lcStikJITLog(
+                "activate (\(reason)) setgo "
+                + "v\(LCSetGoInfo.version) payload "
+                + "\(Self.payloadVersion) "
+                + "\(Self.engineVersion) "
+                + "openURL hook installed=\(ok)")
+            lcSetGoLog("stikjit hook installed=\(ok)")
+            guard ok else { return }
+        }
+        if !prewarmed {
+            prewarmed = true
+            queue.async { [weak self] in
+                self?.prewarm()
+            }
+        }
+    }
+
+    /// Returns true when the URL is swallowed
+    /// (switch on + multitask stikjit with pid).
+    /// Everything else passes through untouched.
+    func handleOpenURL(_ urlString: String) -> Bool {
+        guard Self.enabled else { return false }
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "stikjit"
+        else { return false }
+        let items = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)?
+            .queryItems ?? []
+        let pidValue = items.first(
+            where: { $0.name == "pid" })?.value
+        guard let pidValue, let pid = Int32(pidValue),
+              pid > 0 else {
+            lcStikJITLog(
+                "classic stikjit URL (no pid), "
+                + "pass through: \(urlString)")
+            return false
+        }
+        let scriptData = items.first(
+            where: { $0.name == "script-data" })?.value
+            ?? ""
+        lcStikJITLog(
+            "intercept multitask stikjit pid=\(pid) "
+            + "script=\(!scriptData.isEmpty)")
+        sessionLock.lock()
+        if let existing = sessions[pid] {
+            sessionLock.unlock()
+            lcStikJITLog(
+                "duplicate intercept pid=\(pid) "
+                + "state=\(existing.attachedAt != nil ? "attached" : "pending")"
+                + " fellBack=\(existing.fellBack), "
+                + "swallowed (session already tracked)")
+            return true
+        }
+        // Latest intercept wins: older sessions not
+        // yet at the engine are superseded instead
+        // of piling behind a stale session.
+        var supersededPIDs: [Int32] = []
+        for (oldPID, var old) in sessions
+        where old.attachedAt == nil
+            && !old.engineStarted && !old.fellBack {
+            old.superseded = true
+            old.fellBack = true
+            sessions[oldPID] = old
+            supersededPIDs.append(oldPID)
+        }
+        let reused = endedPIDs[pid] != nil
+        sessions[pid] = Session()
+        let active = sessions.keys.sorted()
+        sessionLock.unlock()
+        lcStikJITLog(
+            "session start pid=\(pid)"
+            + (reused ? " (pid reused)" : "")
+            + " active=\(active)"
+            + (supersededPIDs.isEmpty ? ""
+               : " superseded="
+                 + "\(supersededPIDs.sorted())"))
+        // Own thread per intercept: a stale session
+        // blocking in the payload must not queue
+        // this guest behind it on a serial queue.
+        DispatchQueue.global(qos: .userInitiated)
+            .async { [weak self] in
+                self?.attach(pid: pid,
+                             scriptBase64: scriptData,
+                             originalURL: urlString)
+            }
+        // Watchdog: not attached in time (queued
+        // behind a stale session, engine hung) =
+        // hand the guest to StikDebug via the
+        // original URL instead of letting its JIT
+        // check time out with no response.
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now()
+                + Self.attachWatchdogSeconds)
+            { [weak self] in
+                self?.watchdog(pid: pid,
+                               originalURL: urlString)
+            }
+        return true
+    }
+
+    // MARK: - Pairing import (panel button)
+
+    /// Copy a user-picked pairing file to
+    /// Documents/LCStikJIT/pairingFile.plist.
+    /// Returns nil on success, error text on
+    /// failure. Validates the file parses as a
+    /// plist dictionary before replacing, so a
+    /// wrong pick never clobbers a working pairing.
+    static func importPairing(from picked: URL) -> String? {
+        let scoped = picked.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                picked.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let dest = pairingDestination else {
+            return "找不到 Documents 目录"
+        }
+        do {
+            let data = try Data(contentsOf: picked)
+            let parsed = try PropertyListSerialization
+                .propertyList(from: data, options: [],
+                              format: nil)
+            guard parsed is [String: Any] else {
+                lcStikJITLog(
+                    "pairing import rejected: "
+                    + "not a plist dictionary "
+                    + "(\(picked.lastPathComponent))")
+                return "这个文件不是配对文件（plist 格式不对）"
+            }
+            let fm = FileManager.default
+            try fm.createDirectory(
+                at: dest.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try data.write(to: dest, options: .atomic)
+            lcStikJITLog(
+                "pairing imported: "
+                + "\(picked.lastPathComponent) "
+                + "(\(data.count) B) -> "
+                + "Documents/LCStikJIT/pairingFile.plist")
+            lcSetGoLog("stikjit pairing imported "
+                       + "\(data.count) B")
+            // New pairing may unblock prewarm.
+            if enabled {
+                shared.prewarmed = false
+                shared.activate(reason: "pairing import")
+            }
+            return nil
+        } catch {
+            lcStikJITLog(
+                "pairing import failed: "
+                + error.localizedDescription)
+            return error.localizedDescription
+        }
+    }
+
+    // MARK: - Payload seeding / signing
+
+    private func ensurePayload() -> Bool {
+        guard let payloadDir, let zcjitBinary else {
+            return false
+        }
+        let fm = FileManager.default
+        let stikjitBinary = payloadDir.appending(
+            path: "ZCJIT.framework/Frameworks/"
+                + "StikJIT.framework/StikJIT")
+        func sizesOK() -> Bool {
+            let z = (try? fm.attributesOfItem(
+                atPath: zcjitBinary.path)[.size]
+                as? NSNumber)?.intValue
+            let s = (try? fm.attributesOfItem(
+                atPath: stikjitBinary.path)[.size]
+                as? NSNumber)?.intValue
+            return z == 124576 && s == 3206432
+        }
+        if sizesOK() {
+            lcStikJITLog("payload present")
+            return true
+        }
+        try? fm.createDirectory(
+            at: payloadDir,
+            withIntermediateDirectories: true)
+        let seeded = payloadDir.path.withCString {
+            lcStikJITSeedPayload($0)
+        }
+        lcStikJITLog("payload seed ok=\(seeded) "
+                     + "sizesOK=\(sizesOK())")
+        guard seeded, sizesOK() else { return false }
+        signPayload([zcjitBinary, stikjitBinary])
+        return true
+    }
+
+    private func signPayload(_ urls: [URL]) {
+        guard let cls = NSClassFromString("LCUtils")
+                as? NSObject.Type,
+              cls.responds(to: Selector(
+                ("signFilesWithURLs:completionHandler:")))
+        else {
+            lcStikJITLog(
+                "sign skipped: LCUtils signer missing, "
+                + "trying adhoc payload as-is")
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var result = "timeout"
+        let block: @convention(block)
+            (Bool, NSError?) -> Void = { ok, error in
+            result = "ok=\(ok) "
+                + (error?.localizedDescription ?? "")
+            sem.signal()
+        }
+        _ = cls.perform(
+            Selector(
+                ("signFilesWithURLs:completionHandler:")),
+            with: urls as NSArray, with: block)
+        _ = sem.wait(timeout: .now() + 60)
+        lcStikJITLog("payload sign \(result)")
+    }
+
+    // MARK: - Pairing file search
+
+    /// 1.27.0 续3 (Jonny): panel 已导入 state;
+    /// same search paths as findPairingFile,
+    /// without log spam.
+    static func hasPairingFile() -> Bool {
+        pairingFilePath(log: false) != nil
+    }
+
+    private func findPairingFile() -> String? {
+        Self.pairingFilePath(log: true)
+    }
+
+    private static func pairingFilePath(
+        log: Bool
+    ) -> String? {
+        let fm = FileManager.default
+        var bases: [URL] = []
+        if let docs = fm.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first {
+            bases.append(docs)
+        }
+        if let cls = NSClassFromString("LCSharedUtils")
+                as? NSObject.Type,
+           cls.responds(to: Selector(("appGroupID"))),
+           let gid = cls.perform(
+                Selector(("appGroupID")))?
+                .takeUnretainedValue() as? String,
+           let group = fm.containerURL(
+                forSecurityApplicationGroupIdentifier:
+                    gid) {
+            bases.append(group)
+        }
+        let relatives = [
+            "LCStikJIT/pairingFile.plist",
+            "StikJIT/pairingFile.plist",
+            "ZCModules/StikJIT/pairingFile.plist",
+            "pairingFile.plist",
+            "PairingFile_RemoteRP.plist",
+            "ALTPairingFile.plist",
+            "PairingFile_Lockdown.plist",
+            "SideStore/pairingFile.plist",
+        ]
+        for base in bases {
+            for rel in relatives {
+                let path = base.appending(path: rel).path
+                if fm.fileExists(atPath: path) {
+                    if log {
+                        lcStikJITLog(
+                            "pairing file found: \(rel)")
+                    }
+                    return path
+                }
+            }
+        }
+        if log {
+            lcStikJITLog(
+                "pairing file NOT found; import it "
+                + "from the Set panel or put it at "
+                + "Documents/LCStikJIT/"
+                + "pairingFile.plist")
+        }
+        return nil
+    }
+
+    // MARK: - Attach / prewarm
+
+    private func prewarm() {
+        guard Self.enabled else { return }
+        guard ensurePayload() else {
+            lcStikJITLog("prewarm skipped: no payload")
+            return
+        }
+        guard let pairing = findPairingFile() else {
+            lcStikJITLog("prewarm skipped: no pairing")
+            return
+        }
+        lcStikJITLog("prewarm start (DDI/VPN)")
+        let lock = payloadLock
+        lock.lock()
+        let code = runPayload(
+            pid: 0, pairingPath: pairing,
+            scriptBase64: "", prepareOnly: true)
+        lock.unlock()
+        lcStikJITLog("prewarm done code=\(code)")
+    }
+
+    /// Watchdog: session still unattached after
+    /// the timeout = fall back to the original
+    /// URL once. The blocked payload run, when it
+    /// eventually gets the lock, sees fellBack and
+    /// skips instead of attaching late to a guest
+    /// StikDebug already handled (or a reused pid).
+    private func watchdog(pid: Int32,
+                          originalURL: String) {
+        sessionLock.lock()
+        guard var session = sessions[pid],
+              session.attachedAt == nil,
+              !session.fellBack else {
+            sessionLock.unlock()
+            return
+        }
+        session.fellBack = true
+        sessions[pid] = session
+        sessionLock.unlock()
+        lcStikJITLog(
+            "watchdog pid=\(pid) not attached in "
+            + "\(Int(Self.attachWatchdogSeconds))s, "
+            + "fallback to original URL "
+            + "(stale session may still hold engine)")
+        DispatchQueue.main.async {
+            originalURL.withCString {
+                lcStikJITOpenOriginalURL($0)
+            }
+        }
+    }
+
+    /// Manual 解除占用 (Jonny fallback button):
+    /// drop every tracked session, remove attached
+    /// observers, swap in a fresh engine lock so
+    /// the next intercept is not blocked by a stuck
+    /// session thread, clean result leftovers.
+    /// The payload thread itself and its internal
+    /// serial queue cannot be killed; a queued
+    /// next attach runs when the stale payload
+    /// session ends (guest exit / engine error).
+    /// Returns how many sessions were cleared.
+    @discardableResult
+    func clearStuckSessions() -> Int {
+        sessionLock.lock()
+        let pids = Array(sessions.keys)
+        sessions = [:]
+        sessionLock.unlock()
+        for pid in pids {
+            removeAttachedObserver(pid: pid)
+            endedPIDs[pid] = Date()
+        }
+        payloadLock = NSLock()
+        cleanStaleResultFiles()
+        lcStikJITLog(
+            "manual clear: dropped \(pids.count) "
+            + "session(s) \(pids.sorted()), "
+            + "engine lock reset")
+        lcSetGoLog(
+            "stikjit manual clear \(pids.count) "
+            + "session(s)")
+        return pids.count
+    }
+
+    private func sessionFellBack(pid: Int32) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessions[pid]?.fellBack ?? true
+    }
+
+    private func attach(pid: Int32,
+                        scriptBase64: String,
+                        originalURL: String) {
+        let startedAt = Date()
+        func fallback(_ reason: String) {
+            sessionLock.lock()
+            let already = sessions[pid]?.fellBack
+                ?? true
+            if var session = sessions[pid] {
+                session.fellBack = true
+                sessions[pid] = session
+            }
+            sessionLock.unlock()
+            guard !already else {
+                lcStikJITLog(
+                    "attach pid=\(pid) failed "
+                    + "(\(reason)), already fell back, "
+                    + "no second fallback")
+                return
+            }
+            lcStikJITLog(
+                "attach pid=\(pid) failed (\(reason)), "
+                + "fallback to original URL")
+            DispatchQueue.main.async {
+                originalURL.withCString {
+                    lcStikJITOpenOriginalURL($0)
+                }
+            }
+        }
+        defer {
+            removeAttachedObserver(pid: pid)
+            sessionLock.lock()
+            let attached = sessions[pid]?.attachedAt
+            sessions[pid] = nil
+            endedPIDs[pid] = Date()
+            let active = sessions.keys.sorted()
+            sessionLock.unlock()
+            lcStikJITLog(
+                "session end pid=\(pid) "
+                + "attached=\(attached != nil) "
+                + "elapsed="
+                + "\(Int(Date().timeIntervalSince(startedAt)))s"
+                + " active=\(active)")
+        }
+        guard Self.enabled else {
+            fallback("switch turned off")
+            return
+        }
+        guard ensurePayload() else {
+            fallback("payload seed failed")
+            return
+        }
+        guard let pairing = findPairingFile() else {
+            fallback("pairing file missing")
+            return
+        }
+        observeAttached(pid: pid)
+        // Fresh attempt per intercept, one retry on
+        // a fast failure (stale tunnel/session state
+        // from the previous guest), then fallback.
+        // The payload already retries transient
+        // errors internally; this covers a whole
+        // run dying before attach.
+        var attempt = 0
+        while true {
+            attempt += 1
+            let waitStart = Date()
+            let lock = payloadLock
+            lock.lock()
+            let waited = Date()
+                .timeIntervalSince(waitStart)
+            if sessionFellBack(pid: pid) {
+                lock.unlock()
+                lcStikJITLog(
+                    "session pid=\(pid) attempt "
+                    + "\(attempt) skipped: already "
+                    + "fell back (waited "
+                    + "\(Int(waited))s for engine), "
+                    + "no late attach")
+                return
+            }
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                lock.unlock()
+                lcStikJITLog(
+                    "session pid=\(pid) attempt "
+                    + "\(attempt) skipped: guest "
+                    + "process gone")
+                return
+            }
+            sessionLock.lock()
+            if var session = sessions[pid] {
+                session.engineStarted = true
+                sessions[pid] = session
+            }
+            sessionLock.unlock()
+            lcStikJITLog(
+                "session pid=\(pid) attempt \(attempt) "
+                + "engine acquired (waited "
+                + "\(Int(waited))s)")
+            // Hard wait cap: payload may block in
+            // enableJIT waiting for a BRK the guest
+            // never sends (pid2056 sat 18s+ after
+            // attach_response in Jonny's log). The
+            // payload thread and its internal serial
+            // queue cannot be killed, but abandoning
+            // releases our lock, falls back, and lets
+            // the next session reach the engine entry
+            // instead of piling behind us. Attached
+            // sessions legitimately block handling
+            // guest BRKs; guest death bails early.
+            let codeBox = PayloadCodeBox()
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated)
+                .async { [weak self] in
+                    codeBox.code = self?.runPayload(
+                        pid: pid, pairingPath: pairing,
+                        scriptBase64: scriptBase64,
+                        prepareOnly: false) ?? 1
+                    done.signal()
+                }
+            var abandoned = false
+            var guestDead = false
+            let waitDeadline = Date()
+                .addingTimeInterval(
+                    Self.attachWatchdogSeconds)
+            while done.wait(timeout: .now() + 1)
+                    == .timedOut {
+                // Guest-death abandon only after
+                // attached: pre-attach the payload
+                // may still be retrying tunnel
+                // reachability (Jonny log 11:19:
+                // guest judged gone at 5s while
+                // prepare retries continued, JIT
+                // never recovered). Multitask pid
+                // can also be transient.
+                sessionLock.lock()
+                let attachedForDeath =
+                    sessions[pid]?.attachedAt != nil
+                sessionLock.unlock()
+                if attachedForDeath
+                    && kill(pid, 0) != 0
+                    && errno == ESRCH {
+                    guestDead = true
+                    break
+                }
+                sessionLock.lock()
+                let attachedNow =
+                    sessions[pid]?.attachedAt != nil
+                sessionLock.unlock()
+                if !attachedNow
+                    && Date() >= waitDeadline {
+                    abandoned = true
+                    break
+                }
+            }
+            if abandoned || guestDead {
+                sessionLock.lock()
+                if var session = sessions[pid] {
+                    session.abandoned = true
+                    sessions[pid] = session
+                }
+                sessionLock.unlock()
+                lock.unlock()
+                lcStikJITLog(
+                    "session pid=\(pid) attempt "
+                    + "\(attempt) abandoned ("
+                    + (guestDead
+                       ? "guest process gone"
+                       : "not attached in "
+                         + "\(Int(Self.attachWatchdogSeconds))s")
+                    + "), engine lock released, "
+                    + "late completion ignored")
+                fallback(guestDead
+                    ? "guest process gone"
+                    : "attach timeout, "
+                      + "session abandoned")
+                return
+            }
+            let code = codeBox.code
+            lock.unlock()
+            sessionLock.lock()
+            let wasAttached =
+                sessions[pid]?.attachedAt != nil
+            sessionLock.unlock()
+            let elapsed = Date()
+                .timeIntervalSince(startedAt)
+            lcStikJITLog(
+                "attach pid=\(pid) attempt \(attempt) "
+                + "session ended code=\(code) "
+                + "attached=\(wasAttached) "
+                + "elapsed=\(Int(elapsed))s")
+            if code == 0 || wasAttached {
+                return
+            }
+            if attempt >= 2 || elapsed >= 10
+                || sessionFellBack(pid: pid) {
+                fallback("payload code \(code) "
+                         + "after \(attempt) attempt(s)")
+                return
+            }
+            lcStikJITLog(
+                "attach pid=\(pid) retrying once "
+                + "after fast failure code=\(code)")
+            Thread.sleep(forTimeInterval: 2)
+        }
+    }
+
+    private final class PayloadCodeBox {
+        var code: Int32 = 1
+    }
+
+    private func runPayload(pid: Int32,
+                            pairingPath: String,
+                            scriptBase64: String,
+                            prepareOnly: Bool) -> Int32 {
+        guard let baseDir, let zcjitBinary else {
+            return 1
+        }
+        let ddiDir = baseDir.appending(
+            path: "DDI", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(
+            at: ddiDir, withIntermediateDirectories: true)
+        let resultPath = baseDir.appending(
+            path: prepareOnly
+                ? "result-prewarm.json"
+                : "result-\(pid).json").path
+        let info: NSDictionary = [
+            "targetPID": NSNumber(value: pid),
+            "pairingPath": pairingPath,
+            "ddiDir": ddiDir.path,
+            "scriptBase64": scriptBase64,
+            // ZC module default forceScript=true:
+            // wrapped universal script posts the
+            // attached notification on vAttach.
+            // False = Husk-type guests never notify
+            // until session end, watchdog falls
+            // back mid-session.
+            "forceScript": NSNumber(value: true),
+            "prepareOnly": NSNumber(value: prepareOnly),
+            "resultPath": resultPath,
+        ]
+        guard lcStikJITSetAppInfo(info) else {
+            lcStikJITLog(
+                "LiveProcessHandler already exists "
+                + "or registration failed, abort")
+            return 1
+        }
+        guard let handle = dlopen(
+                zcjitBinary.path, RTLD_NOW | RTLD_LOCAL)
+        else {
+            let err = dlerror().map {
+                String(cString: $0)
+            } ?? "unknown"
+            lcStikJITLog("dlopen payload failed: \(err)")
+            return 1
+        }
+        guard let sym = dlsym(handle, "ZCJITMain") else {
+            lcStikJITLog("ZCJITMain symbol missing")
+            return 1
+        }
+        typealias MainFn = @convention(c) (
+            Int32, UnsafeMutableRawPointer?,
+            UnsafeMutableRawPointer?,
+            UnsafeMutableRawPointer?) -> Int32
+        let main = unsafeBitCast(sym, to: MainFn.self)
+        // Progress polling while payload blocks.
+        // Incremental offset reads; spam counted and
+        // summarized, never logged per line (old
+        // poller re-read the whole multi-MB file
+        // every 2s: 19M addon.log). Progress file
+        // truncated after consuming past 256K
+        // (payload writer opens/seeks-end per
+        // append, external truncation is safe).
+        let progressPath = resultPath + ".progress"
+        let poller = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .utility))
+        var seenOffset: UInt64 = 0
+        var spamCount = 0
+        poller.schedule(deadline: .now() + 2,
+                        repeating: 2)
+        poller.setEventHandler {
+            guard let handle = try? FileHandle(
+                    forReadingFrom: URL(
+                        fileURLWithPath: progressPath))
+            else { return }
+            defer { try? handle.close() }
+            let size = (try? handle.seekToEnd()) ?? 0
+            if size < seenOffset { seenOffset = 0 }
+            guard size > seenOffset else { return }
+            try? handle.seek(toOffset: seenOffset)
+            let data = handle.readDataToEndOfFile()
+            seenOffset = size
+            let text = String(decoding: data,
+                              as: UTF8.self)
+            for line in text.split(separator: "\n") {
+                if line.contains("Handling signal")
+                    || line.contains(
+                        "Failed to extract registers") {
+                    spamCount += 1
+                    continue
+                }
+                if spamCount > 0 {
+                    lcStikJITLog(
+                        "payload: (coalesced "
+                        + "\(spamCount) signal/register "
+                        + "spam lines)")
+                    spamCount = 0
+                }
+                lcStikJITLog("payload: \(line)")
+            }
+            if size > 256 * 1024 {
+                try? Data().write(to: URL(
+                    fileURLWithPath: progressPath))
+                seenOffset = 0
+            }
+        }
+        poller.resume()
+        let code = main(0, nil, nil, nil)
+        poller.cancel()
+        if spamCount > 0 {
+            lcStikJITLog(
+                "payload: (coalesced \(spamCount) "
+                + "signal/register spam lines, end)")
+        }
+        // Result summary only, no raw JSON dump.
+        if let data = try? Data(contentsOf: URL(
+                fileURLWithPath: resultPath)),
+           let obj = try? JSONSerialization
+                .jsonObject(with: data)
+                as? [String: Any] {
+            let logs = obj["logs"] as? [Any]
+            let err = String(describing:
+                obj["error"] ?? "")
+            lcStikJITLog(
+                "payload result: success="
+                + "\(obj["success"] ?? "?") stage="
+                + "\(obj["stage"] ?? "?") error="
+                + "\(err.prefix(160)) logs="
+                + "\(logs?.count ?? 0) lines")
+        }
+        // Tidy folder: no result/progress leftovers.
+        try? FileManager.default.removeItem(
+            atPath: progressPath)
+        try? FileManager.default.removeItem(
+            atPath: resultPath)
+        return code
+    }
+
+    // MARK: - Attached notification
+
+    private func attachedName(pid: Int32)
+        -> CFNotificationName {
+        CFNotificationName(
+            "app.reiko.zcontainer.jitbuiltin.attached."
+            + "\(pid)" as CFString)
+    }
+
+    private func observeAttached(pid: Int32) {
+        // Remove any stale observer for this pid
+        // first (pid reuse / previous session), so
+        // exactly one observer exists per session.
+        removeAttachedObserver(pid: pid)
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, name, _, _ in
+                guard let observer, let name else {
+                    return
+                }
+                let plugin = Unmanaged<LCSetGoStikJIT>
+                    .fromOpaque(observer)
+                    .takeUnretainedValue()
+                let raw = name.rawValue as String
+                if let pid = Int32(
+                        raw.split(separator: ".").last
+                        ?? "") {
+                    plugin.markAttached(pid: pid)
+                }
+            },
+            attachedName(pid: pid).rawValue, nil,
+            .deliverImmediately)
+    }
+
+    private func removeAttachedObserver(pid: Int32) {
+        CFNotificationCenterRemoveObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            attachedName(pid: pid), nil)
+    }
+
+    private func markAttached(pid: Int32) {
+        sessionLock.lock()
+        guard var session = sessions[pid] else {
+            sessionLock.unlock()
+            lcStikJITLog(
+                "attached pid=\(pid) with no tracked "
+                + "session (stale notification)")
+            return
+        }
+        let first = session.attachedAt == nil
+        if first {
+            session.attachedAt = Date()
+            sessions[pid] = session
+        }
+        let elapsed = Date()
+            .timeIntervalSince(session.startedAt)
+        let fellBack = session.fellBack
+        sessionLock.unlock()
+        lcStikJITLog(
+            "attached pid=\(pid) "
+            + "after \(Int(elapsed))s"
+            + (first ? "" : " (repeat)")
+            + (fellBack
+                ? " (late, after watchdog fallback)"
+                : ""))
+    }
+}
+
+// MARK: - Panel pairing import picker (1.27.0)
+
+extension LCSetGoPanelViewController:
+    UIDocumentPickerDelegate {
+    func importPairingTapped() {
+        let types: [UTType] = [
+            UTType(filenameExtension: "plist") ?? .data,
+            .data,
+        ]
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: types,
+            asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]
+    ) {
+        guard let picked = urls.first else { return }
+        defer { refreshPairingState() }
+        if let error = LCSetGoStikJIT.importPairing(
+            from: picked) {
+            showStikJITAlert(
+                title: "导入配对文件失败",
+                message: error)
+        } else {
+            showStikJITAlert(
+                title: "配对文件已导入",
+                message: "已放到 LCStikJIT 文件夹，"
+                    + "打开 StikJIT 开关即可使用。")
+        }
+    }
+
+    private func showStikJITAlert(title: String,
+                                  message: String) {
+        let alert = UIAlertController(
+            title: title, message: message,
+            preferredStyle: .alert)
+        alert.addAction(
+            UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
     }
 }
