@@ -1,3 +1,6 @@
+// 1.28.0 (Jonny 2026-12-31 内测): 面板背景
+// 回磨砂 (玻璃核心看不清, 已移除渲染),
+// ultraThin + tint 比 1.27.0 续16 再透一点。
 // 1.27.0 续6 (Jonny 2026-12-31): 去掉手动
 // 「解除占用」按钮 (自动解除够用); 模块自动
 // 签名增强 (证书判定/触发/扫描兜底, 见
@@ -12,8 +15,9 @@
 // 文件」按钮 (文件选择器, 自动复制改名为
 // Documents/LCStikJIT/pairingFile.plist)。
 // 开 = 拦截 stikjit:// 带 pid 链接 (多任务),
-// 内嵌 ZCJIT 1.0.2/StikJIT 2.0.1 引擎载荷
-// 播种签名后宿主进程 attach, 失败回退原链接
+// ZCJIT/StikJIT 引擎载荷首次开启时在线下载
+// (1.28.0 瘦身, 不再内嵌), 签名后宿主进程
+// attach, 失败回退原链接
 // 交 StikDebug; 关 = 不装钩子/不预热, 链接
 // 原样放行; 经典无 pid 链接始终放行。宿主
 // UI 进程 only (global/guest 不跑)。含 1.26.1
@@ -566,9 +570,11 @@ import Combine
 import LocalAuthentication
 import PhotosUI
 import UniformTypeIdentifiers
+import CryptoKit
+import Compression
 
 enum LCSetGoInfo {
-    static let version = "1.27.0"
+    static let version = "1.28.0"
     static let buildDate = "2026-12-31"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -6201,6 +6207,7 @@ final class LCSetGoPanelPresentationController:
     }
 }
 
+
 final class LCSetGoPanelViewController: UIViewController {
     private let checkButton = UIButton(type: .system)
     /// 1.25.0 续3 (Jonny): 单窗口 = 开关胶囊,
@@ -6226,6 +6233,9 @@ final class LCSetGoPanelViewController: UIViewController {
     /// left of the 导入配对文件 button; always
     /// shown, green 已导入 / red 未导入.
     private let pairingStateLabel = UILabel()
+    /// 1.28.0 slim: payload download state
+    /// under the StikJIT row.
+    private let payloadStateLabel = UILabel()
     private var panelWallpaperView: UIImageView?
     private var panelWallpaperMirror: UIImageView?
     private var panelWallpaperDim: UIView?
@@ -6238,6 +6248,12 @@ final class LCSetGoPanelViewController: UIViewController {
         super.viewWillAppear(animated)
         refreshGlobalSwitch()
         refreshPairingState()
+        LCSetGoStikJIT.shared.refreshPayloadState()
+        refreshPayloadState()
+        LCSetGoStikJIT.shared.onPayloadStateChange = {
+            [weak self] in
+            self?.refreshPayloadState()
+        }
         // 续10: custom presentation owns frame;
         // no ancestor unclip/container clearing.
         navigationController?.view.backgroundColor = .clear
@@ -6260,6 +6276,21 @@ final class LCSetGoPanelViewController: UIViewController {
         }
     }
 
+    func refreshPayloadState() {
+        let state = LCSetGoStikJIT.shared.payloadState
+        payloadStateLabel.text = state.label
+        switch state {
+        case .ready:
+            payloadStateLabel.textColor = .systemGreen
+        case .downloading:
+            payloadStateLabel.textColor = .systemOrange
+        case .failed:
+            payloadStateLabel.textColor = .systemRed
+        case .notDownloaded:
+            payloadStateLabel.textColor = .secondaryLabel
+        }
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         panelWallpaperLink?.invalidate()
@@ -6279,6 +6310,7 @@ final class LCSetGoPanelViewController: UIViewController {
         panelWallpaperDim?.alpha =
             traitCollection.userInterfaceStyle == .dark
             ? 0.25 : 0
+        alignPanelWallpaper()
     }
 
     private func startPanelWallpaperLink() {
@@ -6488,7 +6520,7 @@ final class LCSetGoPanelViewController: UIViewController {
         fixedTint.clipsToBounds = true
         fixedTint.backgroundColor = UIColor
             .systemBackground.withAlphaComponent(
-                panelWallpaperView == nil ? 0.20 : 0.04)
+                panelWallpaperView == nil ? 0.12 : 0.02)
         fixedTint.isUserInteractionEnabled = false
         fixedTint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(fixedTint)
@@ -6817,7 +6849,15 @@ final class LCSetGoPanelViewController: UIViewController {
                          symbol: "bolt",
                          control: stikJITSwitch),
                 right)
-            return mainRow
+            payloadStateLabel.font =
+                .systemFont(ofSize: 11, weight: .semibold)
+            refreshPayloadState()
+            let container = UIStackView(
+                arrangedSubviews: [mainRow,
+                                   payloadStateLabel])
+            container.axis = .vertical
+            container.spacing = 2
+            return container
         }
         // 1.25.0 续2 (Jonny) 布局 C 修订: section
         // headers + two-column compact cards;
@@ -7292,9 +7332,11 @@ final class LCSetGoPanelViewController: UIViewController {
 //   (multitask flow), runs the proven ZCJIT payload
 //   (StikJIT 2.0.1, payload 1.0.2, zip sha256
 //   aa47b955…24ca verified at build time)
-//   unmodified in the host process: payload files
-//   embedded in this dylib, seeded to
-//   Documents/LCStikJIT/payload on first use,
+//   unmodified in the host process: payload NOT
+//   embedded (1.28.0 slim, Jonny): downloaded on
+//   first switch-on from LCTweaks ZCJIT manifest
+//   (version.json url+sha256+size verified),
+//   unzipped to Documents/LCStikJIT/payload,
 //   signed with the LC certificate when the LCUtils
 //   signer is available, then dlopened. ZCJITMain
 //   expects a LiveProcessHandler class (appex);
@@ -7329,9 +7371,6 @@ func lcStikJITInstallOpenURLHook(
 
 @_silgen_name("LCStikJITOpenOriginalURL")
 func lcStikJITOpenOriginalURL(_ url: UnsafePointer<CChar>)
-
-@_silgen_name("LCStikJITSeedPayload")
-func lcStikJITSeedPayload(_ baseDir: UnsafePointer<CChar>) -> Bool
 
 @_silgen_name("LCStikJITSetAppInfo")
 func lcStikJITSetAppInfo(_ info: NSDictionary) -> Bool
@@ -7420,6 +7459,98 @@ final class LCSetGoStikJIT {
     static let defaultsKey = "LCSetGoStikJIT"
     static let payloadVersion = "1.0.2"
     static let engineVersion = "StikJIT 2.0.1"
+    /// 1.28.0 slim: payload download manifest
+    /// (same channel as ZC内置JIT).
+    static let payloadManifestURL =
+        "https://raw.githubusercontent.com/"
+        + "Jonny-Zhou/LCTweaks/main/ZCJIT/version.json"
+    enum PayloadState: Equatable {
+        case notDownloaded
+        case downloading
+        case ready
+        case failed(String)
+        var label: String {
+            switch self {
+            case .notDownloaded: return "载荷未下载"
+            case .downloading: return "载荷下载中…"
+            case .ready: return "载荷已就绪"
+            case .failed: return "载荷下载失败，关开开关重试"
+            }
+        }
+    }
+    private(set) var payloadState: PayloadState =
+        .notDownloaded
+    /// Panel refresh hook (main queue).
+    var onPayloadStateChange: (() -> Void)?
+    private let payloadStateLock = NSLock()
+    private func setPayloadState(_ state: PayloadState) {
+        payloadStateLock.lock()
+        payloadState = state
+        payloadStateLock.unlock()
+        lcStikJITLog("payload state: \(state.label)")
+        DispatchQueue.main.async { [weak self] in
+            self?.onPayloadStateChange?()
+            if case .failed(let message) = state {
+                self?.presentPayloadFailAlert(message)
+            }
+        }
+    }
+    private func presentPayloadFailAlert(
+        _ message: String
+    ) {
+        guard let scene = UIApplication.shared
+                .connectedScenes.first
+                as? UIWindowScene,
+              var top = scene.windows.first(where: {
+                  $0.isKeyWindow })?.rootViewController
+        else { return }
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        if top is UIAlertController { return }
+        let alert = UIAlertController(
+            title: "StikJIT 载荷下载失败",
+            message: message
+                + "\n关开 StikJIT 开关可重试。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(
+            title: "好", style: .default))
+        top.present(alert, animated: true)
+    }
+    func refreshPayloadState() {
+        if payloadFilesReady() {
+            if payloadState != .ready {
+                setPayloadState(.ready)
+            }
+        } else if payloadState == .ready {
+            setPayloadState(.notDownloaded)
+        }
+    }
+    private func payloadFilesReady() -> Bool {
+        guard let payloadDir, let zcjitBinary else {
+            return false
+        }
+        let fm = FileManager.default
+        let stikjitBinary = payloadDir.appending(
+            path: "ZCJIT.framework/Frameworks/"
+                + "StikJIT.framework/StikJIT")
+        func size(_ url: URL) -> Int {
+            (try? fm.attributesOfItem(
+                atPath: url.path)[.size]
+                as? NSNumber)?.intValue ?? 0
+        }
+        // Legacy embedded sizes (1.0.2) or a
+        // downloaded payload with version record.
+        if size(zcjitBinary) == 124576
+            && size(stikjitBinary) == 3206432 {
+            return true
+        }
+        let record = payloadDir.appending(
+            path: "payload-version.txt")
+        return size(zcjitBinary) > 0
+            && size(stikjitBinary) > 0
+            && fm.fileExists(atPath: record.path)
+    }
     /// LC 设置-JIT 工具, app-group defaults.
     /// JITEnablerType: 0 SideJITServer, 1 StikDebug.
     static let jitEnablerKey = "LCJITEnablerType"
@@ -7504,6 +7635,7 @@ final class LCSetGoStikJIT {
             return
         }
         Self.applyStikDebugTool(reason: "launch")
+        ensurePayloadDownload()
         activate(reason: "launch")
     }
 
@@ -7513,6 +7645,7 @@ final class LCSetGoStikJIT {
         lcStikJITLog("switch=\(on)")
         if on {
             applyStikDebugTool(reason: "panel")
+            shared.ensurePayloadDownload()
             shared.activate(reason: "panel")
         } else {
             restoreOriginalTool()
@@ -7821,37 +7954,259 @@ final class LCSetGoStikJIT {
     // MARK: - Payload seeding / signing
 
     private func ensurePayload() -> Bool {
-        guard let payloadDir, let zcjitBinary else {
-            return false
-        }
-        let fm = FileManager.default
-        let stikjitBinary = payloadDir.appending(
-            path: "ZCJIT.framework/Frameworks/"
-                + "StikJIT.framework/StikJIT")
-        func sizesOK() -> Bool {
-            let z = (try? fm.attributesOfItem(
-                atPath: zcjitBinary.path)[.size]
-                as? NSNumber)?.intValue
-            let s = (try? fm.attributesOfItem(
-                atPath: stikjitBinary.path)[.size]
-                as? NSNumber)?.intValue
-            return z == 124576 && s == 3206432
-        }
-        if sizesOK() {
+        if payloadFilesReady() {
+            if payloadState != .ready {
+                setPayloadState(.ready)
+            }
             lcStikJITLog("payload present")
             return true
         }
-        try? fm.createDirectory(
-            at: payloadDir,
-            withIntermediateDirectories: true)
-        let seeded = payloadDir.path.withCString {
-            lcStikJITSeedPayload($0)
+        // Missing: kick download; this attach /
+        // prewarm falls back / skips, next one
+        // after download succeeds uses payload.
+        ensurePayloadDownload()
+        return false
+    }
+
+    /// Download payload zip per ZCJIT manifest,
+    /// verify size+sha256, unzip into payloadDir,
+    /// sign, then prewarm. No-op when ready or
+    /// already downloading.
+    func ensurePayloadDownload() {
+        if payloadFilesReady() {
+            if payloadState != .ready {
+                setPayloadState(.ready)
+            }
+            return
         }
-        lcStikJITLog("payload seed ok=\(seeded) "
-                     + "sizesOK=\(sizesOK())")
-        guard seeded, sizesOK() else { return false }
-        signPayload([zcjitBinary, stikjitBinary])
-        return true
+        payloadStateLock.lock()
+        if payloadState == .downloading {
+            payloadStateLock.unlock()
+            return
+        }
+        payloadState = .downloading
+        payloadStateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.onPayloadStateChange?()
+        }
+        lcStikJITLog("payload download start manifest="
+                     + Self.payloadManifestURL)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60
+        let session = URLSession(configuration: config)
+        func fail(_ message: String) {
+            lcStikJITLog("payload download failed: "
+                         + message)
+            self.setPayloadState(.failed(message))
+        }
+        guard let manifestURL = URL(
+            string: Self.payloadManifestURL
+                + "?t=\(Int(Date().timeIntervalSince1970))")
+        else { fail("bad manifest URL"); return }
+        session.dataTask(with: manifestURL) {
+            [weak self] data, _, error in
+            guard let self else { return }
+            if let error {
+                fail(error.localizedDescription); return
+            }
+            guard let data,
+                  let obj = try? JSONSerialization
+                    .jsonObject(with: data)
+                    as? [String: Any],
+                  let version = obj["version"] as? String,
+                  let urlString = obj["url"] as? String,
+                  let sha = obj["sha256"] as? String,
+                  let zipURL = URL(string: urlString)
+            else { fail("manifest parse"); return }
+            let expectedSize = obj["size"] as? Int
+            lcStikJITLog("payload manifest version="
+                         + "\(version) size="
+                         + "\(expectedSize ?? -1) url="
+                         + urlString)
+            session.dataTask(with: zipURL) {
+                [weak self] zipData, _, error in
+                guard let self else { return }
+                if let error {
+                    fail(error.localizedDescription)
+                    return
+                }
+                guard let zipData else {
+                    fail("empty zip"); return
+                }
+                if let expectedSize,
+                   zipData.count != expectedSize {
+                    fail("size mismatch "
+                         + "\(zipData.count) != "
+                         + "\(expectedSize)")
+                    return
+                }
+                let digest = SHA256.hash(data: zipData)
+                    .map { String(format: "%02x", $0) }
+                    .joined()
+                guard digest.lowercased()
+                        == sha.lowercased() else {
+                    fail("sha256 mismatch")
+                    return
+                }
+                lcStikJITLog("payload zip verified "
+                             + "\(zipData.count) B sha256 ok")
+                guard let payloadDir = self.payloadDir
+                else { fail("no payload dir"); return }
+                do {
+                    try Self.unzipPayload(
+                        zipData, to: payloadDir)
+                    try version.write(
+                        to: payloadDir.appending(
+                            path: "payload-version.txt"),
+                        atomically: true,
+                        encoding: .utf8)
+                } catch {
+                    fail("unzip: "
+                         + error.localizedDescription)
+                    return
+                }
+                guard self.payloadFilesReady() else {
+                    fail("payload files incomplete")
+                    return
+                }
+                let zc = payloadDir.appending(
+                    path: "ZCJIT.framework/ZCJIT")
+                let st = payloadDir.appending(
+                    path: "ZCJIT.framework/Frameworks/"
+                        + "StikJIT.framework/StikJIT")
+                self.signPayload([zc, st])
+                self.setPayloadState(.ready)
+                lcStikJITLog("payload ready version="
+                             + version)
+                if Self.enabled {
+                    self.prewarmed = false
+                    self.activate(
+                        reason: "payload downloaded")
+                }
+            }.resume()
+        }.resume()
+    }
+
+    /// Minimal zip extractor: central directory,
+    /// stored + deflate (Compression framework).
+    /// Only ZCJIT.framework/ entries, no traversal.
+    private static func unzipPayload(
+        _ data: Data, to dest: URL
+    ) throws {
+        let bytes = [UInt8](data)
+        func u16(_ o: Int) -> Int {
+            Int(bytes[o]) | Int(bytes[o + 1]) << 8
+        }
+        func u32(_ o: Int) -> Int {
+            Int(bytes[o]) | Int(bytes[o + 1]) << 8
+                | Int(bytes[o + 2]) << 16
+                | Int(bytes[o + 3]) << 24
+        }
+        // Find End Of Central Directory.
+        var eocd = -1
+        var i = bytes.count - 22
+        while i >= 0 {
+            if u32(i) == 0x06054b50 { eocd = i; break }
+            i -= 1
+        }
+        guard eocd >= 0 else {
+            throw NSError(domain: "LCSetGoZip",
+                          code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "no EOCD"])
+        }
+        let count = u16(eocd + 10)
+        var offset = u32(eocd + 16)
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: dest, withIntermediateDirectories: true)
+        for _ in 0..<count {
+            guard offset + 46 <= bytes.count,
+                  u32(offset) == 0x02014b50 else {
+                throw NSError(domain: "LCSetGoZip",
+                              code: 2, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "bad central directory"])
+            }
+            let method = u16(offset + 10)
+            let compSize = u32(offset + 20)
+            let uncompSize = u32(offset + 24)
+            let nameLen = u16(offset + 28)
+            let extraLen = u16(offset + 30)
+            let commentLen = u16(offset + 32)
+            let localOffset = u32(offset + 42)
+            let name = String(
+                bytes: bytes[(offset + 46)
+                    ..< (offset + 46 + nameLen)],
+                encoding: .utf8) ?? ""
+            offset += 46 + nameLen + extraLen
+                + commentLen
+            if name.hasSuffix("/") { continue }
+            guard name.hasPrefix("ZCJIT.framework/"),
+                  !name.contains("..") else { continue }
+            guard localOffset + 30 <= bytes.count,
+                  u32(localOffset) == 0x04034b50 else {
+                throw NSError(domain: "LCSetGoZip",
+                              code: 3, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "bad local header \(name)"])
+            }
+            let lNameLen = u16(localOffset + 26)
+            let lExtraLen = u16(localOffset + 28)
+            let dataStart = localOffset + 30
+                + lNameLen + lExtraLen
+            guard dataStart + compSize <= bytes.count
+            else {
+                throw NSError(domain: "LCSetGoZip",
+                              code: 4, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "truncated \(name)"])
+            }
+            let comp = Array(
+                bytes[dataStart ..< dataStart + compSize])
+            let out: [UInt8]
+            if method == 0 {
+                out = comp
+            } else if method == 8 {
+                var dst = [UInt8](
+                    repeating: 0, count: uncompSize)
+                let written = comp.withUnsafeBufferPointer {
+                    src in
+                    dst.withUnsafeMutableBufferPointer {
+                        dstBuf in
+                        compression_decode_buffer(
+                            dstBuf.baseAddress!,
+                            uncompSize,
+                            src.baseAddress!, compSize,
+                            nil, COMPRESSION_ZLIB)
+                    }
+                }
+                guard written == uncompSize else {
+                    throw NSError(domain: "LCSetGoZip",
+                                  code: 5, userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "inflate \(name) "
+                            + "\(written)/\(uncompSize)"])
+                }
+                out = dst
+            } else {
+                throw NSError(domain: "LCSetGoZip",
+                              code: 6, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "method \(method) \(name)"])
+            }
+            let target = dest.appending(path: name)
+            try fm.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(out).write(to: target,
+                                options: .atomic)
+            if name.hasSuffix("/ZCJIT")
+                || name.hasSuffix("/StikJIT") {
+                try? fm.setAttributes(
+                    [.posixPermissions: 0o755],
+                    ofItemAtPath: target.path)
+            }
+        }
     }
 
     private func signPayload(_ urls: [URL]) {
