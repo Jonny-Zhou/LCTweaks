@@ -574,7 +574,7 @@ import CryptoKit
 import Compression
 
 enum LCSetGoInfo {
-    static let version = "1.28.0"
+    static let version = "1.28.1"
     static let buildDate = "2026-12-31"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -7989,8 +7989,7 @@ final class LCSetGoStikJIT {
         DispatchQueue.main.async { [weak self] in
             self?.onPayloadStateChange?()
         }
-        lcStikJITLog("payload download start manifest="
-                     + Self.payloadManifestURL)
+        lcStikJITLog("payload download start")
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60
         let session = URLSession(configuration: config)
@@ -7999,39 +7998,109 @@ final class LCSetGoStikJIT {
                          + message)
             self.setPayloadState(.failed(message))
         }
-        guard let manifestURL = URL(
-            string: Self.payloadManifestURL
-                + "?t=\(Int(Date().timeIntervalSince1970))")
-        else { fail("bad manifest URL"); return }
-        session.dataTask(with: manifestURL) {
-            [weak self] data, _, error in
-            guard let self else { return }
-            if let error {
-                fail(error.localizedDescription); return
+        // 1.28.1: raw.githubusercontent.com alone
+        // is unreachable for some mainland networks
+        // (NSURLErrorBadURL / 错误的URL). Same
+        // multi-route approach as self-update, plus
+        // jsDelivr CDN mirror: api -> github raw
+        // redirect -> jsdelivr -> raw/manifest url.
+        // sha256+size still verify the zip, so a
+        // mirror cannot serve a wrong payload.
+        func fetchRoutes(
+            _ routes: [(String, String)],
+            _ done: @escaping (Data?) -> Void
+        ) {
+            func attempt(_ i: Int) {
+                if i >= routes.count { done(nil); return }
+                let (name, urlString) = routes[i]
+                guard let url = URL(string: urlString)
+                else { attempt(i + 1); return }
+                var request = URLRequest(url: url)
+                request.cachePolicy =
+                    .reloadIgnoringLocalCacheData
+                request.setValue(
+                    "LCSetGo/\(LCSetGoInfo.version)",
+                    forHTTPHeaderField: "User-Agent")
+                if name == "api" {
+                    request.setValue(
+                        "application/vnd.github.raw+json",
+                        forHTTPHeaderField: "Accept")
+                }
+                session.dataTask(with: request) {
+                    data, response, error in
+                    let status = (response
+                        as? HTTPURLResponse)?
+                        .statusCode ?? -1
+                    if let error {
+                        lcStikJITLog(
+                            "payload fetch \(name) failed "
+                            + "(\(error.localizedDescription) "
+                            + "code=\((error as NSError).code))")
+                        attempt(i + 1); return
+                    }
+                    guard status == 200, let data,
+                          !data.isEmpty else {
+                        lcStikJITLog(
+                            "payload fetch \(name) "
+                            + "status=\(status)")
+                        attempt(i + 1); return
+                    }
+                    lcStikJITLog(
+                        "payload fetch \(name) ok "
+                        + "\(data.count) B")
+                    done(data)
+                }.resume()
             }
+            attempt(0)
+        }
+        let manifestRoutes: [(String, String)] = [
+            ("api", "https://api.github.com/repos/"
+                + "Jonny-Zhou/LCTweaks/contents/"
+                + "ZCJIT/version.json"),
+            ("github", "https://github.com/"
+                + "Jonny-Zhou/LCTweaks/raw/refs/heads/"
+                + "main/ZCJIT/version.json"),
+            ("jsdelivr", "https://cdn.jsdelivr.net/gh/"
+                + "Jonny-Zhou/LCTweaks@main/"
+                + "ZCJIT/version.json"),
+            ("raw", Self.payloadManifestURL),
+        ]
+        fetchRoutes(manifestRoutes) { [weak self] data in
+            guard let self else { return }
             guard let data,
                   let obj = try? JSONSerialization
                     .jsonObject(with: data)
                     as? [String: Any],
                   let version = obj["version"] as? String,
                   let urlString = obj["url"] as? String,
-                  let sha = obj["sha256"] as? String,
-                  let zipURL = URL(string: urlString)
-            else { fail("manifest parse"); return }
+                  let sha = obj["sha256"] as? String
+            else {
+                fail("载荷清单下载失败（网络无法访问 GitHub，请换网络或开代理后重试）")
+                return
+            }
             let expectedSize = obj["size"] as? Int
             lcStikJITLog("payload manifest version="
                          + "\(version) size="
                          + "\(expectedSize ?? -1) url="
                          + urlString)
-            session.dataTask(with: zipURL) {
-                [weak self] zipData, _, error in
+            let zipRoutes: [(String, String)] = [
+                ("api", "https://api.github.com/repos/"
+                    + "Jonny-Zhou/LCTweaks/contents/"
+                    + "ZCJIT/ZCJIT.framework.zip"),
+                ("github", "https://github.com/"
+                    + "Jonny-Zhou/LCTweaks/raw/refs/heads/"
+                    + "main/ZCJIT/ZCJIT.framework.zip"),
+                ("jsdelivr",
+                 "https://cdn.jsdelivr.net/gh/"
+                    + "Jonny-Zhou/LCTweaks@main/"
+                    + "ZCJIT/ZCJIT.framework.zip"),
+                ("raw", urlString),
+            ]
+            fetchRoutes(zipRoutes) { [weak self] zipData in
                 guard let self else { return }
-                if let error {
-                    fail(error.localizedDescription)
-                    return
-                }
                 guard let zipData else {
-                    fail("empty zip"); return
+                    fail("载荷下载失败（网络无法访问 GitHub，请换网络或开代理后重试）")
+                    return
                 }
                 if let expectedSize,
                    zipData.count != expectedSize {
@@ -8083,8 +8152,8 @@ final class LCSetGoStikJIT {
                     self.activate(
                         reason: "payload downloaded")
                 }
-            }.resume()
-        }.resume()
+            }
+        }
     }
 
     /// Minimal zip extractor: central directory,
