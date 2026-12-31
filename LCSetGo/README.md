@@ -3,7 +3,7 @@
 LC UIAddOn 插件。App 界面右上角齿轮胶囊，点击打开设置面板，
 含版本信息与在线更新。
 
-- 版本：1.27.0（2026-12-31）
+- 版本：1.28.0（2026-12-31）
 - 产物：`LCSetGo.dylib`（arm64，iOS 16+）
 - 数据/日志：`Documents/LCSetGo/addon.log`，StikJIT 日志
   `Documents/LCStikJIT/addon.log`
@@ -21,12 +21,14 @@ LC UIAddOn 插件。App 界面右上角齿轮胶囊，点击打开设置面板�
 - StikJIT（多任务模式）：面板开关默认关；开自动把 LC 的
   JIT 工具切到 StikDebug，关还原原选择；「导入配对文件」
   自动复制改名为 `Documents/LCStikJIT/pairingFile.plist`，
-  按钮旁红「未导入」/绿「已导入」状态。内嵌引擎
-  （ZCJIT 1.0.2 / StikJIT 2.0.1），需 iOS 17.4+、开发者模式、
+  按钮旁红「未导入」/绿「已导入」状态。引擎不内嵌
+  （插件瘦身），首次开启自动下载载荷（ZCJIT 1.0.2 /
+  StikJIT 2.0.1，sha256 校验），面板显示载荷状态
+  （未下载/下载中/已就绪/失败重试）。需 iOS 17.4+、开发者模式、
   LocalDevVPN 回环与配对文件。经典（单任务）模式暂不支持。
   多客体占用自动释放，日志封顶自动清理。
 - 壁纸：自定义壁纸，深色模式调暗 25%；壁纸模式 App 名称、
-  版本号、「共N个 App」计数白字加强阴影；面板磨砂通底，
+  版本号、「共N个 App」计数白字加强阴影；面板磨砂通底更透，
   自绘壁纸背景透图
 - global 自愈同步：global 副本已存在且与 UIAddOns 不一致时，
   宿主启动自动用 UIAddOns 覆盖同步 global。闪退救援只覆盖
