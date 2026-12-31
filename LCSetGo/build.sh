@@ -1,60 +1,70 @@
 #!/usr/bin/env bash
-# LCSetGo LiveContainer AddOn dylib build (Linux + Swift + Darwin SDK).
-# Same toolchain route as SourceBox AddOn.
+# LCSetGo 1.27.0 local build — Set recipe: Swift 6.4.2,
+# community iPhoneOS 27.2 SDK, custom tbds,
+# os_version_check.c, NO dynamic_lookup.
+# UTType symbols bind via libswiftUniformTypeIdentifiers
+# (already a 1.26.0 dependency); no extra framework dep.
+# StikJIT payload embedded via src/payload.S (.incbin
+# from work/payload, extracted ZCJIT.framework.zip
+# 1.0.2; zip sha256 verified below before building).
 set -euo pipefail
-ROOT="${LCSETGO_ROOT:-$HOME/workspace/lcsetgo}"
-# 1.24.2: build-support/ (os_version_check.c + custom tbds) is
-# required for local builds; see header note in LCSetGo.swift.
-# Community SDK libswiftUIKit.tbd is an empty reexport shell and
-# the old availability stub misreported the OS version, which
-# crashed 1.24.0 on device. Do not add -undefined dynamic_lookup.
-WORK="$ROOT/build"
-MIN_IOS="16.0"
-RECORDED_SDK="27.2"
+ROOT=$HOME/workspace/projects/lcsetgo-1.27.0
+BUNDLE="$HOME/.swiftpm/swift-sdks/darwin.artifactbundle"
+SDK="$BUNDLE/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.2.sdk"
+SWIFT_RES="$BUNDLE/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+SWIFTC="$HOME/swift/swift-6.4.2-RELEASE-ubuntu24.04/usr/bin/swiftc"
+CLANG=/usr/lib/llvm-23/bin/clang
+LD=/usr/bin/ld64.lld-23
+export TMPDIR="$HOME/workspace/toolchains/tmp"
+OUT="${OUT:-$HOME/workspace/your_files/LCSetGo.dylib}"
+mkdir -p "$ROOT/build/cache" "$TMPDIR" "$(dirname "$OUT")"
 
-SWIFT_BIN="${SWIFT_BIN:-$HOME/workspace/toolchains/swift-6.4.3-RELEASE-ubuntu24.04/usr/bin}"
-export PATH="$SWIFT_BIN:/usr/lib/llvm-23/bin:$PATH"
-export LC_ALL=en_US.UTF-8
-SDK_BUNDLE="$HOME/.swiftpm/swift-sdks/darwin.artifactbundle"
-SDK="$(find "$SDK_BUNDLE/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" -maxdepth 1 -name 'iPhoneOS[0-9]*.sdk' | sort -V | tail -n 1)"
-TOOLCHAIN_LIB="$SDK_BUNDLE/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-LD="${LD64_LLD:-$SDK_BUNDLE/toolset/bin/orig/ld64.lld}"
-CLANG_RT="$(ls "$TOOLCHAIN_LIB"/clang/*/lib/darwin/libclang_rt.ios.a | sort -V | tail -n 1)"
-SWIFT_RES="$TOOLCHAIN_LIB/swift"
-MACROS="$SDK_BUNDLE/OpenAppleMacrosServer"
-PLUGINS="$(dirname "$(readlink -f "$(command -v swiftc)")")/../lib/swift/host/plugins"
+echo "aa47b95546e57986455fc592ffff5fd1394ce53f38b2d63f94c7c50b5ebd24ca  $HOME/workspace/projects/LCTweaks/ZCJIT/ZCJIT.framework.zip" \
+  | sha256sum -c -
 
-echo "SDK: $SDK"
-rm -rf "$WORK"
-mkdir -p "$WORK/cache"
+cp "$HOME/workspace/projects/lcsetgo-1.27.0-source.swift" "$ROOT/src/LCSetGo.swift"
 
-echo "== clang constructor =="
-clang -target "arm64-apple-ios$MIN_IOS" -isysroot "$SDK" -fobjc-arc -O2 \
-  -c "$ROOT/src/LCSetGoConstructor.m" -o "$WORK/LCSetGoConstructor.o"
-
-echo "== clang os_version_check =="
-clang -target "arm64-apple-ios$MIN_IOS" -isysroot "$SDK" -O2 -fno-builtin \
-  -c "$ROOT/build-support/os_version_check.c" -o "$WORK/os_version_check.o"
-
-echo "== swiftc dylib =="
-swiftc -target "arm64-apple-ios$MIN_IOS" -sdk "$SDK" -resource-dir "$SWIFT_RES" \
-  -module-cache-path "$WORK/cache/swift-modules" -swift-version 5 -O -wmo \
-  -parse-as-library -emit-library \
+"$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" \
+  -resource-dir "$SWIFT_RES" \
+  -module-cache-path "$ROOT/build/cache/swift-modules" \
+  -swift-version 5 -O -wmo -parse-as-library -emit-object \
   -Xfrontend -enable-cross-import-overlays \
-  -load-plugin-executable "$MACROS#SwiftUIMacros" \
-  -load-plugin-library "$PLUGINS/libObservationMacros.so" \
-  -load-plugin-executable "$MACROS#AppIntentsMacros" \
   -module-name LCSetGo \
-  "-ld-path=$LD" -Xclang-linker -mlinker-version=1200 \
-  -Xlinker -platform_version -Xlinker ios -Xlinker "$MIN_IOS" -Xlinker "$RECORDED_SDK" \
-  -Xlinker "$ROOT/build-support/libswiftUIKit.tbd" \
-  -Xlinker "$ROOT/build-support/UIKit-corner.tbd" \
-  -Xlinker -install_name -Xlinker @rpath/LCSetGo.dylib \
-  -o "$ROOT/LCSetGo.dylib" \
-  "$ROOT/src/LCSetGo.swift" "$WORK/LCSetGoConstructor.o" "$WORK/os_version_check.o"
+  -Xcc -fmodule-map-file="$SWIFT_RES/shims/module.modulemap" \
+  -I "$SWIFT_RES/shims" \
+  -o "$ROOT/build/swift.o" \
+  "$ROOT/src/LCSetGo.swift"
 
-/usr/lib/llvm-23/bin/llvm-strip -x "$ROOT/LCSetGo.dylib"
-file "$ROOT/LCSetGo.dylib"
-ls -lh "$ROOT/LCSetGo.dylib"
-shasum -a 256 "$ROOT/LCSetGo.dylib"
-echo DONE
+"$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" \
+  -fobjc-arc -O2 \
+  -c "$ROOT/src/LCSetGoConstructor.m" \
+  -o "$ROOT/build/constructor.o"
+"$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" \
+  -fobjc-arc -O2 \
+  -c "$ROOT/src/LCSetGoStikJITHelpers.m" \
+  -o "$ROOT/build/stikjit-helpers.o"
+"$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" \
+  -O2 -fno-builtin \
+  -c "$ROOT/src/os_version_check.c" \
+  -o "$ROOT/build/os_version_check.o"
+(cd "$ROOT/work/payload" && "$CLANG" \
+  -target arm64-apple-ios16.0 -isysroot "$SDK" \
+  -c "$ROOT/src/payload.S" -o "$ROOT/build/payload.o")
+
+"$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" \
+  -resource-dir "$SWIFT_RES" \
+  -emit-library -module-name LCSetGo \
+  -Xlinker "$ROOT/tbds/libswiftUIKit.tbd" \
+  -Xlinker "$ROOT/tbds/UIKit-corner.tbd" \
+  -framework UIKit -framework Foundation -framework Combine \
+  "-ld-path=$LD" -Xclang-linker -mlinker-version=1200 \
+  -Xlinker -platform_version -Xlinker ios \
+  -Xlinker 16.0 -Xlinker 27.2 \
+  -Xlinker -install_name -Xlinker @rpath/LCSetGo.dylib \
+  -o "$OUT" \
+  "$ROOT/build/swift.o" "$ROOT/build/constructor.o" \
+  "$ROOT/build/stikjit-helpers.o" \
+  "$ROOT/build/os_version_check.o" "$ROOT/build/payload.o"
+
+/usr/lib/llvm-23/bin/llvm-strip -x "$OUT"
+ls -l "$OUT"; sha256sum "$OUT"
