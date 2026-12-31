@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# LCSetGo 1.27.0 local build — Set recipe: Swift 6.4.2,
+# LCSetGo 1.28.0 local build — Set recipe: Swift 6.4.2,
 # community iPhoneOS 27.2 SDK, custom tbds,
 # os_version_check.c, NO dynamic_lookup.
 # UTType symbols bind via libswiftUniformTypeIdentifiers
 # (already a 1.26.0 dependency); no extra framework dep.
-# StikJIT payload embedded via src/payload.S (.incbin
-# from work/payload, extracted ZCJIT.framework.zip
-# 1.0.2; zip sha256 verified below before building).
+# 1.28.0 slim: StikJIT payload NOT embedded;
+# downloaded at runtime from LCTweaks ZCJIT
+# manifest (version.json url+sha256+size).
 set -euo pipefail
-ROOT=$HOME/workspace/projects/lcsetgo-1.27.0
+ROOT=$HOME/workspace/projects/lcsetgo-1.28.0
 BUNDLE="$HOME/.swiftpm/swift-sdks/darwin.artifactbundle"
 SDK="$BUNDLE/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.2.sdk"
 SWIFT_RES="$BUNDLE/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
@@ -19,10 +19,7 @@ export TMPDIR="$HOME/workspace/toolchains/tmp"
 OUT="${OUT:-$HOME/workspace/your_files/LCSetGo.dylib}"
 mkdir -p "$ROOT/build/cache" "$TMPDIR" "$(dirname "$OUT")"
 
-echo "aa47b95546e57986455fc592ffff5fd1394ce53f38b2d63f94c7c50b5ebd24ca  $HOME/workspace/projects/LCTweaks/ZCJIT/ZCJIT.framework.zip" \
-  | sha256sum -c -
-
-cp "$HOME/workspace/projects/lcsetgo-1.27.0-source.swift" "$ROOT/src/LCSetGo.swift"
+cp "$HOME/workspace/projects/lcsetgo-1.28.0-source.swift" "$ROOT/src/LCSetGo.swift"
 
 "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" \
   -resource-dir "$SWIFT_RES" \
@@ -47,16 +44,13 @@ cp "$HOME/workspace/projects/lcsetgo-1.27.0-source.swift" "$ROOT/src/LCSetGo.swi
   -O2 -fno-builtin \
   -c "$ROOT/src/os_version_check.c" \
   -o "$ROOT/build/os_version_check.o"
-(cd "$ROOT/work/payload" && "$CLANG" \
-  -target arm64-apple-ios16.0 -isysroot "$SDK" \
-  -c "$ROOT/src/payload.S" -o "$ROOT/build/payload.o")
 
 "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" \
   -resource-dir "$SWIFT_RES" \
   -emit-library -module-name LCSetGo \
   -Xlinker "$ROOT/tbds/libswiftUIKit.tbd" \
   -Xlinker "$ROOT/tbds/UIKit-corner.tbd" \
-  -framework UIKit -framework Foundation -framework Combine \
+  -framework UIKit -framework Foundation -framework Combine -framework CryptoKit -lcompression \
   "-ld-path=$LD" -Xclang-linker -mlinker-version=1200 \
   -Xlinker -platform_version -Xlinker ios \
   -Xlinker 16.0 -Xlinker 27.2 \
@@ -64,7 +58,7 @@ cp "$HOME/workspace/projects/lcsetgo-1.27.0-source.swift" "$ROOT/src/LCSetGo.swi
   -o "$OUT" \
   "$ROOT/build/swift.o" "$ROOT/build/constructor.o" \
   "$ROOT/build/stikjit-helpers.o" \
-  "$ROOT/build/os_version_check.o" "$ROOT/build/payload.o"
+  "$ROOT/build/os_version_check.o"
 
 /usr/lib/llvm-23/bin/llvm-strip -x "$OUT"
 ls -l "$OUT"; sha256sum "$OUT"
