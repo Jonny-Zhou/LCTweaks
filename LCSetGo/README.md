@@ -3,7 +3,7 @@
 LC UIAddOn 插件。App 界面右上角齿轮胶囊，点击打开设置面板，
 含版本信息与在线更新。
 
-- 版本：1.28.43（2027-01-01）
+- 版本：1.29.0（2027-01-01）
 - 产物：`LCSetGo.dylib`（arm64，iOS 16+）
 - 数据/日志：`Documents/LCSetGo/addon.log`，StikJIT 日志
   `Documents/LCStikJIT/addon.log`
