@@ -576,7 +576,7 @@ import CryptoKit
 import Compression
 
 enum LCSetGoInfo {
-    static let version = "1.28.43"
+    static let version = "1.29.0"
     static let buildDate = "2027-01-01"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
