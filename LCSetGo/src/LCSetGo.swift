@@ -1,3 +1,4 @@
+// Panel transparency variant C: ultraThin, frost alpha 0.70, tint wallpaper 0 / no-wallpaper 0 (baseline 1.28.1 tint 0.02/0.12 frost 1.0)
 // 1.28.0 (Jonny 2026-12-31 内测): 面板背景
 // 回磨砂 (玻璃核心看不清, 已移除渲染),
 // ultraThin + tint 比 1.27.0 续16 再透一点。
@@ -566,6 +567,7 @@
 // upstream; class/method/property lookups are all runtime
 // checked and fail closed to the original implementation.
 import UIKit
+import SwiftUI
 import Combine
 import LocalAuthentication
 import PhotosUI
@@ -574,8 +576,8 @@ import CryptoKit
 import Compression
 
 enum LCSetGoInfo {
-    static let version = "1.28.1"
-    static let buildDate = "2026-12-31"
+    static let version = "1.28.43"
+    static let buildDate = "2027-01-01"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
     // behind a 5-minute CDN cache that ignores query strings,
@@ -667,11 +669,28 @@ public func lcSetGoStart(_ pathPtr: UnsafePointer<CChar>?) {
         let isGlobalCopy = ownPath.contains("/Tweaks/global/")
         lcSetGoLog("process pid=\(ProcessInfo.processInfo.processIdentifier) name=\(ProcessInfo.processInfo.processName) hostUI=\(hostUI) guestAppId=\(guestAppId ?? "nil") liveProcess=\(liveProcess) globalCopy=\(isGlobalCopy) multitaskMode=\(LCSetGoTrafficLights.multitaskModeForLog()) launchInMultitask=\(UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode"))")
         if let guestAppId, !guestAppId.isEmpty {
+            // 1.28.17 (Jonny): 应用保活, guest-side
+            // silent-audio keepalive, switch default
+            // off; installs its toggle observer even
+            // when off so flipping the panel switch
+            // reaches running guests.
+            LCSetGoKeepAlive.startGuest()
             // Guest process. Multitask guests are covered
             // by the host-side lights; classic guests get
             // the in-process lights (global copy only).
             if liveProcess {
-                lcSetGoGuestLog("liveProcess guest, host lights cover, inactive")
+                // 1.28.14: host lights/button cover the
+                // visuals, but guest touches never reach
+                // the host's sendEvent (remote layer
+                // host), so the 5s-hidden floating
+                // button never woke inside guest apps.
+                // ZC draws the button in the guest
+                // process (TweakLoader) and hides the
+                // host one; Set keeps the host button
+                // (tap/double/long actions unchanged)
+                // and the guest only forwards the touch
+                // wake, ZC's sendEvent watch in-process.
+                LCSetGoFloatingButton.startGuestWake()
                 return
             }
             LCSetGoFloatingButton.startGuest()
@@ -2245,6 +2264,10 @@ final class LCSetGoCapsuleController: NSObject,
         guard !started else { return }
         started = true
         lcSetGoLog("capsule controller started")
+        LCSetGoNoCurl.install()
+        lcSetGoLog("start step nocurl done")
+        LCSetGoDefaultOverwrite.install()
+        lcSetGoLog("start step defaultoverwrite done")
         LCSetGoWindowBar.install()
         lcSetGoLog("start step windowbar done")
         LCSetGoDockCleanup.runOnce()
@@ -2261,6 +2284,8 @@ final class LCSetGoCapsuleController: NSObject,
         lcSetGoLog("start step autosign done")
         LCSetGoFloatingButton.installHost()
         lcSetGoLog("start step floatingbutton done")
+        LCSetGoNewUI.install()
+        lcSetGoLog("start step newui done")
         installGearHooks()
         lcSetGoLog("start step gearbar done")
         NotificationCenter.default.addObserver(
@@ -2416,7 +2441,11 @@ final class LCSetGoCapsuleController: NSObject,
         syncCapsule()
     }
 
-    /// Replace the 「？」 bar item with the Set gear.
+    /// 1.28.18 (Jonny): standalone replaces the
+    /// 「？」 help item with the Set gear as before.
+    /// Two-in-one keeps the SideStore icon tappable
+    /// and appends the gear to its right, so the
+    /// system capsule widens to hold +, SS, gear.
     /// Returns true when the gear is in the bar (or
     /// the host is editing, when left items are nil
     /// and the gear returns with the toolbar).
@@ -2434,44 +2463,89 @@ final class LCSetGoCapsuleController: NSObject,
             logGearPlacement("fallback: no left bar items why=\(why)")
             return false
         }
-        if last.accessibilityLabel == "LCSetGo 设置" {
-            syncGearMenu(last)
+        // Already placed (standalone replaced ?, or
+        // two-in-one gear appended right of SS):
+        // never append a second gear on tick/hook.
+        if let gear = items.first(where: {
+            $0.accessibilityLabel == "LCSetGo 设置"
+        }) {
+            syncGearMenu(gear)
             logGearPlacement("in bar (already) why=\(why)")
             return true
         }
-        // Per upstream the last left item is the ?
-        // (plain image item) or the SideStore icon
-        // (customView). Custom view / menu = not the
-        // ?, fail closed to the old capsule.
-        guard last.customView == nil, last.menu == nil,
-              last.image != nil else {
+        // Two-in-one detection: SideStore framework
+        // in the host bundle (upstream LCBootstrap
+        // checks Frameworks/SideStoreApp.framework),
+        // or per upstream toolbar the last left item
+        // is the SideStore customView instead of ?.
+        let sideStore = sideStorePresent()
+            || last.customView != nil
+        if sideStore {
+            // Keep SS exactly as upstream built it
+            // (customView + its tap action untouched);
+            // gear goes immediately to its right.
+            // A third left item widens the iOS 26
+            // grouped capsule; older iOS just shows
+            // the extra icon beside SS.
+            items.append(makeGearItem())
+            appList.navigationItem.leftBarButtonItems = items
+            logGearPlacement(
+                "two-in-one gear right of SideStore "
+                + "items=\(items.count) why=\(why)")
+            return true
+        }
+        // Standalone: last left item is the ?
+        // (plain image item). Menu / no image =
+        // not the ?, fail closed to old capsule.
+        guard last.menu == nil, last.image != nil else {
             logGearPlacement(
                 "fallback: last left item not help "
-                + "customView=\(last.customView != nil) "
                 + "menu=\(last.menu != nil) "
                 + "label=\(last.accessibilityLabel ?? "nil") why=\(why)")
             return false
         }
+        items[items.count - 1] = makeGearItem()
+        appList.navigationItem.leftBarButtonItems = items
+        logGearPlacement(
+            "standalone replaced help image=\(last.image?.description ?? "nil") why=\(why)")
+        return true
+    }
+
+    private func makeGearItem() -> UIBarButtonItem {
         let gear = UIBarButtonItem(
             image: UIImage(systemName: "gearshape.fill"),
             primaryAction: UIAction(title: "LCSetGo 设置") {
                 [weak self] _ in self?.openPanel()
             })
         gear.accessibilityLabel = "LCSetGo 设置"
-        // 1.22.0: tap opens the panel (primaryAction),
-        // long-press shows the wallpaper menu.
+        // Tap opens panel, long-press wallpaper menu.
         gear.menu = makeWallpaperMenu()
         wallpaperMenuHas = hasWallpaper
-        items[items.count - 1] = gear
-        appList.navigationItem.leftBarButtonItems = items
-        logGearPlacement(
-            "in bar, replaced help image=\(last.image?.description ?? "nil") why=\(why)")
-        return true
+        return gear
+    }
+
+    /// Built-in SideStore (two-in-one) present?
+    /// Same paths upstream LCBootstrap checks,
+    /// plus the shared-bundle ../../ variant.
+    private func sideStorePresent() -> Bool {
+        let fm = FileManager.default
+        let bundle = Bundle.main.bundleURL
+        let candidates = [
+            "Frameworks/SideStoreApp.framework",
+            "Frameworks/SideStoreSupport.framework",
+            "../../Frameworks/SideStoreApp.framework",
+            "../../Frameworks/SideStoreSupport.framework",
+        ]
+        return candidates.contains {
+            fm.fileExists(atPath:
+                bundle.appendingPathComponent($0).path)
+        }
     }
 
     private func logGearPlacement(_ state: String) {
         // Log transitions only, not every tick/hook.
-        let key = String(state.prefix(while: { $0 != " " }))
+        let key = state.split(separator: " ")
+            .prefix(2).joined(separator: " ")
             + (state.contains("already") ? " already" : "")
         guard key != lastGearPlacementLog else { return }
         lastGearPlacementLog = key
@@ -2495,49 +2569,84 @@ final class LCSetGoCapsuleController: NSObject,
     private static let runningDotTag = 9102
 
     private func decorateAppGrid(in appList: UIViewController) {
-        func findCollection(_ view: UIView) -> UICollectionView? {
-            if let collection = view as? UICollectionView {
-                return collection
+        // 1.28.31: cells=0 with correct runningNames
+        // (Jonny addon.log, since 2026-12-31 night).
+        // Old chain had three brittle links: first
+        // UICollectionView only (DFS order), class
+        // name suffix LCAppIconCell, and label/icon
+        // as direct contentView subviews. Any host
+        // hierarchy/class change zeroes decor
+        // (dot AND version both gone in screenshot).
+        // Now: scan every collection, every visible
+        // cell of icon-cell size, match by structure
+        // (recursive label + square icon) in
+        // decorateCell. Diagnostics in the log line
+        // (collections/visible/classes) pin the
+        // next failure without another guess round.
+        var collections: [UICollectionView] = []
+        func collect(_ view: UIView) {
+            if let c = view as? UICollectionView {
+                collections.append(c)
             }
-            for sub in view.subviews {
-                if let found = findCollection(sub) { return found }
-            }
-            return nil
+            for sub in view.subviews { collect(sub) }
         }
-        guard let collection = findCollection(appList.view) else { return }
-        // 1.17.0 switches (default on): off hides the
-        // existing subviews on this tick, no rescan.
+        collect(appList.view)
+        guard !collections.isEmpty else { return }
         let showDot = LCSetGoGridDecor.dotEnabled
         let showVersion = LCSetGoGridDecor.versionEnabled
         let running = LCSetGoQuickDock.runningNames
         var decorated = 0
         var dotted = 0
         var versioned = 0
-        for cell in collection.visibleCells
-        where NSStringFromClass(type(of: cell))
-            .hasSuffix("LCAppIconCell") {
-            guard let result = decorateCell(
-                cell, showDot: showDot,
-                showVersion: showVersion,
-                running: running, cachedOnly: false)
-            else { continue }
-            decorated += 1
-            if result.dotted { dotted += 1 }
-            if result.versioned { versioned += 1 }
+        var visibleTotal = 0
+        var classNames = Set<String>()
+        var primary: UICollectionView?
+        var primaryDecorated = -1
+        for collection in collections {
+            var here = 0
+            for cell in collection.visibleCells {
+                visibleTotal += 1
+                let cls = NSStringFromClass(type(of: cell))
+                classNames.insert(
+                    cls.split(separator: ".").last
+                        .map(String.init) ?? cls)
+                // Icon-cell size gate keeps headers/
+                // search/other grids out.
+                guard cell.bounds.width >= 50,
+                      cell.bounds.width <= 140,
+                      cell.bounds.height >= 60,
+                      cell.bounds.height <= 170
+                else { continue }
+                guard let result = decorateCell(
+                    cell, showDot: showDot,
+                    showVersion: showVersion,
+                    running: running, cachedOnly: false)
+                else { continue }
+                decorated += 1
+                here += 1
+                if result.dotted { dotted += 1 }
+                if result.versioned { versioned += 1 }
+            }
+            if here > primaryDecorated {
+                primaryDecorated = here
+                primary = collection
+            }
         }
         let state = "cells=\(decorated) running=\(dotted) "
             + "versioned=\(versioned) dotSwitch=\(showDot) "
             + "versionSwitch=\(showVersion) "
+            + "collections=\(collections.count) "
+            + "visible=\(visibleTotal) "
+            + "classes=\(classNames.sorted()) "
             + "runningNames=\(running.sorted())"
         if state != lastGridDecorLog {
             lastGridDecorLog = state
             lcSetGoLog("app grid decor \(state)")
         }
-        styleAppCountFooter(in: collection)
-        attachRelockTap(to: collection)
-        // 1.19.0: unlock-state flip (show/hide) ->
-        // burst-decorate so freshly inserted cells
-        // get versions now, not next tick.
+        if let primary {
+            styleAppCountFooter(in: primary)
+            attachRelockTap(to: primary)
+        }
         if let unlocked = LCSetGoHiddenApps.isUnlocked,
            unlocked != lastUnlockedForDecor {
             let first = lastUnlockedForDecor == nil
@@ -2628,21 +2737,54 @@ final class LCSetGoCapsuleController: NSObject,
         running: Set<String>, cachedOnly: Bool
     ) -> (dotted: Bool, versioned: Bool)? {
         let content = cell.contentView
-        guard let nameLabel = content.subviews
-                .compactMap({ $0 as? UILabel })
-                .first(where: {
-                    $0.tag != Self.versionLabelTag
-                        && !($0.text ?? "").isEmpty
-                }),
-              let name = nameLabel.text,
-              let icon = content.subviews
-                .compactMap({ $0 as? UIImageView })
+        // 1.28.31: recursive structure match (host
+        // may nest label/icon below contentView).
+        var labels: [UILabel] = []
+        var images: [UIImageView] = []
+        func scan(_ view: UIView, _ depth: Int) {
+            guard depth <= 6 else { return }
+            for sub in view.subviews {
+                if sub.tag == Self.versionLabelTag
+                    || sub.tag == Self.runningDotTag {
+                    continue
+                }
+                if let label = sub as? UILabel,
+                   !(label.text ?? "").isEmpty {
+                    labels.append(label)
+                }
+                if let image = sub as? UIImageView {
+                    images.append(image)
+                }
+                scan(sub, depth + 1)
+            }
+        }
+        scan(content, 0)
+        guard let icon = images
+                .filter({
+                    $0.bounds.width > 20
+                        && $0.bounds.height > 20
+                        && abs($0.bounds.width
+                               - $0.bounds.height)
+                            < $0.bounds.width * 0.4
+                })
                 .max(by: {
                     $0.bounds.width * $0.bounds.height
                         < $1.bounds.width * $1.bounds.height
                 }),
-              icon.bounds.width > 20
+              let nameLabel = labels
+                .filter({ $0.bounds.width > 24 })
+                .max(by: {
+                    let a = running.contains($0.text ?? "")
+                    let b = running.contains($1.text ?? "")
+                    if a != b { return !a }
+                    return $0.font.pointSize
+                        < $1.font.pointSize
+                }),
+              let name = nameLabel.text
         else { return nil }
+        // Icon rect in content coordinates (icon
+        // may be nested now).
+        let iconRect = icon.convert(icon.bounds, to: content)
         installReuseClearHook(on: type(of: cell))
         installCellLayoutHook(on: type(of: cell))
         // 1.19.0: no implicit layer animation
@@ -2732,7 +2874,7 @@ final class LCSetGoCapsuleController: NSObject,
             content.addSubview(versionLabel)
         }
         let versionFrame = CGRect(
-            x: 1, y: icon.frame.maxY + 21,
+            x: 1, y: iconRect.maxY + 21,
             width: content.bounds.width - 2, height: 12)
         if versionLabel.frame != versionFrame {
             versionLabel.frame = versionFrame
@@ -2801,7 +2943,7 @@ final class LCSetGoCapsuleController: NSObject,
         // top-left rounded corner (min + 5),
         // tucked in instead of floating out.
         let dotFrame = CGRect(
-            x: icon.frame.minX - 4, y: icon.frame.minY - 4,
+            x: iconRect.minX - 4, y: iconRect.minY - 4,
             width: 18, height: 18)
         if dot.frame != dotFrame { dot.frame = dotFrame }
         let dotHidden = !showDot || !running.contains(name)
@@ -3320,6 +3462,17 @@ final class LCSetGoCapsuleController: NSObject,
     private func refresh() {
         LCSetGoTrafficLights.tick()
         LCSetGoQuickDock.tick()
+        LCSetGoNewUI.tick()
+        // 1.28.34: deck open = desktop hidden
+        // behind opaque matte. The 0.7s refresh
+        // below (gear swap, wallpaper, app-grid
+        // decorate scanning every collection/cell
+        // recursively) stole main-thread time
+        // mid-swipe = periodic hitch (Jonny:
+        // 滑动卡顿). Ticks above already stand
+        // down for the deck; skip the rest until
+        // it closes (next tick repaints desktop).
+        if LCSetGoNewUI.switcherOpen { return }
         LCSetGoFixFileImport.enforceIfEnabled()
         LCSetGoMultitaskMode.enforceIfEnabled()
         guard selectedTab() == "apps",
@@ -3813,6 +3966,578 @@ final class LCSetGoCapsuleController: NSObject,
     }
 }
 
+// MARK: - 退出无卷轴 (1.28.13, Jonny)
+//
+// Host curl: DecoratedAppSceneViewController
+// appSceneVCAppDidExit: (manual close / skip
+// terminated screen) runs
+//   [UIView transitionWithView:self.view duration:0.4
+//       options:TransitionCurlUp animations:^{
+//           self.view.hidden = YES;
+//       } completion:^{ removeFromSuperview }];
+// Pre-hiding the guest view (1.28.9-1.28.12) does
+// NOT stop it: transitionWithView snapshots the
+// view and curls the snapshot even when the view
+// is already hidden/alpha=0 -- Jonny's 1.28.12
+// recording still showed the curl on exit.
+// That transitionWithView call is the ONLY curl
+// in LC upstream. So intercept the class method
+// itself: a curl transition runs its animations +
+// completion immediately, no snapshot, no curl,
+// host cleanup (removeRunningApp before it,
+// removeFromSuperview in completion) untouched.
+// Every other transition goes to the original IMP.
+enum LCSetGoNoCurl {
+    private static var originalIMP: IMP?
+    private static var installed = false
+    private static var suppressed = 0
+
+    static func install() {
+        guard !installed else { return }
+        let sel = Selector((
+            "transitionWithView:duration:options:animations:completion:"))
+        guard let method = class_getClassMethod(
+            UIView.self, sel) else {
+            lcSetGoLog("no-curl hook skipped: transitionWithView not found")
+            return
+        }
+        originalIMP = method_getImplementation(method)
+        typealias AnimBlock = @convention(block) () -> Void
+        typealias CompBlock = @convention(block) (Bool) -> Void
+        let block: @convention(block) (
+            AnyObject, UIView, TimeInterval,
+            UIView.AnimationOptions,
+            AnimBlock?, CompBlock?) -> Void = {
+            cls, view, duration, options,
+            animations, completion in
+            if options.contains(.transitionCurlUp)
+                || options.contains(.transitionCurlDown) {
+                LCSetGoNoCurl.suppressed += 1
+                lcSetGoLog("no-curl suppressed #\(LCSetGoNoCurl.suppressed) hidden=\(view.isHidden) alpha=\(view.alpha)")
+                view.layer.removeAllAnimations()
+                animations?()
+                completion?(true)
+                return
+            }
+            guard let imp = LCSetGoNoCurl.originalIMP else {
+                animations?()
+                completion?(true)
+                return
+            }
+            typealias Fn = @convention(c) (
+                AnyObject, Selector, UIView, TimeInterval,
+                UIView.AnimationOptions,
+                AnimBlock?, CompBlock?) -> Void
+            unsafeBitCast(imp, to: Fn.self)(
+                cls, sel, view, duration, options,
+                animations, completion)
+        }
+        method_setImplementation(
+            method, imp_implementationWithBlock(block))
+        installed = true
+        lcSetGoLog("no-curl hook installed")
+    }
+}
+
+
+// MARK: - 默认覆盖安装 (1.28.15, Jonny)
+//
+// LC upstream installIpaFile: same bundle id
+// already installed -> UIAlertController
+// (title lc.appList.installation, message
+// lc.appList.installReplaceTip) with choices
+// [安装为新App (.default)] + one .destructive
+// action per existing copy (title = relative
+// bundle path) + cancel 终止安装. Picking a
+// destructive action replaces that bundle and
+// LCAppModel.copy carries settings/data
+// container over -- exactly the screenshot
+// feature 默认覆盖安装 in newer builds.
+// Set: panel switch, default ON. Hook
+// presentViewController: when that exact
+// alert is presented and the switch is on,
+// present it invisible (alpha 0, no
+// animation) and immediately fire the first
+// destructive action's handler, so the host
+// continuation resumes through its own
+// dismiss path. No destructive action (orphan
+// folder only) or switch off -> untouched.
+enum LCSetGoDefaultOverwrite {
+    static let defaultsKey = "LCSetGoDefaultOverwriteInstall"
+    static var enabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: defaultsKey) == nil
+            || defaults.bool(forKey: defaultsKey)
+    }
+
+    private static var originalIMP: IMP?
+    private static var installed = false
+
+    static func install() {
+        guard !installed else { return }
+        let sel = Selector((
+            "presentViewController:animated:completion:"))
+        guard let method = class_getInstanceMethod(
+            UIViewController.self, sel) else {
+            lcSetGoLog("default overwrite hook skipped: present not found")
+            return
+        }
+        originalIMP = method_getImplementation(method)
+        typealias CompBlock = @convention(block) () -> Void
+        let block: @convention(block) (
+            UIViewController, UIViewController,
+            Bool, CompBlock?) -> Void = {
+            presenter, presented, animated, completion in
+            let callOriginal = {
+                guard let imp = LCSetGoDefaultOverwrite.originalIMP else {
+                    completion?()
+                    return
+                }
+                typealias Fn = @convention(c) (
+                    UIViewController, Selector,
+                    UIViewController, Bool, CompBlock?) -> Void
+                unsafeBitCast(imp, to: Fn.self)(
+                    presenter, sel, presented,
+                    animated, completion)
+            }
+            guard LCSetGoDefaultOverwrite.enabled,
+                  let alert = presented as? UIAlertController,
+                  alert.preferredStyle == .alert,
+                  LCSetGoDefaultOverwrite.isReplaceAlert(alert),
+                  let action = alert.actions.first(
+                      where: { $0.style == .destructive }),
+                  let handler = LCSetGoDefaultOverwrite
+                      .handler(of: action)
+            else {
+                callOriginal()
+                return
+            }
+            lcSetGoLog("default overwrite auto replace title=\(action.title ?? "?") actions=\(alert.actions.count)")
+            alert.view.alpha = 0
+            // Present invisible first: the host
+            // choose() finish dismisses the alert
+            // and resumes its continuation in the
+            // dismiss completion; firing the
+            // handler without presenting could
+            // leave that completion uncalled.
+            guard let imp = LCSetGoDefaultOverwrite.originalIMP else {
+                handler(action)
+                completion?()
+                return
+            }
+            typealias Fn = @convention(c) (
+                UIViewController, Selector,
+                UIViewController, Bool, CompBlock?) -> Void
+            unsafeBitCast(imp, to: Fn.self)(
+                presenter, sel, alert, false) {
+                    completion?()
+                    handler(action)
+                }
+        }
+        method_setImplementation(
+            method, imp_implementationWithBlock(block))
+        installed = true
+        lcSetGoLog("default overwrite hook installed enabled=\(enabled)")
+    }
+
+    /// Exact upstream replace alert: message is
+    /// lc.appList.installReplaceTip in some
+    /// locale, or title 安装/Installation plus
+    /// an 安装为新App choice. Fail closed:
+    /// anything else presents normally.
+    private static func isReplaceAlert(
+        _ alert: UIAlertController) -> Bool {
+        let messages = [
+            "已有相同包名的App存在",
+            "There is an existing application with the same bundle identifier",
+            "有一個具有相同捆綁識別符號的現有應用程式",
+        ]
+        if let message = alert.message,
+           messages.contains(where: { message.contains($0) }) {
+            return true
+        }
+        let titles = ["安装", "Installation", "安裝"]
+        let asNew = ["安装为新App", "Install as new", "安裝為新的App"]
+        return titles.contains(alert.title ?? "")
+            && alert.actions.contains {
+                asNew.contains($0.title ?? "")
+            }
+    }
+
+    /// UIAlertAction's handler block is private;
+    /// KVC reaches it. Nil -> caller presents
+    /// the alert normally (fail closed).
+    private static func handler(
+        of action: UIAlertAction
+    ) -> ((UIAlertAction) -> Void)? {
+        guard action.responds(to: Selector(("handler"))),
+              let value = action.value(forKey: "handler")
+        else { return nil }
+        typealias HandlerBlock =
+            @convention(block) (UIAlertAction) -> Void
+        let block = unsafeBitCast(
+            value as AnyObject, to: HandlerBlock.self)
+        return { block($0) }
+    }
+}
+
+
+// MARK: - 应用保活 (1.28.17, Jonny)
+//
+// CZFKeepAlive route, inspected from the dylib
+// Jonny supplied: AVAudioSession playback +
+// mixWithOthers, a generated silent WAV looped
+// at volume 0 in an AVAudioPlayer, a watchdog
+// timer that restarts playback if it stops,
+// background/foreground + interruption +
+// media-services observers, and a continuous-
+// background limit after which it stops (battery
+// guard; foreground resets the clock).
+//
+// Set shape: panel switch 应用保活, default OFF,
+// mirrored to the app-group suite; the guest
+// process (multitask LiveProcess or classic,
+// global copy) reads it and runs the loop.
+// A Darwin notify carries panel flips to
+// running guests. AVFoundation is reached by
+// runtime class/selector lookup only, so the
+// dependency set is unchanged; any lookup
+// failure is fail-closed (no keepalive, guest
+// untouched). Note: this keeps the guest
+// process resident; it cannot stop iOS from
+// killing it under memory pressure, and it
+// costs some battery while backgrounded.
+enum LCSetGoKeepAlive {
+    static let defaultsKey = "LCSetGoAppKeepAlive"
+    /// Continuous background cap, seconds.
+    private static let limitSeconds: TimeInterval = 4 * 3600
+    private static let watchdogInterval: TimeInterval = 15
+    private static let changedName = CFNotificationName(
+        "com.jonny.lcsetgo.keepAliveChanged" as CFString)
+
+    static var enabled: Bool {
+        if let shared = LCSetGoTrafficLights.sharedDefaults(),
+           shared.object(forKey: defaultsKey) != nil {
+            return shared.bool(forKey: defaultsKey)
+        }
+        return UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    static func switchFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: defaultsKey)
+        LCSetGoTrafficLights.sharedDefaults()?.set(
+            on, forKey: defaultsKey)
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            changedName, nil, nil, true)
+        lcSetGoLog("keepalive switch=\(on)")
+    }
+
+    private static var player: NSObject?
+    private static var watchdog: Timer?
+    private static var observersInstalled = false
+    private static var inBackground = false
+    private static var backgroundSince: Date?
+    private static var limitHit = false
+    private static let token = NSObject()
+
+    /// Guest entry. Always installs the toggle
+    /// observer; playback only when enabled.
+    static func startGuest() {
+        installObservers()
+        guard enabled else {
+            lcSetGoGuestLog("keepalive off, not started")
+            return
+        }
+        startPlayback(reason: "launch")
+    }
+
+    private static func installObservers() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(token).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    LCSetGoKeepAlive.toggleChanged()
+                }
+            },
+            changedName.rawValue, nil, .deliverImmediately)
+        let center = NotificationCenter.default
+        center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main) { _ in
+            inBackground = true
+            if backgroundSince == nil {
+                backgroundSince = Date()
+            }
+            if enabled && !limitHit {
+                startPlayback(reason: "background")
+            }
+            lcSetGoGuestLog(
+                "keepalive didEnterBackground playing=\(isPlaying)")
+        }
+        center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main) { _ in
+            inBackground = false
+            backgroundSince = nil
+            limitHit = false
+            if enabled {
+                startPlayback(reason: "foreground")
+            }
+        }
+        // AVAudioSession notifications by name, no
+        // AVFoundation import needed.
+        center.addObserver(
+            forName: Notification.Name(
+                "AVAudioSessionInterruptionNotification"),
+            object: nil, queue: .main) { note in
+            // type 1 = ended; restart if we should
+            // be playing.
+            let type = (note.userInfo?[
+                "AVAudioSessionInterruptionTypeKey"]
+                as? NSNumber)?.intValue ?? -1
+            lcSetGoGuestLog(
+                "keepalive interruption type=\(type) bg=\(inBackground)")
+            if type == 1 && enabled && !limitHit {
+                startPlayback(reason: "interruptionEnded")
+            }
+        }
+        for name in [
+            "AVAudioSessionMediaServicesWereLostNotification",
+            "AVAudioSessionMediaServicesWereResetNotification",
+        ] {
+            center.addObserver(
+                forName: Notification.Name(name),
+                object: nil, queue: .main) { _ in
+                lcSetGoGuestLog(
+                    "keepalive mediaServices \(name) bg=\(inBackground) playing=\(isPlaying)")
+                player = nil
+                if enabled && !limitHit {
+                    startPlayback(reason: "mediaServicesReset")
+                }
+            }
+        }
+    }
+
+    private static func toggleChanged() {
+        if enabled {
+            limitHit = false
+            startPlayback(reason: "switchOn")
+        } else {
+            stopPlayback(reason: "switchOff")
+        }
+    }
+
+    private static var isPlaying: Bool {
+        guard let player,
+              player.responds(to: Selector(("isPlaying")))
+        else { return false }
+        return (player.value(forKey: "isPlaying")
+            as? NSNumber)?.boolValue ?? false
+    }
+
+    private static func startPlayback(reason: String) {
+        guard enabled, !limitHit else { return }
+        if isPlaying {
+            armWatchdog()
+            return
+        }
+        guard configureSession(), let newPlayer = makePlayer()
+        else {
+            lcSetGoGuestLog(
+                "keepalive start failed reason=\(reason)")
+            armWatchdog()
+            return
+        }
+        player = newPlayer
+        _ = callBool(newPlayer, "prepareToPlay")
+        let played = callBool(newPlayer, "play")
+        lcSetGoGuestLog(
+            "keepalive start reason=\(reason) playing=\(isPlaying) play=\(played) pid=\(ProcessInfo.processInfo.processIdentifier)")
+        armWatchdog()
+    }
+
+    private static func stopPlayback(reason: String) {
+        watchdog?.invalidate()
+        watchdog = nil
+        if let player { _ = callBool(player, "pause") }
+        player = nil
+        lcSetGoGuestLog("keepalive stop reason=\(reason)")
+    }
+
+    private static func armWatchdog() {
+        guard watchdog == nil else { return }
+        let timer = Timer.scheduledTimer(
+            withTimeInterval: watchdogInterval,
+            repeats: true) { _ in
+            watchdogTick()
+        }
+        timer.tolerance = 5
+        watchdog = timer
+    }
+
+    private static func watchdogTick() {
+        guard enabled else {
+            stopPlayback(reason: "switchOff")
+            return
+        }
+        if inBackground, let since = backgroundSince,
+           Date().timeIntervalSince(since) > limitSeconds {
+            limitHit = true
+            stopPlayback(reason: "limit")
+            return
+        }
+        if !isPlaying && !limitHit {
+            lcSetGoGuestLog(
+                "keepalive watchdog restart bg=\(inBackground)")
+            player = nil
+            startPlayback(reason: "watchdog")
+        }
+    }
+
+    /// BOOL-returning no-arg selector via IMP
+    /// (perform would misread the return value).
+    private static func callBool(
+        _ object: NSObject, _ name: String) -> Bool {
+        let sel = Selector((name))
+        guard object.responds(to: sel),
+              let method = class_getInstanceMethod(
+                  type(of: object), sel)
+        else { return false }
+        typealias Fn = @convention(c) (
+            NSObject, Selector) -> Bool
+        return unsafeBitCast(
+            method_getImplementation(method),
+            to: Fn.self)(object, sel)
+    }
+
+    /// AVAudioSession.sharedInstance()
+    /// setCategory(.playback, options:
+    /// .mixWithOthers) + setActive(true), all by
+    /// runtime lookup. Category raw value is the
+    /// AVAudioSessionCategoryPlayback string;
+    /// mixWithOthers = 1 << 0.
+    private static func configureSession() -> Bool {
+        guard let cls = NSClassFromString("AVAudioSession")
+                as? NSObject.Type,
+              cls.responds(to: Selector(("sharedInstance"))),
+              let session = cls.perform(
+                Selector(("sharedInstance")))?
+                .takeUnretainedValue() as? NSObject
+        else { return false }
+        let setCategory = Selector(
+            ("setCategory:withOptions:error:"))
+        guard session.responds(to: setCategory),
+              let method = class_getInstanceMethod(
+                  type(of: session), setCategory)
+        else { return false }
+        typealias CatFn = @convention(c) (
+            NSObject, Selector, NSString, UInt,
+            AutoreleasingUnsafeMutablePointer<NSError?>?)
+            -> Bool
+        var error: NSError?
+        let ok = unsafeBitCast(
+            method_getImplementation(method),
+            to: CatFn.self)(
+                session, setCategory,
+                "AVAudioSessionCategoryPlayback" as NSString,
+                1, &error)
+        if !ok {
+            lcSetGoGuestLog(
+                "keepalive session category error=\(error?.localizedDescription ?? "?")")
+            return false
+        }
+        let setActive = Selector(("setActive:error:"))
+        guard session.responds(to: setActive),
+              let activeMethod = class_getInstanceMethod(
+                  type(of: session), setActive)
+        else { return false }
+        typealias ActiveFn = @convention(c) (
+            NSObject, Selector, Bool,
+            AutoreleasingUnsafeMutablePointer<NSError?>?)
+            -> Bool
+        error = nil
+        let active = unsafeBitCast(
+            method_getImplementation(activeMethod),
+            to: ActiveFn.self)(
+                session, setActive, true, &error)
+        if !active {
+            lcSetGoGuestLog(
+                "keepalive session active error=\(error?.localizedDescription ?? "?")")
+        }
+        return active
+    }
+
+    /// AVAudioPlayer(data: silentWAV), loops
+    /// forever, volume 0.
+    private static func makePlayer() -> NSObject? {
+        guard let cls = NSClassFromString("AVAudioPlayer")
+                as? NSObject.Type
+        else { return nil }
+        let allocSel = Selector(("alloc"))
+        guard cls.responds(to: allocSel),
+              let allocated = cls.perform(allocSel)?
+                .takeUnretainedValue() as? NSObject
+        else { return nil }
+        let initSel = Selector(("initWithData:error:"))
+        guard allocated.responds(to: initSel),
+              let method = class_getInstanceMethod(
+                  type(of: allocated), initSel)
+        else { return nil }
+        typealias InitFn = @convention(c) (
+            NSObject, Selector, NSData,
+            AutoreleasingUnsafeMutablePointer<NSError?>?)
+            -> NSObject?
+        var error: NSError?
+        guard let player = unsafeBitCast(
+            method_getImplementation(method),
+            to: InitFn.self)(
+                allocated, initSel,
+                silentWAVData() as NSData, &error)
+        else {
+            lcSetGoGuestLog(
+                "keepalive player init error=\(error?.localizedDescription ?? "?")")
+            return nil
+        }
+        player.setValue(-1, forKey: "numberOfLoops")
+        player.setValue(Float(0), forKey: "volume")
+        return player
+    }
+
+    /// 1s of 8kHz 16-bit mono silence, WAV.
+    private static func silentWAVData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let dataBytes: UInt32 = sampleRate * 2
+        var data = Data()
+        func append32(_ value: UInt32) {
+            var v = value.littleEndian
+            data.append(Data(bytes: &v, count: 4))
+        }
+        func append16(_ value: UInt16) {
+            var v = value.littleEndian
+            data.append(Data(bytes: &v, count: 2))
+        }
+        data.append(Data("RIFF".utf8))
+        append32(36 + dataBytes)
+        data.append(Data("WAVE".utf8))
+        data.append(Data("fmt ".utf8))
+        append32(16)
+        append16(1)              // PCM
+        append16(1)              // mono
+        append32(sampleRate)
+        append32(sampleRate * 2) // byte rate
+        append16(2)              // block align
+        append16(16)             // bits
+        data.append(Data("data".utf8))
+        append32(dataBytes)
+        data.append(Data(count: Int(dataBytes)))
+        return data
+    }
+}
+
 // MARK: - 隐藏窗口栏 (1.1.0)
 //
 // The multitask window bar is DecoratedAppSceneViewController's
@@ -4069,8 +4794,263 @@ enum LCSetGoQuickDock {
     static let defaultsKey = "LCSetGoHideQuickDock"
 
     static var hideEnabled: Bool {
+        // new快捷栏开 = 自动压原生栏 (1.28.4)
         UserDefaults.standard.bool(forKey: defaultsKey)
+            || LCSetGoNewUI.quickBarEnabled
     }
+    final class Entry {
+        let uuid: String
+        var name: String
+        weak var view: UIView?
+        var lastUsed = Date()
+        var snapshot: UIImage?
+        private var lastSnapshotAt = Date.distantPast
+        init(uuid: String, name: String, view: UIView?) {
+            self.uuid = uuid; self.name = name; self.view = view
+        }
+        /// 1.28.26: disabled. Capturing remote
+        /// CALayerHost content is unsafe in LC
+        /// host and snapshot was never read.
+        func captureSnapshotIfVisible() {}
+    }
+    static var entries: [Entry] = []
+    private static var iconCache: [String: UIImage] = [:]
+
+    static func hostingView() -> UIView? {
+        guard let manager,
+              manager.responds(to: Selector(("windowHostingView")))
+        else { return nil }
+        return manager.value(forKey: "windowHostingView") as? UIView
+    }
+
+    /// 已在运行但 hook 没捕获的窗口 (开关后开/重启后),
+    /// 从 hosting 子视图发现补齐条目。
+    static func discoverExisting() {
+        guard let hosting = hostingView() else { return }
+        for sub in hosting.subviews {
+            guard let vc = sub.perform(Selector(("_viewDelegate")))?
+                    .takeUnretainedValue() as? UIViewController,
+                  NSStringFromClass(type(of: vc))
+                    .hasSuffix("DecoratedAppSceneViewController")
+            else { continue }
+            if entries.contains(where: { $0.view === sub }) { continue }
+            let name = vc.title ?? "App"
+            let uuid = "discovered-\(name)-\(ObjectIdentifier(sub).hashValue)"
+            entries.append(Entry(uuid: uuid, name: name, view: sub))
+            runningNamesByUUID[uuid] = name
+            runningUUIDs.insert(uuid)
+            lcSetGoLog("quick dock discovered existing name=\(name)")
+        }
+    }
+
+    static func pruneEntries() {
+        let before = entries.count
+        let gone = entries.filter {
+            $0.view == nil || $0.view?.superview == nil
+        }
+        entries.removeAll { $0.view == nil || $0.view?.superview == nil }
+        for entry in gone
+        where !entries.contains(where: { $0.name == entry.name }) {
+            runningNamesByUUID = runningNamesByUUID.filter {
+                $0.value != entry.name
+            }
+            runningUUIDs.remove(entry.uuid)
+        }
+        if entries.count != before {
+            lcSetGoLog("quick dock pruned entries \(before)->\(entries.count)")
+        }
+    }
+
+    static func bringToFront(uuid: String) {
+        guard let entry = entries.first(where: { $0.uuid == uuid }),
+              let view = entry.view else {
+            lcSetGoLog("bringToFront FAIL uuid=\(uuid)")
+            return
+        }
+        entry.lastUsed = Date()
+        // PiP 先停 (探针确认 PiPManager.shared/isPiPWithDecoratedVC:/stopPiP)
+        if let pipCls = NSClassFromString("PiPManager") as? NSObject.Type,
+           pipCls.responds(to: Selector(("shared"))),
+           let pip = pipCls.perform(Selector(("shared")))?
+               .takeUnretainedValue() as? NSObject,
+           let vc = view.perform(Selector(("_viewDelegate")))?
+               .takeUnretainedValue() as? NSObject,
+           pip.responds(to: Selector(("isPiPWithDecoratedVC:"))),
+           (pip.perform(Selector(("isPiPWithDecoratedVC:")), with: vc)?
+               .takeUnretainedValue() as? NSNumber)?.boolValue == true,
+           pip.responds(to: Selector(("stopPiP"))) {
+            _ = pip.perform(Selector(("stopPiP")))
+            lcSetGoLog("bringToFront stopPiP name=\(entry.name)")
+        }
+        let wasHidden = view.isHidden || view.alpha < 0.1
+        view.layer.removeAllAnimations()
+        view.isHidden = false
+        view.superview?.bringSubviewToFront(view)
+        // 1.28.25: opening from switcher/desktop
+        // showed black/gradient blank with only
+        // traffic+quickbar: borrowed-window state
+        // (card center, scene-chain alpha 0,
+        // corner/z) survived restore. Re-assert
+        // full-screen placement + scene chain
+        // here regardless of how we got here.
+        if let host = view.superview, host.bounds.width > 10 {
+            let c = CGPoint(x: host.bounds.midX,
+                            y: host.bounds.midY)
+            if abs(view.center.x - c.x) > 1
+                || abs(view.center.y - c.y) > 1 {
+                view.center = c
+            }
+        }
+        view.layer.cornerRadius = 0
+        view.layer.zPosition = 0
+        view.isUserInteractionEnabled = true
+        func showChain(_ v: UIView) {
+            for sub in v.subviews {
+                if sub.alpha < 1
+                    && !NSStringFromClass(type(of: sub))
+                        .contains("TrafficCapsule") {
+                    sub.alpha = 1
+                }
+                if sub.isHidden { sub.isHidden = false }
+                showChain(sub)
+            }
+        }
+        showChain(view)
+        if let vc = view.perform(Selector(("_viewDelegate")))?
+            .takeUnretainedValue() as? NSObject {
+            _ = lcSetGoWakeScene(vc)
+        }
+        for delay in [0.3, 0.8] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) { [weak view] in
+                guard let view, !view.isHidden else { return }
+                if view.alpha < 1 { view.alpha = 1 }
+                showChain(view)
+                if let vc = view.perform(
+                    Selector(("_viewDelegate")))?
+                    .takeUnretainedValue() as? NSObject {
+                    _ = lcSetGoWakeScene(vc)
+                }
+            }
+        }
+        if wasHidden {
+            view.alpha = 0
+            view.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+            UIView.animate(withDuration: 0.3, delay: 0,
+                           usingSpringWithDamping: 1,
+                           initialSpringVelocity: 0,
+                           options: [.curveEaseInOut]) {
+                view.alpha = 1
+                view.transform = .identity
+            }
+        } else {
+            view.alpha = 1
+            view.transform = .identity
+        }
+        // ZC: switching minimizes the other windows
+        // (minimizeAllWindowsWithoutAnimation), so
+        // their dock icons dim + dot drops. LC has
+        // no such entry; replicate minimizeWindow's
+        // end state directly, no zoom animation.
+        var minimizedOthers = 0
+        for other in entries where other.uuid != uuid {
+            guard let ov = other.view, !ov.isHidden,
+                  ov.alpha > 0.1 else { continue }
+            ov.layer.removeAllAnimations()
+            ov.isHidden = true
+            ov.alpha = 0
+            ov.transform = .identity
+            ov.superview?.sendSubviewToBack(ov)
+            minimizedOthers += 1
+        }
+        lcSetGoLog("bringToFront name=\(entry.name) wasHidden=\(wasHidden) minimizedOthers=\(minimizedOthers)")
+        LCSetGoNewUI.syncBarNow()
+        // Jonny: tapping a quick-bar icon brings the
+        // window-control buttons up on that app.
+        if let vc = view.perform(Selector(("_viewDelegate")))?
+            .takeUnretainedValue() as? UIViewController {
+            LCSetGoTrafficLights.reveal(vc, why: "quickBarTap")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                LCSetGoTrafficLights.reveal(vc, why: "quickBarTapRetry")
+            }
+        }
+    }
+
+    static func close(uuid: String) {
+        guard let entry = entries.first(where: { $0.uuid == uuid }),
+              let view = entry.view,
+              let vc = view.perform(Selector(("_viewDelegate")))?
+                  .takeUnretainedValue() as? UIViewController,
+              vc.responds(to: Selector(("closeWindow"))) else {
+            lcSetGoLog("close FAIL uuid=\(uuid)")
+            return
+        }
+        lcSetGoLog("close app name=\(entry.name) no-curl")
+        // Jonny: ALL exits no curl -- quick-bar
+        // long-press icon and switcher swipe-up
+        // land here. Hide in place first (never
+        // detach: host cleanup / green dot), the
+        // host CurlUp then plays off-screen.
+        view.layer.removeAllAnimations()
+        view.alpha = 0
+        view.isHidden = true
+        _ = vc.perform(Selector(("closeWindow")))
+    }
+
+    /// 图标: 自家扫描 Applications + LCAppInfo
+    /// iconIsDarkIcon: (探针确认存在)。查不到 nil,
+    /// UI 用首字母占位, 绝不崩。
+    static func icon(name: String, uuid: String) -> UIImage? {
+        if let cached = iconCache[name] { return cached }
+        guard let cls = NSClassFromString("LCAppInfo") as? NSObject.Type
+        else { return nil }
+        var roots: [String] = []
+        if let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(docs.appendingPathComponent("Applications").path)
+        }
+        if let shared = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+           shared.responds(to: Selector(("appGroupPath"))),
+           let url = shared.perform(Selector(("appGroupPath")))?
+               .takeUnretainedValue() as? URL {
+            roots.append(url.appendingPathComponent(
+                "LiveContainer/Applications").path)
+        }
+        for root in roots {
+            guard let dirs = try? FileManager.default
+                .contentsOfDirectory(atPath: root) else { continue }
+            for dir in dirs where dir.hasSuffix(".app") {
+                let path = root + "/" + dir
+                guard let info = cls.perform(
+                        Selector(("alloc")))?
+                        .takeUnretainedValue() as? NSObject,
+                      info.responds(to: Selector(("initWithBundlePath:"))),
+                      let inited = info.perform(
+                        Selector(("initWithBundlePath:")), with: path)?
+                        .takeUnretainedValue() as? NSObject,
+                      inited.responds(to: Selector(("displayName"))),
+                      let display = inited.perform(
+                        Selector(("displayName")))?
+                        .takeUnretainedValue() as? String,
+                      display == name,
+                      inited.responds(to: Selector(("iconIsDarkIcon:")))
+                else { continue }
+                typealias Fn = @convention(c) (NSObject, Selector, Bool) -> UIImage?
+                guard let method = class_getInstanceMethod(
+                    type(of: inited), Selector(("iconIsDarkIcon:")))
+                else { continue }
+                let icon = unsafeBitCast(
+                    method_getImplementation(method), to: Fn.self)(
+                    inited, Selector(("iconIsDarkIcon:")), false)
+                if let icon {
+                    iconCache[name] = icon
+                    return icon
+                }
+            }
+        }
+        return nil
+    }
+
 
     private static var installed = false
     private static weak var manager: NSObject?
@@ -4096,7 +5076,23 @@ enum LCSetGoQuickDock {
     /// App-grid running dot.
     private static var runningNamesByUUID: [String: String] = [:]
     static var runningNames: Set<String> {
-        Set(runningNamesByUUID.values)
+        // 1.28.30: union live entries. Switcher
+        // normalize/guard can churn host
+        // remove/add: remove clears the name
+        // map, discoverExisting re-adds the
+        // entry (quick bar back) but never the
+        // name -> green dot gone while app
+        // still running (Jonny 1.28.29).
+        // Entries with a live hosted view are
+        // running by definition; pruned/gone
+        // views drop out here too.
+        var names = Set(runningNamesByUUID.values)
+        for entry in entries
+        where entry.view != nil
+            && entry.view?.superview != nil {
+            names.insert(entry.name)
+        }
+        return names
     }
 
     /// The dock's hosting view, captured when found
@@ -4143,6 +5139,13 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.insert(uuid as String)
             LCSetGoQuickDock.runningNamesByUUID[uuid as String] = name as String
+            if let existing = LCSetGoQuickDock.entries.first(where: { $0.uuid == uuid as String }) {
+                existing.name = name as String
+                existing.view = view
+                existing.lastUsed = Date()
+            } else if view != nil {
+                LCSetGoQuickDock.entries.append(LCSetGoQuickDock.Entry(uuid: uuid as String, name: name as String, view: view))
+            }
             lcSetGoLog("quick dock add captured running=\(LCSetGoQuickDock.runningUUIDs.count) hide=\(LCSetGoQuickDock.hideEnabled)")
             // 1.15.0: the add ALWAYS reaches the host.
             // Suppressing it (1.10.2) emptied the apps
@@ -4155,6 +5158,7 @@ enum LCSetGoQuickDock {
             if LCSetGoQuickDock.hideEnabled {
                 LCSetGoQuickDock.suppressDockViewSoon(why: "add")
             }
+            LCSetGoNewUI.appAdded()
         }
         method_setImplementation(addMethod, imp_implementationWithBlock(addBlock))
 
@@ -4162,11 +5166,13 @@ enum LCSetGoQuickDock {
             LCSetGoQuickDock.manager = dock
             LCSetGoQuickDock.runningUUIDs.remove(uuid as String)
             LCSetGoQuickDock.runningNamesByUUID[uuid as String] = nil
+            LCSetGoQuickDock.entries.removeAll { $0.uuid == uuid as String }
             LCSetGoQuickDock.callOriginalRemove(dock, uuid: uuid)
             if LCSetGoQuickDock.hideEnabled,
                !LCSetGoQuickDock.runningUUIDs.isEmpty {
                 LCSetGoQuickDock.suppressDockViewSoon(why: "remove")
             }
+            LCSetGoNewUI.appRemoved()
         }
         method_setImplementation(removeMethod, imp_implementationWithBlock(removeBlock))
 
@@ -4567,7 +5573,8 @@ enum LCSetGoTrafficLights {
             forKey: defaultsKey)
     }
 
-    /// ZC open metrics (phone / pad), copied verbatim.
+    /// ZC open metrics enlarged proportionally ~15%
+    /// (Jonny 2026-12-31: 窗口控制按钮有点小, 等比放大).
     struct Metrics {
         let origin: CGPoint
         let size: CGSize
@@ -4578,11 +5585,11 @@ enum LCSetGoTrafficLights {
     static var metrics: Metrics {
         UIDevice.current.userInterfaceIdiom == .phone
             ? Metrics(origin: CGPoint(x: 12, y: 10),
-                      size: CGSize(width: 80, height: 32),
-                      dot: 18, pitch: 24, inset: 7)
+                      size: CGSize(width: 92, height: 36),
+                      dot: 20, pitch: 27, inset: 8)
             : Metrics(origin: CGPoint(x: 10, y: 10),
-                      size: CGSize(width: 116, height: 44),
-                      dot: 26, pitch: 35.5, inset: 9.5)
+                      size: CGSize(width: 132, height: 50),
+                      dot: 30, pitch: 40, inset: 11)
     }
 
     private final class WindowState {
@@ -4907,6 +5914,18 @@ enum LCSetGoTrafficLights {
     /// frontmost, keep placement and stacking fresh,
     /// drop state for windows that are gone.
     static func tick() {
+        // Jonny 1.28.8: no traffic-light capsule
+        // inside the app switcher. Borrowed windows
+        // read visible, so the tick would re-reveal
+        // capsules over the cards; hide and stand
+        // down until the deck closes.
+        if LCSetGoNewUI.switcherOpen {
+            for (_, state) in states {
+                state.capsule?.isHidden = true
+                state.capsule?.alpha = 0
+            }
+            return
+        }
         let windows = guestWindows()
         let front = windows.last(where: isVisible)
         var alive = Set<ObjectIdentifier>()
@@ -5020,6 +6039,7 @@ enum LCSetGoTrafficLights {
         // Fail closed: guests only, never host VCs.
         let name = NSStringFromClass(type(of: vc))
         guard enabled, isVisible(vc),
+              !LCSetGoNewUI.switcherOpen,
               name.hasSuffix("AppSceneViewController") else { return }
         let id = ObjectIdentifier(vc)
         let state = states[id] ?? {
@@ -5050,7 +6070,8 @@ enum LCSetGoTrafficLights {
         }
     }
 
-    private static func dotTapped(_ index: Int, in vc: UIViewController) {
+    private static func dotTapped(_ index: Int, in vc: UIViewController,
+                                  suppressCurl: Bool = true) {
         switch index {
         case 0:
             if let capsule = states[ObjectIdentifier(vc)]?.capsule {
@@ -5069,7 +6090,12 @@ enum LCSetGoTrafficLights {
                     lcSetGoLog("traffic lights red: terminate not found")
                     return
                 }
-                lcSetGoLog("traffic lights red close native window=\(vc.title ?? "?")")
+                lcSetGoLog("traffic lights red close native window=\(vc.title ?? "?") no-curl")
+                if let guestView = vc.viewIfLoaded {
+                    guestView.layer.removeAllAnimations()
+                    guestView.alpha = 0
+                    guestView.isHidden = true
+                }
                 _ = vc.perform(sel)
                 if let session {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -5081,6 +6107,15 @@ enum LCSetGoTrafficLights {
                     }
                 }
                 return
+            }
+            if suppressCurl, let guestView = vc.viewIfLoaded {
+                // Jonny: ALL exits no curl (red dot,
+                // close-all). Hide
+                // in place (never detach -- that broke
+                // host cleanup and left the green dot).
+                guestView.layer.removeAllAnimations()
+                guestView.alpha = 0
+                guestView.isHidden = true
             }
             // Virtual: closeWindow, same method its own
             // window-bar button calls.
@@ -5137,12 +6172,39 @@ enum LCSetGoTrafficLights {
     /// minimizeWindow per visible virtual guest.
     /// Native guests have no minimize entry (see
     /// dotTapped) — logged, left as-is. Fail closed.
+    /// LC 本体页签跳回 App 页 (Jonny): on the
+    /// 模块/设置/源 tabs the floating button and
+    /// quick-bar home key did nothing visible --
+    /// goHome only minimized guests. LC's own
+    /// add-on API LCUITweakHelper.selectTab("apps")
+    /// (LCUITabSelection), runtime-called, fail
+    /// closed when absent.
+    static func selectAppsTab() {
+        guard let cls = NSClassFromString("LCUITweakHelper"),
+              let method = class_getClassMethod(
+                  cls, Selector(("selectTab:"))) else {
+            lcSetGoLog("go home selectTab unavailable")
+            return
+        }
+        typealias Fn = @convention(c)
+            (AnyClass, Selector, NSString) -> Bool
+        let ok = unsafeBitCast(
+            method_getImplementation(method), to: Fn.self)(
+                cls, Selector(("selectTab:")), "apps")
+        lcSetGoLog("go home selectTab apps=\(ok)")
+    }
+
     static func goHome() {
+        selectAppsTab()
         if let manager = LCSetGoQuickDock.capturedManager {
             let sel = Selector(("minimizeAllWindowsExcept:"))
             if manager.responds(to: sel) {
                 lcSetGoLog("floating button go home via minimizeAllWindows")
                 _ = manager.perform(sel, with: nil)
+                LCSetGoNewUI.syncBarNow()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    LCSetGoNewUI.syncBarNow()
+                }
                 return
             }
         }
@@ -5159,6 +6221,10 @@ enum LCSetGoTrafficLights {
             }
         }
         lcSetGoLog("floating button go home minimized=\(minimized)")
+        LCSetGoNewUI.syncBarNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            LCSetGoNewUI.syncBarNow()
+        }
     }
 
     /// 屏幕悬浮按钮 long-press (1.25.0): exit every
@@ -5167,13 +6233,19 @@ enum LCSetGoTrafficLights {
     /// own path (virtual closeWindow, native
     /// terminate + scene-session destruction).
     static func closeAllApps() {
-        goHome()
+        // Jonny 1.28.7: long-press close-all must NOT
+        // goHome first (host minimize zoom) and then
+        // curl -- two animations. Close directly,
+        // no curl either (all exits, Jonny).
         let windows = guestWindows()
-        lcSetGoLog("floating button close all count=\(windows.count)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            for vc in windows.reversed() {
-                dotTapped(0, in: vc)
-            }
+        lcSetGoLog("floating button close all count=\(windows.count) direct no-zoom no-curl")
+        for vc in windows.reversed() {
+            dotTapped(0, in: vc, suppressCurl: true)
+        }
+        LCSetGoNewUI.syncBarNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            LCSetGoQuickDock.pruneEntries()
+            LCSetGoNewUI.syncBarNow()
         }
     }
 
@@ -5337,6 +6409,3519 @@ enum LCSetGoGlobalCopy {
     }
 }
 
+// MARK: - new快捷栏 + App切换器/后台卡片 (1.28.5 内测)
+// Jonny 2026-12-31: 照搬 ZC, 不要自画。快捷栏视图层
+// 按 ZC MultitaskDockView.swift (zcontainer 分支 .140)
+// MultitaskDockSwiftView / DockAddAppButton /
+// DockHomeButton / AppIconView / onPressGesture 原样
+// 移植 (改名 LCSetGo 前缀, 宿主耦合换 Set 镜像表);
+// 数值: 栏宽75 图标=栏宽*0.75 间距8 padding4
+// indicatorSpace6 把手26x96 tapSlop10 玻璃 opacity0.5
+// ultraThinMaterial+白边0.18+阴影 dark+LTR 5秒自动收。
+// App切换器按 ZC ZCSwitcherGeometry.swift 整表移植
+// (卡宽0.78 步距0.80 标题38+lift8 圆角0.135 堆叠折叠
+// 2.25 scalePerPage0.018 上滑关阈值/方向判定), 标题
+// 图标29+名居中在卡上方, backdrop systemMaterialDark
+// +黑0.18, 无 X 无底部主页键。卡片为静态截图 (可见时
+// 缓存, 最小化后用缓存; 无缓存时小图标居中, 不放大)。
+// 悬浮按钮双击 = 打开 App切换器。
+
+private var lcSetGoUUIDKey: UInt8 = 0
+func lcSetGoSetUUID(_ obj: AnyObject, _ uuid: String) {
+    objc_setAssociatedObject(obj, &lcSetGoUUIDKey, uuid, .OBJC_ASSOCIATION_RETAIN)
+}
+func lcSetGoGetUUID(_ obj: AnyObject) -> String? {
+    objc_getAssociatedObject(obj, &lcSetGoUUIDKey) as? String
+}
+
+enum LCSetGoNewUI {
+    static let quickBarKey = "LCSetGoNewQuickBar"
+    static let switcherKey = "LCSetGoAppSwitcher"
+    static var quickBarEnabled: Bool {
+        UserDefaults.standard.bool(forKey: quickBarKey)
+    }
+    static var switcherEnabled: Bool {
+        UserDefaults.standard.bool(forKey: switcherKey)
+    }
+
+    private static var barWindow: LCSetGoPassWindow?
+    private static var barVC: LCSetGoQuickBarVC?
+    private static var switcherWindow: LCSetGoPassWindow?
+    private static var switcherVC: LCSetGoSwitcherVC?
+    static var switcherOpen: Bool { switcherWindow != nil }
+
+    static func install() {
+        lcSetGoLog("newUI install quickBar=\(quickBarEnabled) switcher=\(switcherEnabled)")
+        if quickBarEnabled {
+            LCSetGoQuickDock.discoverExisting()
+            mountBar()
+            barVC?.refresh(showExpanded: true)
+        }
+    }
+
+    static func quickBarFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: quickBarKey)
+        lcSetGoLog("newQuickBar switch=\(on) running=\(LCSetGoQuickDock.entries.count)")
+        if on {
+            LCSetGoQuickDock.switchFlipped()
+            LCSetGoQuickDock.discoverExisting()
+            mountBar()
+            barVC?.refresh(showExpanded: true)
+            if LCSetGoQuickDock.entries.isEmpty {
+                lcSetGoLog("newQuickBar on but no running app yet, appears on multitask open")
+            }
+        } else {
+            unmountBar()
+            LCSetGoQuickDock.switchFlipped()
+        }
+    }
+
+    static func switcherFlipped(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: switcherKey)
+        lcSetGoLog("appSwitcher switch=\(on)")
+        if !on { dismissSwitcher(goHome: false) }
+    }
+
+    static func appAdded() {
+        guard quickBarEnabled else { return }
+        mountBar()
+        barVC?.refresh(showExpanded: true)
+    }
+
+    static func appRemoved() {
+        guard quickBarEnabled else { return }
+        if LCSetGoQuickDock.entries.isEmpty {
+            barVC?.refresh(showExpanded: false)
+            barWindow?.isHidden = true
+            lcSetGoLog("newQuickBar hidden, no running app")
+        } else {
+            barVC?.refresh(showExpanded: true)
+        }
+    }
+
+    static func syncBarNow() {
+        guard quickBarEnabled, !switcherOpen else { return }
+        barVC?.tickRefresh()
+    }
+
+    static func tick() {
+        guard quickBarEnabled, !switcherOpen else { return }
+        LCSetGoQuickDock.pruneEntries()
+        if !LCSetGoQuickDock.entries.isEmpty, barWindow == nil {
+            LCSetGoQuickDock.discoverExisting()
+            mountBar()
+            barVC?.refresh(showExpanded: true)
+        } else {
+            barVC?.tickRefresh()
+        }
+    }
+
+    /// Cache a still of each visible guest window so
+    /// its switcher card keeps a proper preview after
+    /// it is minimized (ZC cards are live windows;
+    /// Set cards are stills, cached while visible).
+    static func captureSnapshots() {
+        for entry in LCSetGoQuickDock.entries {
+            entry.captureSnapshotIfVisible()
+        }
+    }
+
+    private static func mainScene() -> UIWindowScene? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene,
+                  ws.session.role == .windowApplication
+            else { continue }
+            return ws
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+    }
+
+    private static func mountBar() {
+        if let barWindow {
+            if !LCSetGoQuickDock.entries.isEmpty {
+                barWindow.isHidden = false
+            }
+            return
+        }
+        guard let scene = mainScene() else {
+            lcSetGoLog("newQuickBar mount FAIL no scene")
+            return
+        }
+        let vc = LCSetGoQuickBarVC()
+        let win = LCSetGoPassWindow(windowScene: scene)
+        win.setValue(2000, forKey: "windowLevel")
+        win.backgroundColor = .clear
+        win.rootViewController = vc
+        win.isHidden = LCSetGoQuickDock.entries.isEmpty
+        barVC = vc
+        barWindow = win
+        lcSetGoLog("newQuickBar mounted entries=\(LCSetGoQuickDock.entries.count) hidden=\(win.isHidden)")
+    }
+
+    private static func unmountBar() {
+        barWindow?.isHidden = true
+        barWindow = nil
+        barVC = nil
+        lcSetGoLog("newQuickBar unmounted")
+    }
+
+    @discardableResult
+    static func presentSwitcher(source: String) -> Bool {
+        guard switcherEnabled else {
+            lcSetGoLog("appSwitcher present skipped switch off source=\(source)")
+            return false
+        }
+        guard !switcherOpen else { return true }
+        LCSetGoQuickDock.discoverExisting()
+        LCSetGoQuickDock.pruneEntries()
+        // Order A B C D (D newest): hosting z-order
+        // back->front is recency (host brings the
+        // opened/touched window to front); lastUsed
+        // only updates on quick-bar taps, so desktop
+        // reopen left D in the middle (1.28.16).
+        let hosting = LCSetGoQuickDock.hostingView()
+        let zIndex = { (e: LCSetGoQuickDock.Entry) -> Int in
+            guard let hosting, let v = e.view,
+                  let i = hosting.subviews.firstIndex(of: v)
+            else { return -1 }
+            return i
+        }
+        let entries = LCSetGoQuickDock.entries
+            .filter { $0.view != nil }
+            .sorted {
+                let a = zIndex($0), b = zIndex($1)
+                if a != b { return a < b }
+                return $0.lastUsed < $1.lastUsed
+            }
+        guard !entries.isEmpty else {
+            lcSetGoLog("appSwitcher present FAIL no running app source=\(source)")
+            return false
+        }
+        guard let scene = mainScene() else { return false }
+        let vc = LCSetGoSwitcherVC(entries: entries)
+        vc.onDismiss = { goHome in
+            dismissSwitcher(goHome: goHome)
+        }
+        let win = LCSetGoPassWindow(windowScene: scene)
+        win.setValue(2002, forKey: "windowLevel")
+        win.backgroundColor = .clear
+        win.rootViewController = vc
+        win.isHidden = false
+        switcherVC = vc
+        switcherWindow = win
+        barVC?.setHiddenForSwitcher(true)
+        barWindow?.isHidden = true
+        LCSetGoFloatingButton.setHiddenForSwitcher(true)
+        lcSetGoLog("appSwitcher presented source=\(source) cards=\(entries.count) zcGeometry=true")
+        return true
+    }
+
+    static func dismissSwitcher(goHome: Bool) {
+        guard switcherWindow != nil else { return }
+        switcherVC?.restoreBorrowed()
+        switcherWindow?.isHidden = true
+        switcherWindow = nil
+        switcherVC = nil
+        barVC?.setHiddenForSwitcher(false)
+        LCSetGoFloatingButton.setHiddenForSwitcher(false)
+        if quickBarEnabled, !LCSetGoQuickDock.entries.isEmpty {
+            mountBar()
+            barWindow?.isHidden = false
+            barVC?.refresh(showExpanded: true)
+        }
+        lcSetGoLog("appSwitcher dismissed goHome=\(goHome)")
+        if goHome { LCSetGoTrafficLights.goHome() }
+    }
+}
+
+/// Pass-through window: only the bar / cards take touches.
+final class LCSetGoPassWindow: UIWindow {
+    override func hitTest(
+        _ point: CGPoint, with event: UIEvent?
+    ) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit == self || hit == rootViewController?.view {
+            return (rootViewController as? LCSetGoSwitcherVC) != nil
+                ? hit : nil
+        }
+        return hit
+    }
+    override var canBecomeKey: Bool { false }
+}
+
+// MARK: - ZC MultitaskDockManager (Set 适配层)
+// Constants / layout math verbatim from ZC; data and
+// actions come from Set's mirrored entries instead of
+// the host manager.
+
+@available(iOS 16.0, *)
+final class LCSetGoDockModel: ObservableObject {
+    struct Item: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let icon: UIImage?
+        let isHidden: Bool
+        static func == (a: Item, b: Item) -> Bool {
+            a.id == b.id && a.name == b.name
+                && a.isHidden == b.isHidden
+                && a.icon === b.icon
+        }
+    }
+
+    enum DockAnchor { case top, middle, bottom }
+
+    struct Constants {
+        static let defaultDockWidth: CGFloat = 75.0
+        static let minAdaptiveDockWidth: CGFloat = 50.0
+        static let minAdaptiveIconSize: CGFloat = 10.0
+        static let tuckedTabWidth: CGFloat = 26.0
+        static let tuckedTabHeight: CGFloat = 96.0
+        static let indicatorSpace: CGFloat = 6.0
+        static let tapSlop: CGFloat = 10.0
+        static let tuckDragDistance: CGFloat = 30.0
+        static let tuckThrowDistance: CGFloat = 120.0
+        static let adaptiveWidthVerticalMargin: CGFloat = 20.0
+        static let dockVerticalMargin: CGFloat = 30.0
+        static let dockContentSpacing: CGFloat = 8.0
+        static let panelBasePadding: CGFloat = 4.0
+        static let panelPaddingPerExtraWidth: CGFloat = 0.2
+        static let iconToWidthRatio: CGFloat = 0.75
+        static let maxHeightRatioOfAvailableArea: CGFloat = 0.85
+        static let standardAnimationDuration: TimeInterval = 0.3
+        static let longAnimationDuration: TimeInterval = 0.4
+        static let standardSpringDamping: CGFloat = 0.8
+    }
+
+    @Published var apps: [Item] = []
+    @Published var isDockHidden = false
+    @Published var isDockHiddenForSwitcher = false
+    // ZC original logic: dockAnchor = .middle on
+    // the singleton manager, in memory only, never
+    // persisted. Drag snap updates it for the rest
+    // of the process; a fresh launch starts middle.
+    // Set's model is recreated per mount, so the
+    // anchor/side live in statics (process lifetime,
+    // like ZC's singleton) -- NOT UserDefaults.
+    // Persisting it (1.28.8-1.28.10) remembered a
+    // polluted .bottom forever: first open was
+    // always right-bottom no matter the key bump.
+    private static var sessionAnchor: DockAnchor = .middle
+    private static var sessionOnRight = true
+    @Published private(set) var dockAnchor: DockAnchor =
+        LCSetGoDockModel.sessionAnchor
+    @Published var settingsChanged = false
+    // View state lives on the model: the local
+    // toolchain has no SwiftUIMacros plugin, so
+    // @State/@EnvironmentObject cannot compile here.
+    @Published var dragOffset = CGSize.zero
+    @Published var pressedIDs = Set<String>()
+    @Published var holdingIDs = Set<String>()
+    var settleWork: DispatchWorkItem?
+    var pendingFrameOffset: CGSize?
+    var pendingHomeTap: DispatchWorkItem?
+
+    /// Hosting frame + screen, kept by the VC so the
+    /// SwiftUI view's edge math matches ZC's.
+    var hostingFrame: CGRect = .zero
+    var screenBounds: CGRect = .zero
+    var safeAreaInsets: UIEdgeInsets = .zero
+    var isOnRightSide = LCSetGoDockModel.sessionOnRight
+
+    private func persistPosition() {
+        // ZC: memory only (see sessionAnchor above).
+        Self.sessionAnchor = dockAnchor
+        Self.sessionOnRight = isOnRightSide
+        lcSetGoLog("newQuickBar position anchor=\(dockAnchor) right=\(isOnRightSide) sessionOnly=true")
+    }
+
+    var onBringToFront: ((String) -> Void)?
+    var onCloseApp: ((String) -> Void)?
+    var onPlusTap: (() -> Void)?
+    var onPlusLongPress: (() -> Void)?
+    var onHomeTap: (() -> Void)?
+    var onHomeDoubleTap: (() -> Void)?
+    var onHomeLongPress: (() -> Void)?
+    var onShowFromHidden: (() -> Void)?
+    var onHideToSide: (() -> Void)?
+    var onSnap: ((CGPoint) -> Void)?
+    var onInteraction: (() -> Void)?
+
+    private var originalDockWidth: CGFloat {
+        Constants.defaultDockWidth
+    }
+
+    var dockWidth: CGFloat {
+        guard !apps.isEmpty else { return originalDockWidth }
+        let availableHeight = max(
+            screenBounds.height - safeAreaInsets.top
+                - safeAreaInsets.bottom, 1)
+        let maxSafeHeight = availableHeight
+            * Constants.maxHeightRatioOfAvailableArea
+        let userWidth = originalDockWidth
+        let iconSize = calculateIconSize(for: userWidth)
+        let requiredHeight = expandedDockHeight(
+            for: userWidth, iconSize: iconSize)
+        if requiredHeight > maxSafeHeight {
+            let baseHeight = expandedDockBaseHeight(for: userWidth)
+            let availableForIcons = maxSafeHeight - baseHeight
+            let maxAllowedIconSize = availableForIcons
+                / CGFloat(max(dockItemCount, 1))
+            let targetIconSize = max(
+                Constants.minAdaptiveIconSize, maxAllowedIconSize)
+            let targetWidth = targetIconSize
+                / Constants.iconToWidthRatio
+            return max(Constants.minAdaptiveDockWidth,
+                       min(userWidth, targetWidth))
+        }
+        return userWidth
+    }
+
+    var dockHiddenOffset: CGFloat {
+        let width = dockWidth
+        let panelWidth = calculateIconSize(for: width)
+            + panelPadding(for: width) * 2
+        let panelInset = max(0, (width - panelWidth) / 2)
+        return max(0, width - panelInset
+            - Constants.tuckedTabWidth)
+    }
+
+    func panelPadding(for width: CGFloat) -> CGFloat {
+        max(Constants.panelBasePadding,
+            Constants.panelBasePadding
+                + (width - Constants.defaultDockWidth)
+                * Constants.panelPaddingPerExtraWidth)
+    }
+
+    private var dockItemCount: Int { apps.count + 2 }
+
+    private func expandedDockBaseHeight(for width: CGFloat) -> CGFloat {
+        let totalSpacingHeight = CGFloat(max(dockItemCount - 1, 0))
+            * Constants.dockContentSpacing
+        return panelPadding(for: width) * 2
+            + totalSpacingHeight
+    }
+
+    func expandedDockHeight(for width: CGFloat, iconSize: CGFloat) -> CGFloat {
+        expandedDockBaseHeight(for: width)
+            + CGFloat(dockItemCount) * iconSize
+    }
+
+    var adaptiveIconSize: CGFloat {
+        calculateIconSize(for: dockWidth)
+    }
+
+    func calculateIconSize(for width: CGFloat) -> CGFloat {
+        width * Constants.iconToWidthRatio
+    }
+
+    func targetDockHeight() -> CGFloat {
+        if isDockHidden { return Constants.tuckedTabHeight }
+        return expandedDockHeight(
+            for: dockWidth, iconSize: adaptiveIconSize)
+    }
+
+    func calculateTargetX(isDockHidden: Bool,
+                          isOnRightSide: Bool) -> CGFloat {
+        let width = dockWidth
+        if isOnRightSide {
+            var ans = screenBounds.width - width
+            if isDockHidden { ans += dockHiddenOffset }
+            return ans
+        }
+        var ans: CGFloat = 0
+        if isDockHidden { ans -= dockHiddenOffset }
+        return ans
+    }
+
+    func targetY(for anchor: DockAnchor,
+                 dockHeight: CGFloat) -> CGFloat {
+        let minY = safeAreaInsets.top
+            + Constants.dockVerticalMargin
+        let maxY = max(minY, screenBounds.height
+            - safeAreaInsets.bottom - dockHeight
+            - Constants.dockVerticalMargin)
+        switch anchor {
+        case .top: return minY
+        case .middle:
+            // Force true center regardless of safe
+            // area / margins: y=(bounds.height-h)/2.
+            // Log 2026-12-31: firstLayout was already
+            // middle (y=382 h=192 bounds=932); the
+            // bar ended right-bottom because a later
+            // spurious snap rewrote anchor=.bottom.
+            return max(0, (screenBounds.height
+                - dockHeight) / 2)
+        case .bottom: return maxY
+        }
+    }
+
+    func snapOrigin(forProjected projected: CGRect) -> CGPoint {
+        // Never let a bogus projection (no layout yet)
+        // throw the bar to an anchor it was not
+        // dragged to.
+        guard screenBounds.height > 0,
+              !hostingFrame.isEmpty else {
+            return hostingFrame.origin
+        }
+        let top = safeAreaInsets.top
+        let third = (screenBounds.height
+            - safeAreaInsets.bottom - top) / 3
+        if projected.midY < top + third {
+            dockAnchor = .top
+        } else if projected.midY > top + third * 2 {
+            dockAnchor = .bottom
+        } else {
+            dockAnchor = .middle
+        }
+        isOnRightSide = projected.midX > screenBounds.width / 2
+        persistPosition()
+        let x = calculateTargetX(isDockHidden: false,
+                                 isOnRightSide: isOnRightSide)
+        return CGPoint(x: x, y: targetY(
+            for: dockAnchor, dockHeight: targetDockHeight()))
+    }
+
+    func dragTucksDock(from frame: CGRect,
+                       translation: CGSize,
+                       predicted: CGSize) -> Bool {
+        let right = frame.midX > screenBounds.width / 2
+        let isSideways = abs(translation.width)
+                > abs(translation.height) * 1.2
+            || abs(predicted.width)
+                > abs(predicted.height) * 1.2
+        let toward = right ? translation.width : -translation.width
+        let predictedToward = right
+            ? predicted.width : -predicted.width
+        return isSideways
+            && (toward > Constants.tuckDragDistance
+                || predictedToward > Constants.tuckThrowDistance)
+    }
+
+    func pullBringsDockOut(from frame: CGRect,
+                           translation: CGSize) -> Bool {
+        let inward = frame.midX > screenBounds.width / 2
+            ? -translation.width : translation.width
+        return inward > 15
+    }
+
+    func noteDockInteraction() { onInteraction?() }
+    func showDockFromHidden() { onShowFromHidden?() }
+    func hideDockToSide() { onHideToSide?() }
+    func updateFrameAfterAnimation(finalOffset: CGSize) {
+        onSnap?(CGPoint(
+            x: hostingFrame.origin.x + finalOffset.width,
+            y: hostingFrame.origin.y + finalOffset.height))
+    }
+    var isTaskSwitcherOpen: Bool { LCSetGoNewUI.switcherOpen }
+    func goHome() { onHomeTap?() }
+    func closeAllApps() { onHomeLongPress?() }
+    @discardableResult
+    func openTaskSwitcher() -> Bool {
+        if let onHomeDoubleTap {
+            onHomeDoubleTap()
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - ZC MultitaskDockSwiftView (verbatim port)
+
+@available(iOS 16.0, *)
+struct LCSetGoDockSwiftView: View {
+    @ObservedObject var dockManager: LCSetGoDockModel
+    private var dragOffset: CGSize {
+        get { dockManager.dragOffset }
+        nonmutating set { dockManager.dragOffset = newValue }
+    }
+    private var settleWork: DispatchWorkItem? {
+        get { dockManager.settleWork }
+        nonmutating set { dockManager.settleWork = newValue }
+    }
+    private var pendingFrameOffset: CGSize? {
+        get { dockManager.pendingFrameOffset }
+        nonmutating set { dockManager.pendingFrameOffset = newValue }
+    }
+
+    private var dynamicPadding: CGFloat {
+        dockManager.panelPadding(for: dockManager.dockWidth)
+    }
+    private var panelCornerRadius: CGFloat {
+        dockManager.adaptiveIconSize / 2 + dynamicPadding
+    }
+    private var panelWidth: CGFloat {
+        dockManager.adaptiveIconSize + dynamicPadding * 2
+    }
+    private var panelAlignment: Alignment {
+        switch dockManager.dockAnchor {
+        case .top: return .top
+        case .middle: return .center
+        case .bottom: return .bottom
+        }
+    }
+    private var isOnRightEdge: Bool {
+        let frame = dockManager.hostingFrame
+        guard !frame.isEmpty,
+              dockManager.screenBounds.width > 0 else {
+            return true
+        }
+        return frame.midX > dockManager.screenBounds.width / 2
+    }
+    private var tuckedVisibleWidth: CGFloat {
+        let frame = dockManager.hostingFrame
+        let screen = dockManager.screenBounds
+        guard screen.width > 0 else { return 0 }
+        let visibleFrameWidth = isOnRightEdge
+            ? screen.maxX - frame.minX
+            : frame.maxX - screen.minX
+        let panelInset = (frame.width - panelWidth) / 2
+        return min(max(visibleFrameWidth - panelInset, 0),
+                   panelWidth)
+    }
+
+    private var panel: some View {
+        VStack(spacing: LCSetGoDockModel.Constants.dockContentSpacing) {
+            ForEach(dockManager.apps) { app in
+                LCSetGoDockAppIconView(app: app, dockManager: dockManager)
+                    .transition(.opacity)
+            }
+            LCSetGoDockAddAppButton(dockManager: dockManager)
+            LCSetGoDockHomeButton(dockManager: dockManager)
+        }
+        .padding(dynamicPadding)
+        .contentShape(.rect(cornerRadius: panelCornerRadius))
+    }
+
+    private var tuckedTab: some View {
+        Image(systemName: isOnRightEdge
+              ? "chevron.compact.left"
+              : "chevron.compact.right")
+            .font(.system(size: 16, weight: .bold))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: tuckedVisibleWidth)
+            .frame(width: panelWidth,
+                   height: LCSetGoDockModel.Constants.tuckedTabHeight,
+                   alignment: isOnRightEdge ? .leading : .trailing)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("显示快捷栏"))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                dockManager.showDockFromHidden()
+            }
+    }
+
+    var body: some View {
+        if dockManager.isDockHiddenForSwitcher {
+            Color.clear
+        } else {
+            dockBody
+        }
+    }
+
+    private var dockBody: some View {
+        GeometryReader { g in
+            Group {
+                if dockManager.isDockHidden {
+                    tuckedTab
+                } else {
+                    panel
+                }
+            }
+            .background {
+                Group {
+                    if #available(iOS 26.0, *) {
+                        RoundedRectangle(cornerRadius: panelCornerRadius)
+                            .fill(.clear)
+                            .glassEffect(.regular,
+                                         in: .rect(cornerRadius: panelCornerRadius))
+                    } else if #available(iOS 17.0, *) {
+                        RoundedRectangle(cornerRadius: panelCornerRadius)
+                            .fill(.ultraThinMaterial)
+                            .strokeBorder(.white.opacity(0.18),
+                                          lineWidth: 0.5)
+                            .shadow(color: .black.opacity(0.25),
+                                    radius: 18, y: 8)
+                    } else {
+                        RoundedRectangle(cornerRadius: panelCornerRadius)
+                            .fill(Color.white.opacity(0.18))
+                            .overlay(
+                                RoundedRectangle(
+                                    cornerRadius: panelCornerRadius)
+                                    .strokeBorder(
+                                        .white.opacity(0.18),
+                                        lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.25),
+                                    radius: 18, y: 8)
+                    }
+                }
+                .opacity(0.5)
+            }
+            .environment(\.colorScheme, .dark)
+            .environment(\.layoutDirection, .leftToRight)
+            .offset(dragOffset)
+            .frame(width: g.size.width, height: g.size.height,
+                   alignment: panelAlignment)
+        }
+        .overlay {
+            if dockManager.isDockHidden {
+                Color.clear
+                    .contentShape(.rect)
+                    .onTapGesture {
+                        dockManager.showDockFromHidden()
+                    }
+                    .accessibilityHidden(true)
+            }
+        }
+        .ignoresSafeArea()
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8,
+                        coordinateSpace: .global)
+            .onChanged { value in
+                if let work = self.settleWork {
+                    work.cancel()
+                    self.settleWork = nil
+                    if let pending = self.pendingFrameOffset {
+                        // Clear pending BEFORE the
+                        // final layout: layoutBar
+                        // refuses to move the frame
+                        // while a settle is pending
+                        // (mid-settle tick = fly to
+                        // top, see layoutBar).
+                        self.pendingFrameOffset = nil
+                        dockManager.updateFrameAfterAnimation(
+                            finalOffset: pending)
+                    }
+                }
+                self.dragOffset = value.translation
+            }
+            .onEnded { value in
+                dockManager.noteDockInteraction()
+                let frame = dockManager.hostingFrame
+                let settle = Animation.spring(
+                    response: LCSetGoDockModel.Constants.longAnimationDuration,
+                    dampingFraction: LCSetGoDockModel.Constants.standardSpringDamping)
+                let duration = LCSetGoDockModel.Constants.longAnimationDuration
+                if dockManager.isDockHidden {
+                    if dockManager.pullBringsDockOut(
+                        from: frame, translation: value.translation) {
+                        dockManager.showDockFromHidden()
+                        UIImpactFeedbackGenerator(style: .light)
+                            .impactOccurred()
+                    }
+                    withAnimation(settle) {
+                        self.dragOffset = .zero
+                    }
+                    let work = DispatchWorkItem {
+                        self.settleWork = nil
+                    }
+                    self.settleWork = work
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + duration, execute: work)
+                    return
+                }
+                if dockManager.dragTucksDock(
+                    from: frame, translation: value.translation,
+                    predicted: value.predictedEndTranslation) {
+                    dockManager.hideDockToSide()
+                    UIImpactFeedbackGenerator(style: .medium)
+                        .impactOccurred()
+                    withAnimation(settle) {
+                        self.dragOffset = .zero
+                    }
+                    let work = DispatchWorkItem {
+                        self.settleWork = nil
+                    }
+                    self.settleWork = work
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + duration, execute: work)
+                    return
+                }
+                // Long-press home/app already fired
+                // (closeAll/close): this drag-end is
+                // the same touch lifting, NOT a bar
+                // drag. Log proof: every home
+                // long-press closeAll was followed by
+                // "position anchor=bottom" -- the bar
+                // hid/shrank under the finger, local
+                // translation ran away past the bottom
+                // third, and .bottom stuck in session
+                // memory, so next open was right-bottom.
+                // Never snap from a long-press touch,
+                // an empty bar, or a hidden bar.
+                if !dockManager.holdingIDs.isEmpty
+                    || dockManager.apps.isEmpty
+                    || dockManager.isDockHidden {
+                    lcSetGoLog("newQuickBar snap skipped holding=\(dockManager.holdingIDs) apps=\(dockManager.apps.count) hidden=\(dockManager.isDockHidden) translation=\(value.translation)")
+                    withAnimation(settle) {
+                        self.dragOffset = .zero
+                    }
+                    return
+                }
+                // Anchor from where the finger actually
+                // left the bar, not the predicted flick
+                // end: prediction threw it to bottom and
+                // persisted that as the remembered spot.
+                if hypot(value.translation.width,
+                         value.translation.height) < 20 {
+                    withAnimation(settle) {
+                        self.dragOffset = .zero
+                    }
+                    return
+                }
+                let projected = frame.offsetBy(
+                    dx: value.translation.width,
+                    dy: value.translation.height)
+                let origin = dockManager.snapOrigin(
+                    forProjected: projected)
+                let newOffset = CGSize(
+                    width: origin.x - frame.origin.x,
+                    height: origin.y - frame.origin.y)
+                withAnimation(settle) {
+                    self.dragOffset = newOffset
+                }
+                UISelectionFeedbackGenerator().selectionChanged()
+                self.pendingFrameOffset = newOffset
+                let work = DispatchWorkItem {
+                    // One synchronous block, no render
+                    // in between: clear pending (else
+                    // layoutBar's mid-settle guard
+                    // blocks the final layout), zero
+                    // the offset, then final frame.
+                    self.pendingFrameOffset = nil
+                    self.settleWork = nil
+                    self.dragOffset = .zero
+                    dockManager.updateFrameAfterAnimation(
+                        finalOffset: newOffset)
+                }
+                self.settleWork = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + duration, execute: work)
+            }
+        )
+        .animation(.spring(
+            response: LCSetGoDockModel.Constants.standardAnimationDuration,
+            dampingFraction: LCSetGoDockModel.Constants.standardSpringDamping),
+            value: dockManager.isDockHidden)
+        .onAppear {
+            dockManager.noteDockInteraction()
+        }
+    }
+}
+
+// MARK: - ZC DockAddAppButton (verbatim port, +号占位)
+
+@available(iOS 16.0, *)
+struct LCSetGoDockAddAppButton: View {
+    @ObservedObject var dockManager: LCSetGoDockModel
+    private var pressID: String { "LCSetGoDockAddAppButton" }
+    private var isPressed: Bool {
+        get { dockManager.pressedIDs.contains(pressID) }
+        nonmutating set {
+            if newValue { dockManager.pressedIDs.insert(pressID) }
+            else { dockManager.pressedIDs.remove(pressID) }
+        }
+    }
+    private var isHoldingAfterLongPress: Bool {
+        get { dockManager.holdingIDs.contains(pressID) }
+        nonmutating set {
+            if newValue { dockManager.holdingIDs.insert(pressID) }
+            else { dockManager.holdingIDs.remove(pressID) }
+        }
+    }
+
+    var body: some View {
+        let iconSize = dockManager.adaptiveIconSize
+        Image(systemName: "plus")
+            .font(.system(size: iconSize * 0.4, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: iconSize, height: iconSize)
+            .background(Circle().fill(
+                Color.white.opacity(isPressed ? 0.24 : 0.14)))
+            .scaleEffect(isPressed ? 0.92 : 1.0)
+            .animation(.easeInOut(duration: 0.1), value: isPressed)
+            .contentShape(.circle)
+            .lcSetGoOnPressGesture(
+                onPress: { isPressed = true },
+                onCancel: {
+                    isPressed = false
+                    isHoldingAfterLongPress = false
+                },
+                onRelease: { _ in release() })
+            .simultaneousGesture(longPress)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("添加应用")
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private var longPress: some Gesture {
+        LongPressGesture(minimumDuration: 0.5, maximumDistance: 5)
+            .onEnded { _ in
+                isPressed = false
+                isHoldingAfterLongPress = true
+                dockManager.noteDockInteraction()
+                UIImpactFeedbackGenerator(style: .medium)
+                    .impactOccurred()
+                dockManager.onPlusLongPress?()
+            }
+    }
+
+    private func release() {
+        isPressed = false
+        dockManager.noteDockInteraction()
+        if isHoldingAfterLongPress {
+            isHoldingAfterLongPress = false
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        dockManager.onPlusTap?()
+    }
+}
+
+// MARK: - ZC DockHomeButton (verbatim port)
+
+@available(iOS 16.0, *)
+struct LCSetGoDockHomeButton: View {
+    @ObservedObject var dockManager: LCSetGoDockModel
+    private var pressID: String { "LCSetGoDockHomeButton" }
+    private var isPressed: Bool {
+        get { dockManager.pressedIDs.contains(pressID) }
+        nonmutating set {
+            if newValue { dockManager.pressedIDs.insert(pressID) }
+            else { dockManager.pressedIDs.remove(pressID) }
+        }
+    }
+    private var isHoldingAfterLongPress: Bool {
+        get { dockManager.holdingIDs.contains(pressID) }
+        nonmutating set {
+            if newValue { dockManager.holdingIDs.insert(pressID) }
+            else { dockManager.holdingIDs.remove(pressID) }
+        }
+    }
+    private var pendingTapWorkItem: DispatchWorkItem? {
+        get { dockManager.pendingHomeTap }
+        nonmutating set { dockManager.pendingHomeTap = newValue }
+    }
+    private let doubleTapWindow: TimeInterval = 0.3
+
+    private var iconSize: CGFloat {
+        dockManager.adaptiveIconSize
+    }
+
+    private var icon: some View {
+        Image(systemName: "house.fill")
+            .font(.system(size: iconSize * 0.38, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: iconSize, height: iconSize)
+            .background(Circle().fill(
+                Color.white.opacity(isPressed ? 0.24 : 0.14)))
+            .scaleEffect(isPressed ? 0.92 : 1.0)
+            .animation(.easeInOut(duration: 0.1), value: isPressed)
+            .contentShape(.circle)
+    }
+
+    var body: some View {
+        icon
+            .lcSetGoOnPressGesture(
+                onPress: { isPressed = true },
+                onCancel: {
+                    isPressed = false
+                    isHoldingAfterLongPress = false
+                },
+                onRelease: { _ in release() })
+            .simultaneousGesture(longPress)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("主页")
+            .accessibilityAddTraits(.isButton)
+            .onDisappear {
+                pendingTapWorkItem?.cancel()
+                pendingTapWorkItem = nil
+            }
+    }
+
+    private var longPress: some Gesture {
+        LongPressGesture(minimumDuration: 0.5, maximumDistance: 5)
+            .onEnded { _ in
+                isPressed = false
+                isHoldingAfterLongPress = true
+                pendingTapWorkItem?.cancel()
+                pendingTapWorkItem = nil
+                dockManager.noteDockInteraction()
+                UIImpactFeedbackGenerator(style: .medium)
+                    .impactOccurred()
+                dockManager.closeAllApps()
+            }
+    }
+
+    private func release() {
+        isPressed = false
+        dockManager.noteDockInteraction()
+        if isHoldingAfterLongPress {
+            isHoldingAfterLongPress = false
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if dockManager.isTaskSwitcherOpen {
+            pendingTapWorkItem?.cancel()
+            pendingTapWorkItem = nil
+            dockManager.goHome()
+        } else if pendingTapWorkItem != nil {
+            pendingTapWorkItem?.cancel()
+            pendingTapWorkItem = nil
+            if !dockManager.openTaskSwitcher() {
+                dockManager.goHome()
+            }
+        } else {
+            let workItem = DispatchWorkItem { [self] in
+                pendingTapWorkItem = nil
+                dockManager.goHome()
+            }
+            pendingTapWorkItem = workItem
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + doubleTapWindow,
+                execute: workItem)
+        }
+    }
+}
+
+// MARK: - ZC AppIconView (verbatim port)
+
+@available(iOS 16.0, *)
+struct LCSetGoDockAppIconView: View {
+    let app: LCSetGoDockModel.Item
+    @ObservedObject var dockManager: LCSetGoDockModel
+    private var isPressed: Bool {
+        get { dockManager.pressedIDs.contains(app.id) }
+        nonmutating set {
+            if newValue { dockManager.pressedIDs.insert(app.id) }
+            else { dockManager.pressedIDs.remove(app.id) }
+        }
+    }
+    private var isHoldingAfterLongPress: Bool {
+        get { dockManager.holdingIDs.contains(app.id) }
+        nonmutating set {
+            if newValue { dockManager.holdingIDs.insert(app.id) }
+            else { dockManager.holdingIDs.remove(app.id) }
+        }
+    }
+
+    private var iconSize: CGFloat {
+        dockManager.adaptiveIconSize
+    }
+
+    var body: some View {
+        Group {
+            if let icon = app.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: iconSize * 1.24,
+                           height: iconSize * 1.24)
+            } else {
+                Color.white.opacity(0.12)
+                    .overlay {
+                        Text(String(app.name.prefix(1)))
+                            .font(.system(size: iconSize * 0.4,
+                                          weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+            }
+        }
+        .frame(width: iconSize, height: iconSize)
+        .clipShape(.circle)
+        .opacity(app.isHidden ? 0.5 : 1)
+        .overlay(alignment: .bottom) {
+            Circle()
+                .fill(.white.opacity(0.9))
+                .frame(width: 4, height: 4)
+                .offset(y: 7)
+                .opacity(app.isHidden ? 0 : 1)
+                .accessibilityHidden(true)
+        }
+        .animation(.easeInOut(duration: 0.2), value: app.isHidden)
+        .brightness(isPressed ? -0.08 : 0)
+        .shadow(color: .black.opacity(0.25), radius: 6, y: 3)
+        .scaleEffect(isPressed ? 0.92 : 1.0)
+        .animation(.easeInOut(duration: 0.1), value: isPressed)
+        .lcSetGoOnPressGesture(
+            onPress: { isPressed = true },
+            onCancel: {
+                isPressed = false
+                isHoldingAfterLongPress = false
+            },
+            onRelease: { _ in release() })
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.5,
+                             maximumDistance: 5)
+                .onEnded { _ in closeFromLongPress() })
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(app.name)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func release() {
+        isPressed = false
+        dockManager.noteDockInteraction()
+        if isHoldingAfterLongPress {
+            isHoldingAfterLongPress = false
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        dockManager.onBringToFront?(app.id)
+    }
+
+    private func closeFromLongPress() {
+        isPressed = false
+        isHoldingAfterLongPress = true
+        dockManager.noteDockInteraction()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        dockManager.onCloseApp?(app.id)
+    }
+}
+
+// MARK: - ZC onPressGesture (verbatim port)
+
+@available(iOS 16.0, *)
+extension View {
+    func lcSetGoOnPressGesture(
+        onPress: @escaping () -> Void,
+        onCancel: @escaping () -> Void,
+        onRelease: @escaping (_ location: CGPoint) -> Void
+    ) -> some View {
+        self.simultaneousGesture(
+            DragGesture(minimumDistance: 0,
+                        coordinateSpace: .global)
+                .onChanged { value in
+                    if value.translation == CGSize.zero {
+                        onPress()
+                    } else if hypot(value.translation.width,
+                                    value.translation.height)
+                        > LCSetGoDockModel.Constants.tapSlop {
+                        onCancel()
+                    }
+                }
+                .onEnded { value in
+                    if hypot(value.translation.width,
+                             value.translation.height)
+                        > LCSetGoDockModel.Constants.tapSlop {
+                        onCancel()
+                    } else {
+                        onRelease(value.startLocation)
+                    }
+                }
+        )
+    }
+}
+
+// MARK: - 快捷栏承载 VC (宿主耦合层)
+
+final class LCSetGoQuickBarVC: UIViewController {
+    private let model = LCSetGoDockModel()
+    private var hosting: UIHostingController<AnyView>?
+    private var autoHideWork: DispatchWorkItem?
+    private var signature = ""
+    private var loggedFirstLayout = false
+    private var lastLoggedFrame = CGRect.zero
+
+    override func loadView() {
+        let v = UIView()
+        v.backgroundColor = .clear
+        view = v
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        model.onBringToFront = { [weak self] uuid in
+            LCSetGoQuickDock.bringToFront(uuid: uuid)
+            self?.signature = ""
+            self?.refresh(showExpanded: false)
+            self?.noteInteraction()
+        }
+        model.onCloseApp = { uuid in
+            lcSetGoLog("newQuickBar long-press close uuid=\(uuid)")
+            LCSetGoQuickDock.close(uuid: uuid)
+        }
+        model.onPlusTap = {
+            lcSetGoLog("newQuickBar plus tap placeholder (后期加选app/分屏)")
+        }
+        model.onPlusLongPress = {
+            lcSetGoLog("newQuickBar plus long-press placeholder (后期分屏)")
+        }
+        model.onHomeTap = { [weak self] in
+            lcSetGoLog("newQuickBar home single-tap goHome")
+            LCSetGoTrafficLights.goHome()
+            self?.noteInteraction()
+        }
+        model.onHomeDoubleTap = {
+            lcSetGoLog("newQuickBar home double-tap")
+            if !LCSetGoNewUI.presentSwitcher(source: "quickBarHome") {
+                LCSetGoTrafficLights.goHome()
+            }
+        }
+        model.onHomeLongPress = {
+            lcSetGoLog("newQuickBar home long-press closeAll")
+            LCSetGoTrafficLights.closeAllApps()
+        }
+        model.onShowFromHidden = { [weak self] in
+            self?.setDockHidden(false)
+            lcSetGoLog("newQuickBar handle tap/pull expand")
+        }
+        model.onHideToSide = { [weak self] in
+            self?.setDockHidden(true)
+            lcSetGoLog("newQuickBar drag tuck collapse")
+        }
+        model.onSnap = { [weak self] _ in
+            self?.layoutBar(animated: false)
+            self?.noteInteraction()
+        }
+        model.onInteraction = { [weak self] in
+            self?.noteInteraction()
+        }
+        let host = UIHostingController(rootView: AnyView(
+            LCSetGoDockSwiftView(dockManager: model)))
+        host.view.backgroundColor = .clear
+        addChild(host)
+        view.addSubview(host.view)
+        host.didMove(toParent: self)
+        hosting = host
+        refresh(showExpanded: true)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutBar(animated: false)
+    }
+
+    func setHiddenForSwitcher(_ hidden: Bool) {
+        model.isDockHiddenForSwitcher = hidden
+        hosting?.view.isHidden = hidden
+    }
+
+    private func syncModel() {
+        model.screenBounds = view.bounds
+        model.safeAreaInsets = view.safeAreaInsets
+        // Frontmost visible guest in hosting order;
+        // every other running app is background
+        // (ZC hiddenAppUUIDs: icon dims, dot drops),
+        // including a visible-but-covered window
+        // after reopening another app from desktop.
+        let hosting = LCSetGoQuickDock.hostingView()
+        var frontView: UIView?
+        if let hosting {
+            for sub in hosting.subviews
+            where !sub.isHidden && sub.alpha > 0.1 {
+                if LCSetGoQuickDock.entries.contains(
+                    where: { $0.view === sub }) {
+                    frontView = sub
+                }
+            }
+        }
+        let items = LCSetGoQuickDock.entries.map { entry in
+            LCSetGoDockModel.Item(
+                id: entry.uuid, name: entry.name,
+                icon: LCSetGoQuickDock.icon(
+                    name: entry.name, uuid: entry.uuid),
+                isHidden: entry.view?.isHidden == true
+                    || (entry.view?.alpha ?? 0) < 0.1
+                    || (frontView != nil
+                        && entry.view !== frontView))
+        }
+        let sig = items.map {
+            "\($0.id):\($0.isHidden ? 0 : 1)"
+        }.joined(separator: ",")
+        if sig != signature {
+            signature = sig
+            model.apps = items
+            lcSetGoLog("newQuickBar rebuild entries=\(items.count)")
+        }
+    }
+
+    private func layoutBar(animated: Bool) {
+        // First mount: root view may not be sized yet;
+        // laying out then pinned the bar bottom-right.
+        // viewDidLayoutSubviews re-runs once sized.
+        guard let hosting, view.bounds.width > 0,
+              view.bounds.height > 200 else { return }
+        syncModel()
+        if model.apps.isEmpty {
+            // No stale drag offset may carry into
+            // the next open.
+            model.dragOffset = .zero
+            model.settleWork?.cancel()
+            model.settleWork = nil
+            model.pendingFrameOffset = nil
+        }
+        // Snap settle in flight (1.28.13, Jonny:
+        // bottom->middle sometimes flies to the
+        // top, then lands middle): dockAnchor is
+        // already the NEW anchor while dragOffset
+        // is still animating from the finger
+        // translation to the snap offset against
+        // the OLD hosting frame. The 0.7s tick /
+        // viewDidLayoutSubviews landing inside
+        // the 0.4s settle moved the hosting frame
+        // to the new anchor early, so frame +
+        // still-negative dragOffset put the bar
+        // at the top until settle zeroed the
+        // offset. Never move the frame mid-settle;
+        // the settle work item clears pending,
+        // zeroes the offset and layouts final in
+        // one synchronous block.
+        if model.pendingFrameOffset != nil
+            || model.settleWork != nil {
+            return
+        }
+        let width = model.dockWidth
+        let height = model.targetDockHeight()
+        let x = model.calculateTargetX(
+            isDockHidden: model.isDockHidden,
+            isOnRightSide: model.isOnRightSide)
+        let y = model.targetY(for: model.dockAnchor,
+                              dockHeight: height)
+        let frame = CGRect(x: x, y: y,
+                           width: width, height: height)
+        model.hostingFrame = frame
+        if !loggedFirstLayout || frame != lastLoggedFrame {
+            let first = !loggedFirstLayout
+            loggedFirstLayout = true
+            lastLoggedFrame = frame
+            lcSetGoLog("newQuickBar \(first ? "firstLayout" : "layout") anchor=\(model.dockAnchor) right=\(model.isOnRightSide) frame=\(frame) bounds=\(view.bounds) safe=\(view.safeAreaInsets) apps=\(model.apps.count) hidden=\(model.isDockHidden)")
+        }
+        if animated {
+            UIView.animate(
+                withDuration: LCSetGoDockModel.Constants.standardAnimationDuration,
+                delay: 0,
+                usingSpringWithDamping: 0.7,
+                initialSpringVelocity: 0.5,
+                options: [.beginFromCurrentState,
+                          .allowUserInteraction]) {
+                hosting.view.frame = frame
+            }
+        } else {
+            hosting.view.frame = frame
+        }
+    }
+
+    private func setDockHidden(_ hidden: Bool) {
+        model.isDockHidden = hidden
+        layoutBar(animated: true)
+        if !hidden { noteInteraction() }
+    }
+
+    func refresh(showExpanded: Bool) {
+        syncModel()
+        if showExpanded, !LCSetGoQuickDock.entries.isEmpty {
+            model.isDockHidden = false
+            view.window?.isHidden = false
+            // Jonny: appear in place, no fly-over
+            // animation from the initial frame.
+            layoutBar(animated: false)
+            noteInteraction()
+        } else {
+            layoutBar(animated: false)
+        }
+    }
+
+    func tickRefresh() {
+        syncModel()
+        if LCSetGoQuickDock.entries.isEmpty {
+            view.window?.isHidden = true
+        } else {
+            layoutBar(animated: false)
+        }
+    }
+
+    /// ZC noteDockInteraction: 5s 无操作收起小把手。
+    private func noteInteraction() {
+        autoHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !model.isDockHidden,
+                  !model.apps.isEmpty,
+                  !LCSetGoNewUI.switcherOpen else { return }
+            setDockHidden(true)
+            lcSetGoLog("newQuickBar auto-collapse 5s")
+        }
+        autoHideWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 5, execute: work)
+    }
+}
+
+// MARK: - ZC ZCSwitcherGeometry (整表移植)
+
+enum LCSetGoSwitcherMetrics {
+    static let cardWidthShare: CGFloat = 0.78
+    static let landscapeCardWidthShare: CGFloat = 0.78
+    static let cardHeightShare: CGFloat = 0.72
+    static let cardAreaBottomRoom: CGFloat = 50
+    static let strideShare: CGFloat = 0.80
+    static let centerOffsetShare: CGFloat = 0
+    static let centerYShare: CGFloat = 0.53
+    static let centerYBottomFactor: CGFloat = 1.018
+    static let titleBarHeight: CGFloat = 38
+    static let titleLift: CGFloat = 8
+    static let previewCornerShare: CGFloat = 0.108 // native ~36pt on 335 card; 0.135=45 too round (Jonny)
+    static let stackFold: CGFloat = 2.25
+    static let scalePerPage: CGFloat = 0.018
+    static let titleIconSize: CGFloat = 29
+    static let titleIconCornerRadius: CGFloat = 7
+    static let flickVelocity: CGFloat = 0.45
+    // 1.28.43 (Jonny approved study route):
+    // horizontal driving is the native scroll
+    // pan again (bounces + .fast deceleration +
+    // willEndDragging target snap, ZC route).
+    // Deleted: cardPan horizontal drive, drag
+    // gain/resistance, tanh rubber-band, edge
+    // blend zone, snap spring. Inside bounds
+    // strictly 1:1, overscroll is the system
+    // rubber-band, release velocity hands off
+    // to system deceleration/snap. The custom
+    // stack triple-attenuated gain at both
+    // ends (slope collapsed to ~0.02 = 顿).
+    static let flickPageNudge: CGFloat = 0.05
+    static let closeProjectionShare: CGFloat = 0.12
+    static let closeVelocityMin: CGFloat = -2200
+    static let closeVelocityMax: CGFloat = 1400
+    static let closeThresholdShare: CGFloat = 0.23
+    static let closeMinRise: CGFloat = 8
+    static let closeDirectionRatio: CGFloat = 1.12
+    static let dragDirectionRatio: CGFloat = 1.2
+    static let pullDownResistance: CGFloat = 0.25
+}
+
+struct LCSetGoSwitcherLayout {
+    let screenSize: CGSize
+    let areaTop: CGFloat
+    let areaBottom: CGFloat
+    let cardSize: CGSize
+    let stride: CGFloat
+    let center: CGPoint
+    let cornerRadius: CGFloat
+    let cardCount: Int
+
+    init(screenSize: CGSize, safeTop: CGFloat,
+         safeBottom: CGFloat, cardCount: Int) {
+        self.screenSize = screenSize
+        self.cardCount = cardCount
+        areaTop = safeTop
+        areaBottom = screenSize.height - safeBottom - 24
+        let areaHeight = max(areaBottom - areaTop, 1)
+        let cardHeight = min(
+            LCSetGoSwitcherMetrics.cardHeightShare * screenSize.height,
+            areaHeight - LCSetGoSwitcherMetrics.cardAreaBottomRoom)
+        let isLandscape = screenSize.width > screenSize.height
+        let cardWidth = isLandscape
+            ? LCSetGoSwitcherMetrics.landscapeCardWidthShare * cardHeight
+            : LCSetGoSwitcherMetrics.cardWidthShare * screenSize.width
+        cardSize = CGSize(width: cardWidth,
+                          height: max(cardHeight, 1))
+        cornerRadius = cardWidth
+            * LCSetGoSwitcherMetrics.previewCornerShare
+        stride = LCSetGoSwitcherMetrics.strideShare * cardWidth
+        let centerX = screenSize.width / 2
+            + (cardCount > 1
+               ? LCSetGoSwitcherMetrics.centerOffsetShare * cardWidth
+               : 0)
+        let centerY = min(
+            areaTop + LCSetGoSwitcherMetrics.centerYShare * areaHeight,
+            areaBottom - LCSetGoSwitcherMetrics.centerYBottomFactor
+                * (cardHeight / 2 + 17))
+        center = CGPoint(x: centerX, y: centerY)
+    }
+
+    var contentWidth: CGFloat {
+        screenSize.width + stride * CGFloat(max(cardCount - 1, 0))
+    }
+    func pageFloat(forOffset offset: CGFloat) -> CGFloat {
+        stride > 0 ? offset / stride : 0
+    }
+    func offset(forPage page: Int) -> CGFloat {
+        stride * CGFloat(page)
+    }
+    func cardFrame(index: Int, pageFloat: CGFloat,
+                   aspect: CGFloat)
+        -> (rect: CGRect, scale: CGFloat, zIndex: Int) {
+        let rel = CGFloat(index) - pageFloat
+        let deckX: CGFloat
+        if rel < 0 {
+            deckX = stride * rel
+                / (1 - LCSetGoSwitcherMetrics.stackFold * rel)
+        } else {
+            deckX = stride * rel
+        }
+        let scale = 1 + LCSetGoSwitcherMetrics.scalePerPage
+            * min(max(rel, -3), 1)
+        let safeAspect = aspect > 0 ? aspect : 1
+        let fitWidth = min(cardSize.width,
+                           cardSize.height * safeAspect)
+        let fitHeight = min(cardSize.height,
+                            cardSize.width / safeAspect)
+        let rect = CGRect(x: center.x + deckX - fitWidth / 2,
+                          y: center.y - fitHeight / 2,
+                          width: fitWidth, height: fitHeight)
+        return (rect, scale, index + 2)
+    }
+    func titleFrame(cardRect: CGRect, scale: CGFloat,
+                    rel: CGFloat, nameWidth: CGFloat,
+                    dragOffsetY: CGFloat = 0)
+        -> (iconFrame: CGRect, nameFrame: CGRect, alpha: CGFloat) {
+        let iconSize = LCSetGoSwitcherMetrics.titleIconSize
+        let gap: CGFloat = 7
+        let shownNameWidth = min(
+            nameWidth,
+            cardRect.width - iconSize - gap - 8)
+        // Native/ZC: icon+name at the card's left,
+        // above it; stacked neighbours drift with
+        // their card and fade out.
+        let stackDrift = rel < 0
+            ? rel * 0.20 * cardRect.width : 0
+        var iconX = cardRect.minX + 4 + stackDrift
+        if rel < 0.5 { iconX = max(iconX, 6) }
+        let nameX = iconX + iconSize + gap
+        // Native: C centered + D right both show
+        // icon+name; stacked-left (rel<0) titles
+        // must NOT show (old symmetric alpha lit
+        // rel -1/0/+1 all full = titles piled at
+        // the top, 1.28.16).
+        let alpha: CGFloat = rel < 0
+            ? min(max(1 + rel * 2.5, 0), 1)
+            : min(max((1.6 - rel) / 0.6, 0), 1)
+        let barTop = cardRect.minY + dragOffsetY
+            - LCSetGoSwitcherMetrics.titleBarHeight
+            - LCSetGoSwitcherMetrics.titleLift
+        let iconFrame = CGRect(
+            x: iconX,
+            y: barTop + (LCSetGoSwitcherMetrics.titleBarHeight
+                         - iconSize) / 2,
+            width: iconSize, height: iconSize)
+        let nameFrame = CGRect(
+            x: nameX,
+            y: barTop + (LCSetGoSwitcherMetrics.titleBarHeight
+                         - 24) / 2,
+            width: shownNameWidth, height: 24)
+        return (iconFrame, nameFrame, alpha)
+    }
+    func snapPage(pageFloat: CGFloat, velocity: CGFloat,
+                  startPage: Int) -> Int {
+        var target = Int(pageFloat.rounded())
+        if abs(velocity) > LCSetGoSwitcherMetrics.flickVelocity {
+            if velocity > 0 {
+                target = Int(floor(
+                    pageFloat
+                    + LCSetGoSwitcherMetrics.flickPageNudge)) + 1
+            } else {
+                target = Int(ceil(
+                    pageFloat
+                    - LCSetGoSwitcherMetrics.flickPageNudge)) - 1
+            }
+        }
+        target = min(max(target, startPage - 1), startPage + 1)
+        return min(max(target, 0), max(cardCount - 1, 0))
+    }
+}
+
+func lcSetGoSwitcherResistedTravel(
+    _ travel: CGFloat, previewHeight: CGFloat) -> CGFloat {
+    guard travel > 0 else { return travel }
+    return LCSetGoSwitcherMetrics.pullDownResistance * travel
+        / (1 + travel / max(previewHeight, 1))
+}
+
+func lcSetGoSwitcherShouldClose(
+    travel: CGPoint, startOffset: CGFloat,
+    velocityY: CGFloat, previewHeight: CGFloat) -> Bool {
+    guard travel.y < -LCSetGoSwitcherMetrics.closeMinRise,
+          abs(travel.y)
+            > LCSetGoSwitcherMetrics.closeDirectionRatio
+            * abs(travel.x) else { return false }
+    let clampedVelocity = min(max(
+        velocityY, LCSetGoSwitcherMetrics.closeVelocityMin),
+        LCSetGoSwitcherMetrics.closeVelocityMax)
+    let projected = travel.y + startOffset
+        + LCSetGoSwitcherMetrics.closeProjectionShare
+        * clampedVelocity
+    return projected
+        < -LCSetGoSwitcherMetrics.closeThresholdShare
+        * previewHeight
+}
+
+func lcSetGoSwitcherIsCardDrag(velocity: CGPoint) -> Bool {
+    abs(velocity.y)
+        > LCSetGoSwitcherMetrics.dragDirectionRatio
+        * abs(velocity.x)
+}
+
+
+/// 1.28.29 switcherBorrowed equivalent (ZC has
+/// the flag, LC Decorated does not): while deck
+/// open, swallow host frame rewrites
+/// updateMaximizedFrameWithSettings: /
+/// updateWindowedFrameWithSettings: (Decorated
+/// .m: scene-settings diff -> view.frame =
+/// maxFrame / animated windowed frame). On a
+/// transform-scaled borrowed view, setting frame
+/// jumps center/bounds fullscreen for a frame =
+/// background-return flash. Restore path puts
+/// geometry back; host re-runs these on next
+/// settings diff after close.
+enum LCSetGoSwitcherBorrowGuard {
+    private static var installed = false
+    private static var originals: [String: IMP] = [:]
+    private static var suppressed = 0
+    static func install() {
+        guard !installed,
+              let cls = NSClassFromString(
+                "DecoratedAppSceneViewController")
+        else { return }
+        for name in ["updateMaximizedFrameWithSettings:",
+                     "updateWindowedFrameWithSettings:"] {
+            let sel = Selector((name))
+            guard let method = class_getInstanceMethod(
+                cls, sel) else { continue }
+            originals[name] = method_getImplementation(method)
+            let block: @convention(block) (
+                AnyObject, AnyObject?) -> Void = {
+                obj, settings in
+                if LCSetGoNewUI.switcherOpen {
+                    LCSetGoSwitcherBorrowGuard.suppressed += 1
+                    if LCSetGoSwitcherBorrowGuard.suppressed <= 3 {
+                        lcSetGoLog("appSwitcher borrow guard suppressed \(name) #\(LCSetGoSwitcherBorrowGuard.suppressed)")
+                    }
+                    return
+                }
+                guard let imp = LCSetGoSwitcherBorrowGuard
+                    .originals[name] else { return }
+                typealias Fn = @convention(c) (
+                    AnyObject, Selector, AnyObject?) -> Void
+                unsafeBitCast(imp, to: Fn.self)(
+                    obj, sel, settings)
+            }
+            method_setImplementation(
+                method, imp_implementationWithBlock(block))
+        }
+        installed = true
+        lcSetGoLog("appSwitcher borrow guard installed")
+    }
+}
+
+// MARK: - App切换器/后台卡片 (ZC 呈现, 静态截图卡)
+
+/// App切换器/后台卡片 (1.28.7): ZC borrow-in-place.
+/// Cards ARE the guest windows: they never leave
+/// windowHostingView, only center/transform scale
+/// them into cards (bounds untouched, so the guest
+/// scene never relayouts). Backdrop blur sits at
+/// the bottom of hostingView (ZC), titles/gestures
+/// live in the transparent overlay window above.
+/// 1.28.5 static snapshots were black because
+/// drawHierarchy cannot capture the remote
+/// layer-host guest content.
+/// 1.28.22: direction gate for the deck scroll
+/// pan WITHOUT touching its delegate. 1.28.21 set
+/// scroll.panGestureRecognizer.delegate = VC and
+/// crashed on device: "UIScrollView's built-in pan
+/// gesture recognizer must have its scroll view as
+/// its delegate." The scroll view IS the delegate;
+/// overriding the delegate callback in a subclass
+/// keeps that true while gating vertical swipes
+/// to cardPan. Translation, not velocity (fast
+/// flick velocity sample can read near zero).
+final class LCSetGoSwitcherScrollView: UIScrollView {
+    // 1.28.23: NO direction gate here. Returning
+    // false from gestureRecognizerShouldBegin
+    // FAILS the recognizer for the whole touch.
+    // At begin time translation is only the first
+    // movement sample; an immediate swipe whose
+    // first sample lands diagonal (y between x
+    // and 1.2x) was rejected by BOTH gates
+    // (scroll: x>=y, cardPan: y>1.2x) and nothing
+    // moved until the finger paused and a new
+    // touch/sample settled (Jonny: 立马滑动不
+    // 跟手, 必须停留). Both pans now begin
+    // together; axis is locked in the handlers
+    // once travel is unambiguous.
+}
+
+final class LCSetGoSwitcherVC: UIViewController,
+    UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var onDismiss: ((Bool) -> Void)?
+    private var entries: [LCSetGoQuickDock.Entry]
+    private let scroll = LCSetGoSwitcherScrollView()
+    private var titleIcons: [UIImageView] = []
+    private var titleLabels: [UILabel] = []
+    private var titleNameWidths: [CGFloat] = []
+    private var dragOffsets: [CGFloat] = []
+    private var cardRects: [CGRect] = []
+    private var cardZ: [Int] = []
+    private var startPage = 0
+    private var didInitialOffset = false
+    private var layout: LCSetGoSwitcherLayout?
+    private var backdrop: [UIView] = []
+    private var assertTimer: Timer?
+    private var panIndex: Int?
+    private var panAxisVertical: Bool?
+    private var panStartOffset: CGFloat = 0
+    // 1.28.24: opaque matte backdrop, always on.
+    // No blur view / no effect toggle: turning the
+    // blur off during scroll (1.28.23) left only a
+    // 0.18 dim over the desktop = 透底, and the
+    // swipe-up close fade flashed white/desktop.
+    private var backdropView: UIView?
+    // Cached geometry for the scroll fast path:
+    // recomputed only on full layout, never per
+    // scroll tick.
+    private var cachedHostingDelta = CGPoint.zero
+    private var cachedAspects: [CGFloat] = []
+    // 1.28.28: direct-transform scroll state.
+    // Base center/ref width captured at full
+    // layout; scrollTick computes the whole
+    // transform (scale+translation) in one
+    // write, no accumulation, no rest snap.
+    private var baseCenters: [CGPoint] = []
+    private var refWidths: [CGFloat] = []
+    private var lastLayoutSize = CGSize.zero
+    private var lastTitleAlpha: [CGFloat] = []
+    // 1.28.34: last scale actually written to
+    // each live card during scroll (quantized).
+    private var lastScrollScale: [CGFloat] = []
+    private var snapAnimating = false
+    // 1.28.38: settle scale animation in
+    // flight; assertTimer/capturePosters
+    // must not fight it, and layoutCards
+    // during settle must not write the
+    // exact transform before the captured
+    // visual transform (double-write pop).
+    private var settleAnimating = false
+    private var settleGeneration = 0
+    private var suppressTransformWrite = false
+    // 1.28.35: vertical card-drag updates
+    // coalesced to vsync (120Hz link).
+    private var panLink: CADisplayLink?
+    private var pendingTick = false
+    // 1.28.35 static posters (FloatingMenu
+    // LCOrbitTaskCard.staticPoster +
+    // _SuppressRemoteLayers + activePreviewOnly
+    // mechanism, strings-verified): live
+    // CALayerHost cards compositing masked at
+    // fullscreen bounds every frame is the
+    // remaining hitch; reference switchers move
+    // a static poster and suppress remote layers
+    // while scrolling. Capture ONCE per deck
+    // open (not per scroll: 1.28.25 crashed on
+    // repeated snapshotView rounds), reuse for
+    // every swipe, live cards back at rest.
+    private var posters: [UIView?] = []
+    private var posterBase: [CGRect] = []
+    // 1.28.37: poster scale frozen at activation
+    // to match the live card's frozen scale.
+    private var posterFrozenScale: [CGFloat] = []
+    private var postersActive = false
+    // 1.28.34 title base frames (full layout);
+    // scroll moves titles by transform only.
+    private var titleBaseIcon: [CGRect] = []
+    private var titleBaseName: [CGRect] = []
+    private var stillViews: [UIView?] = []
+    private var scrollStillsActive = false
+    private var savedOffset: CGFloat?
+    private var cardPan: UIPanGestureRecognizer?
+    private var closingUUIDs: Set<String> = []
+    private var restored = false
+
+    private final class Borrowed {
+        weak var view: UIView?
+        var center = CGPoint.zero
+        var boundsSize = CGSize.zero
+        // 1.28.29: boundsSize is the NORMALIZED
+        // (maximized) size used for card scale;
+        // restoreBoundsSize is what the window
+        // actually had at borrow (windowed guests
+        // are 320pt wide: scale=335/320>1 made
+        // card content look 100%+ / cropped,
+        // Jonny 1.28.28 video).
+        var restoreBoundsSize = CGSize.zero
+        var boundsOrigin = CGPoint.zero
+        var anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        // 1.28.27: scene-holder chain frames at
+        // borrow time. Host rewrites borrowed
+        // bounds to the card frame; the stack
+        // then shrinks the scene holder, and
+        // nothing restored it -> content tiny
+        // at top, huge black bottom (Jonny
+        // 1.28.26 screenshot).
+        var sceneFrames: [(UIView, CGRect)] = []
+        var restoreSceneFrames: [(UIView, CGRect)] = []
+        var transform = CGAffineTransform.identity
+        var alpha: CGFloat = 1
+        var hidden = false
+        var interaction = true
+        var cornerRadius: CGFloat = 0
+        var masksToBounds = false
+        var zPosition: CGFloat = 0
+        var subHidden: [(UIView, Bool)] = []
+        var subAlpha: [(UIView, CGFloat)] = []
+        var borderWidth: CGFloat = 0
+        var savedLayerHitTesting =
+            NSMapTable<CALayer, NSNumber>(
+                keyOptions: .weakMemory,
+                valueOptions: .strongMemory)
+    }
+    private var borrowed: [Borrowed] = []
+
+    init(entries: [LCSetGoQuickDock.Entry]) {
+        self.entries = entries
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func loadView() {
+        let v = UIView()
+        v.backgroundColor = .clear
+        view = v
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        installBackdrop()
+        scroll.delegate = self
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.decelerationRate = .fast
+        scroll.bounces = true
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.backgroundColor = .clear
+        // 1.28.21 follow-finger: no touch delay
+        // anywhere in the chain. delaysContentTouches
+        // (default true) held touches ~150ms before
+        // content saw them; combined with the old
+        // require(toFail:) below, a press-and-swipe
+        // immediately did nothing until the finger
+        // paused (Jonny). canCancel stays true so a
+        // scroll can still cancel a tap in progress.
+        scroll.delaysContentTouches = false
+        scroll.canCancelContentTouches = true
+        scroll.panGestureRecognizer.delaysTouchesBegan = false
+        scroll.panGestureRecognizer.delaysTouchesEnded = false
+        // 1.28.43: native pan drives horizontal
+        // (ZC route, study-approved). 1.28.32
+        // disabled it over the start dead zone
+        // and hand-drove offset from cardPan;
+        // three stacked attenuations (drag
+        // resistance + tanh asymptote + edge
+        // blend) collapsed gain at both ends
+        // and no parameter round fixed the
+        // hitch. System tracking is 1:1 inside
+        // bounds, rubber-band overscroll and
+        // velocity-continuous snap are free.
+        // Dead zone needs device re-check; ZC
+        // same geometry on native pan is the
+        // evidence it is acceptable.
+        scroll.isDirectionalLockEnabled = true
+        // NOTE: never set panGestureRecognizer.delegate
+        // (crash, see LCSetGoSwitcherScrollView).
+        view.addSubview(scroll)
+        // Direction-gated race instead of
+        // require(toFail:): scroll pan only begins
+        // on horizontal-dominant velocity, cardPan
+        // only on vertical (gestureRecognizer-
+        // ShouldBegin). Neither waits for the other
+        // to fail, so horizontal travel starts with
+        // the finger; simultaneous stays false, the
+        // first recognizer to begin wins.
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(cardPanned(_:)))
+        pan.delegate = self
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.cancelsTouchesInView = false
+        cardPan = pan
+        view.addGestureRecognizer(pan)
+        let tap = UITapGestureRecognizer(
+            target: self, action: #selector(overlayTapped(_:)))
+        tap.delegate = self
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        view.addGestureRecognizer(tap)
+        for entry in entries {
+            borrowed.append(borrow(entry))
+            let icon = UIImageView()
+            icon.contentMode = .scaleAspectFill
+            icon.clipsToBounds = true
+            icon.layer.cornerRadius =
+                LCSetGoSwitcherMetrics.titleIconCornerRadius
+            icon.layer.cornerCurve = .continuous
+            icon.image = LCSetGoQuickDock.icon(
+                name: entry.name, uuid: entry.uuid)
+            titleIcons.append(icon)
+            view.addSubview(icon)
+            let label = UILabel()
+            label.text = entry.name
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 17, weight: .semibold)
+            label.lineBreakMode = .byTruncatingTail
+            titleLabels.append(label)
+            titleNameWidths.append(
+                (entry.name as NSString).size(
+                    withAttributes: [.font: label.font!]).width)
+            view.addSubview(label)
+            dragOffsets.append(0)
+            baseCenters.append(.zero)
+            refWidths.append(0)
+            lastTitleAlpha.append(-1)
+            lastScrollScale.append(0)
+            posterFrozenScale.append(0)
+            titleBaseIcon.append(.zero)
+            titleBaseName.append(.zero)
+            cardRects.append(.zero)
+            cardZ.append(0)
+        }
+        // Initial page synchronously BEFORE first
+        // display: second-last centered, newest
+        // peeking right (A B C D -> C center, D
+        // right). The old async set showed page A
+        // first then jumped (1.28.16).
+        startPage = max(entries.count - 2, 0)
+        didInitialOffset = false
+        layoutCards()
+        DispatchQueue.main.async { [weak self] in
+            self?.capturePosters()
+        }
+        // Assert patrol (ZC watchdog): if the host
+        // scene reclaims a borrowed window's frame,
+        // put the card placement back.
+        assertTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.5, repeats: true
+        ) { [weak self] _ in
+            guard let self, !restored,
+                  panIndex == nil, !snapAnimating,
+                  !settleAnimating,
+                  !scroll.isDragging,
+                  !scroll.isDecelerating,
+                  closingUUIDs.isEmpty else { return }
+            if geometryDrifted() { layoutCards() }
+        }
+        assertTimer?.tolerance = 0.2
+        lcSetGoLog("appSwitcher borrow live cards=\(entries.count)")
+        // 1.28.21: LC backgrounded with deck open
+        // messed the cards up (tiny content at top,
+        // black below, wrong scale): while borrowed
+        // windows sat center/transform-scaled, the
+        // host background layout + remote-layer
+        // disconnect rewrote their geometry, and the
+        // 1.28.19 foreground wake could not undo it.
+        // Clean restore instead: close the deck and
+        // put every borrowed window back BEFORE
+        // suspend, at willResignActive (earliest
+        // signal, also covers shade/alerts like the
+        // native switcher). didEnterBackground is
+        // the belt-and-braces second signal.
+        // 1.28.23 (Jonny): background close was
+        // hiding the bug. Deck stays open across
+        // background: stills captured before
+        // resign, shown on foreground while live
+        // windows wake/reconnect + geometry is
+        // re-asserted, then stills fade out.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appBackgrounded),
+            name: UIApplication.willResignActiveNotification,
+            object: nil)
+        // 1.28.29: willEnterForeground fires
+        // BEFORE first frame / didBecomeActive.
+        // Host scene-settings diff on return calls
+        // Decorated updateMaximized/WindowedFrame
+        // which rewrites view.frame fullscreen;
+        // restoring only at didBecomeActive was
+        // one frame too late = flash (Jonny).
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appForegrounded),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appForegrounded),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil)
+        LCSetGoSwitcherBorrowGuard.install()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        restoreBorrowed()
+    }
+
+    @objc private func appBackgrounded() {
+        guard !restored else { return }
+        savedOffset = scroll.contentOffset.x
+        // 1.28.26: no snapshot on resign either.
+        lcSetGoLog("appSwitcher background keep open no-stills=\(stillViews.compactMap { $0 }.count) offset=\(savedOffset ?? -1)")
+    }
+
+    private var lastForegroundAt = Date.distantPast
+    @objc private func appForegrounded() {
+        guard !restored else { return }
+        // willEnterForeground + didBecomeActive
+        // both fire: first does wake+layout
+        // synchronously pre-frame, second only
+        // drift-checks (no second wake/flash).
+        if Date().timeIntervalSince(lastForegroundAt) < 1 {
+            if geometryDrifted() { layoutCards() }
+            return
+        }
+        lastForegroundAt = Date()
+        // Reassert card geometry FIRST, before
+        // wake triggers host settings updates.
+        layoutCards()
+        scrollStillsActive = false
+        // 1.28.28: ONE wake + ONE layout. The old
+        // path ran layoutCards 6 times (2 sync,
+        // 3 delayed, 1 still-fade completion),
+        // each rewriting bounds.origin/transform/
+        // cornerRadius/title alpha on live remote
+        // layers = flash + content jump on return
+        // (Jonny video). Wake once (scene must
+        // reconnect), layout once, then a single
+        // drift check that only relayouts if the
+        // host actually moved something.
+        if let savedOffset,
+           abs(scroll.contentOffset.x - savedOffset) > 0.01 {
+            scroll.contentOffset.x = savedOffset
+        }
+        for (i, entry) in entries.enumerated() {
+            guard let v = entry.view else { continue }
+            if v.isHidden { v.isHidden = false }
+            if v.alpha != 1 { v.alpha = 1 }
+            if i < borrowed.count {
+                for (sub, _) in borrowed[i].subHidden
+                where sub.isHidden {
+                    sub.isHidden = false
+                }
+                for (sub, _) in borrowed[i].subAlpha
+                where sub.alpha != 0 {
+                    sub.alpha = 0
+                }
+                suppressLayerInput(borrowed[i])
+            }
+            if let vc = v.perform(
+                Selector(("_viewDelegate")))?
+                .takeUnretainedValue() as? NSObject {
+                let woke = lcSetGoWakeScene(vc)
+                lcSetGoLog("appSwitcher foreground wake name=\(entry.name) woke=\(woke) idx=\(i)")
+            }
+        }
+        layoutCards()
+        DispatchQueue.main.async { [weak self] in
+            self?.capturePosters()
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.4) { [weak self] in
+            guard let self, !restored,
+                  geometryDrifted() else { return }
+            layoutCards()
+        }
+    }
+
+    /// Cheap drift probe: host rewrote borrowed
+    /// bounds or scene-holder frames while we
+    /// were not looking. No writes.
+    private func geometryDrifted() -> Bool {
+        for (i, entry) in entries.enumerated() {
+            guard let v = entry.view,
+                  i < borrowed.count else { continue }
+            let ref = borrowed[i].boundsSize
+            // 1.28.38: 2pt epsilon. 0.5/1pt still
+            // let assertTimer (0.5s) fight host
+            // sub-point bounds/scene rewrites:
+            // layoutCards rewrote bounds/scene
+            // frames, guest reflowed, content
+            // scale shook periodically (Jonny:
+            // 缩放一直在抖). Real host reclaim
+            // (card-frame bounds, shrunk scene)
+            // is tens of points, still caught.
+            if ref.width > 10,
+               abs(v.bounds.width - ref.width) > 2
+                || abs(v.bounds.height - ref.height) > 2 {
+                return true
+            }
+            for (holder, frame) in borrowed[i].sceneFrames
+            where abs(holder.frame.minX - frame.minX) > 2
+                || abs(holder.frame.minY - frame.minY) > 2
+                || abs(holder.frame.width - frame.width) > 2
+                || abs(holder.frame.height - frame.height) > 2 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 1.28.26 SAFETY: snapshot-view on LC
+    /// CALayerHost remote layers crashed LC
+    /// (1.28.25: x4 stills per scroll/background,
+    /// repeated, then LC restart in addon.log).
+    /// ZC host tolerates it; LC host does not.
+    /// Fail closed: NO stills ever. Live cards
+    /// move by transform only (scrollTick).
+    /// stillViews stays empty (cap = 0).
+    private func captureStills() {
+        // Intentionally empty. Do not re-add
+        // snapshot-view/drawHierarchy here.
+    }
+
+    private func beginScrollStills() {
+        scrollStillsActive = false
+    }
+
+    private func endScrollStills() {
+        scrollStillsActive = false
+        for entry in entries where entry.view?.isHidden == true { entry.view?.isHidden = false }
+        for v in stillViews { v?.removeFromSuperview() }
+        stillViews = []
+    }
+
+    private func installBackdrop() {
+        guard let hosting = LCSetGoQuickDock.hostingView()
+        else {
+            lcSetGoLog("appSwitcher backdrop FAIL no hosting")
+            return
+        }
+        // Opaque matte dark, inserted under every
+        // guest window in hosting. Alpha 1 always:
+        // scroll, swipe-up close fade and rest all
+        // reveal this, never the desktop (透底 /
+        // white flash, Jonny 1.28.23).
+        let matte = UIView(frame: hosting.bounds)
+        matte.backgroundColor =
+            UIColor(red: 0.07, green: 0.07,
+                    blue: 0.08, alpha: 1)
+        matte.isOpaque = true
+        matte.autoresizingMask =
+            [.flexibleWidth, .flexibleHeight]
+        matte.isUserInteractionEnabled = false
+        hosting.insertSubview(matte, at: 0)
+        backdrop = [matte]
+        backdropView = matte
+    }
+
+    private func borrow(
+        _ entry: LCSetGoQuickDock.Entry
+    ) -> Borrowed {
+        let b = Borrowed()
+        guard let v = entry.view else { return b }
+        b.view = v
+        b.center = v.center
+        b.boundsSize = v.bounds.size
+        b.restoreBoundsSize = v.bounds.size
+        b.boundsOrigin = v.bounds.origin
+        b.anchorPoint = v.layer.anchorPoint
+        // Card math assumes center-anchored
+        // scale: visual rect = center +-
+        // bounds*scale/2. A non-center anchor
+        // offsets/shrinks content inside the
+        // card. layoutCards sets center right
+        // after borrow, so no visual jump.
+        v.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        b.transform = v.transform
+        b.alpha = v.alpha
+        b.hidden = v.isHidden
+        b.interaction = v.isUserInteractionEnabled
+        b.cornerRadius = v.layer.cornerRadius
+        b.masksToBounds = v.layer.masksToBounds
+        b.zPosition = v.layer.zPosition
+        b.borderWidth = v.layer.borderWidth
+        v.layer.borderWidth = 0
+        // Hide decoration (window bar, resize handle,
+        // Set capsule); keep the scene content view:
+        // the subview whose delegate is the
+        // AppSceneViewController, else the largest.
+        var sceneView: UIView?
+        for sub in v.subviews {
+            if let vc = sub.perform(Selector(("_viewDelegate")))?
+                .takeUnretainedValue() as? UIViewController,
+               NSStringFromClass(type(of: vc))
+                .hasSuffix("AppSceneViewController") {
+                sceneView = sub
+            }
+        }
+        if sceneView == nil {
+            sceneView = v.subviews.max {
+                $0.bounds.width * $0.bounds.height
+                    < $1.bounds.width * $1.bounds.height
+            }
+        }
+        var sceneHolders = Set<ObjectIdentifier>()
+        var holder = sceneView
+        while let current = holder, current !== v {
+            sceneHolders.insert(ObjectIdentifier(current))
+            holder = current.superview
+        }
+        var holderWalk = sceneView
+        while let current = holderWalk, current !== v {
+            b.sceneFrames.append((current, current.frame))
+            holderWalk = current.superview
+        }
+        // 1.28.29 normalize: native/ZC cards are
+        // a FULLSCREEN guest shrunk by transform.
+        // A windowed guest (320x524) scaled to a
+        // 335pt card is scale>1: UI at original
+        // size, looks huge/cropped. Expand bounds
+        // to maximized size first (stack +
+        // constraints resize scene holder, host
+        // debounced settings update reflows guest
+        // to fullscreen logical size), then card
+        // scale = 335/430 = 0.78 like native.
+        // Restore puts original bounds back.
+        let screen = UIScreen.main.bounds.size
+        if screen.width > 10,
+           v.bounds.width < screen.width * 0.9 {
+            let safe = v.window?.safeAreaInsets
+                ?? UIEdgeInsets(top: 59, left: 0,
+                                bottom: 34, right: 0)
+            let target = CGSize(
+                width: screen.width,
+                height: screen.height
+                    - safe.top - safe.bottom)
+            v.bounds.size = target
+            b.boundsSize = target
+            b.restoreSceneFrames = b.sceneFrames
+            b.sceneFrames = b.sceneFrames.map {
+                (holder, frame) in
+                (holder, CGRect(
+                    x: 0, y: frame.origin.y,
+                    width: target.width,
+                    height: target.height
+                        - frame.origin.y))
+            }
+            for (holder, frame) in b.sceneFrames {
+                holder.frame = frame
+            }
+            v.setNeedsLayout()
+            v.layoutIfNeeded()
+            lcSetGoLog("appSwitcher normalize name=\(entry.name) from=\(b.restoreBoundsSize) to=\(target)")
+        }
+        lcSetGoLog("appSwitcher borrow name=\(entry.name) bounds=\(b.boundsSize) screen=\(screen)")
+        for sub in v.subviews
+        where !sceneHolders.contains(ObjectIdentifier(sub)) {
+            // Alpha, NOT isHidden: v is a UIStackView,
+            // hiding arranged subviews (navBar/content)
+            // relayouts the stack and the guest scene
+            // gets resized/cropped inside the card
+            // (ZC Decorated scene fills the view; LC
+            // scene is constraint-pinned top+44).
+            if !b.subAlpha.contains(where: { $0.0 === sub }) { b.subAlpha.append((sub, sub.alpha)) }
+            sub.alpha = 0
+        }
+        // Traffic-light capsule must not show in
+        // the deck even if it sits inside the
+        // scene holder chain.
+        func hideCapsules(_ view: UIView) {
+            for sub in view.subviews {
+                if NSStringFromClass(type(of: sub))
+                    .contains("TrafficCapsule") {
+                    if !b.subAlpha.contains(where: { $0.0 === sub }) { b.subAlpha.append((sub, sub.alpha)) }
+                    sub.alpha = 0
+                }
+                hideCapsules(sub)
+            }
+        }
+        hideCapsules(v)
+        v.layer.removeAllAnimations()
+        v.isUserInteractionEnabled = false
+        // ZC suppressLayerInput: a hosted scene
+        // still receives touches at its Core
+        // Animation context even with interaction
+        // off and the overlay above it (guest
+        // scrolled under the finger, deck stood
+        // still). Silence the window layer and
+        // every CALayerHost layer under it.
+        suppressLayerInput(b)
+        v.isHidden = false
+        v.alpha = 1
+        // Whole scene chain visible (a hidden/
+        // alpha-0 link in the chain = black card
+        // even though the top view is shown).
+        var chain = sceneView
+        while let current = chain {
+            if current !== v {
+                if !b.subHidden.contains(where: { $0.0 === current }) { b.subHidden.append((current, current.isHidden)) }
+            }
+            current.isHidden = false
+            if current.alpha < 1 { current.alpha = 1 }
+            if current === v { break }
+            chain = current.superview
+        }
+        // Wake the guest scene: a minimized guest's
+        // remote layer stays black until its scene
+        // is foregrounded again (ZC reconnect wait;
+        // here presenter activate + foreground
+        // settings, fail-closed in ObjC helper).
+        if let vc = v.perform(Selector(("_viewDelegate")))?
+            .takeUnretainedValue() as? NSObject {
+            let woke = lcSetGoWakeScene(vc)
+            lcSetGoLog("appSwitcher wake name=\(entry.name) hidden=\(b.hidden) woke=\(woke)")
+        }
+        v.layer.masksToBounds = true
+        v.layer.cornerCurve = .continuous
+        return b
+    }
+
+    /// ZC zcSetLayerAllowsHitTesting: the layer's
+    /// own hit-testing switch, via runtime IMPs.
+    @discardableResult
+    private func setLayerAllowsHitTesting(
+        _ layer: CALayer, _ allows: Bool,
+        savingInto saved: NSMapTable<CALayer, NSNumber>?
+    ) -> Bool {
+        typealias GetIMP = @convention(c)
+            (AnyObject, Selector) -> Bool
+        typealias SetIMP = @convention(c)
+            (AnyObject, Selector, Bool) -> Void
+        let get = Selector(("allowsHitTesting"))
+        let set = Selector(("setAllowsHitTesting:"))
+        guard layer.responds(to: get),
+              layer.responds(to: set),
+              let getIMP = layer.method(for: get),
+              let setIMP = layer.method(for: set)
+        else { return false }
+        if let saved,
+           saved.object(forKey: layer) == nil {
+            saved.setObject(
+                NSNumber(value: unsafeBitCast(
+                    getIMP, to: GetIMP.self)(layer, get)),
+                forKey: layer)
+        }
+        unsafeBitCast(setIMP, to: SetIMP.self)(
+            layer, set, allows)
+        return true
+    }
+
+    private func suppressLayerInput(_ b: Borrowed) {
+        guard let v = b.view else { return }
+        var silenced = 0
+        var remote = 0
+        if setLayerAllowsHitTesting(
+            v.layer, false,
+            savingInto: b.savedLayerHitTesting) {
+            silenced += 1
+        }
+        let hostClass: AnyClass? =
+            NSClassFromString("CALayerHost")
+        func walk(_ layer: CALayer) {
+            for child in layer.sublayers ?? [] {
+                if let hostClass,
+                   child.isKind(of: hostClass),
+                   setLayerAllowsHitTesting(
+                    child, false,
+                    savingInto: b.savedLayerHitTesting) {
+                    silenced += 1
+                    remote += 1
+                }
+                walk(child)
+            }
+        }
+        walk(v.layer)
+        lcSetGoLog("appSwitcher suppress layers=\(silenced) remote=\(remote)")
+    }
+
+    private func restoreLayerInput(_ b: Borrowed) {
+        let saved = b.savedLayerHitTesting
+        let keys = saved.keyEnumerator()
+        while let layer = keys.nextObject() as? CALayer {
+            guard let was = saved.object(forKey: layer)
+            else { continue }
+            setLayerAllowsHitTesting(
+                layer, was.boolValue, savingInto: nil)
+        }
+        saved.removeAllObjects()
+    }
+
+    func restoreBorrowed() {
+        guard !restored else { return }
+        restored = true
+        setPostersActive(false)
+        for v in posters { v?.removeFromSuperview() }
+        posters = []
+        stopPanLink(applyPending: false)
+        assertTimer?.invalidate()
+        assertTimer = nil
+        for v in stillViews { v?.removeFromSuperview() }
+        stillViews = []
+        for b in borrowed {
+            guard let v = b.view else { continue }
+            v.layer.removeAllAnimations()
+            // 1.28.25 full restore: bounds may have
+            // been rewritten by host background
+            // layout; center/transform alone left
+            // tiny/black guest content.
+            let restoreSize = b.restoreBoundsSize.width > 10
+                ? b.restoreBoundsSize : b.boundsSize
+            if restoreSize.width > 10,
+               abs(v.bounds.width - restoreSize.width) > 1
+                || abs(v.bounds.height - restoreSize.height) > 1 {
+                v.bounds.size = restoreSize
+            }
+            v.bounds.origin = b.boundsOrigin
+            for (holder, frame) in
+                (b.restoreSceneFrames.isEmpty
+                    ? b.sceneFrames
+                    : b.restoreSceneFrames) {
+                if holder.frame != frame {
+                    holder.frame = frame
+                }
+            }
+            v.layer.anchorPoint = b.anchorPoint
+            v.center = b.center
+            v.transform = b.transform
+            v.alpha = b.alpha
+            v.isHidden = b.hidden
+            v.isUserInteractionEnabled = b.interaction
+            v.layer.cornerRadius = b.cornerRadius
+            v.layer.masksToBounds = b.masksToBounds
+            v.layer.zPosition = b.zPosition
+            for (sub, wasHidden) in b.subHidden {
+                sub.isHidden = wasHidden
+            }
+            for (sub, wasAlpha) in b.subAlpha {
+                sub.alpha = wasAlpha
+            }
+            v.layer.borderWidth = b.borderWidth
+            restoreLayerInput(b)
+            if !b.hidden, b.alpha > 0.1,
+               let vc = v.perform(Selector(("_viewDelegate")))?
+                .takeUnretainedValue() as? NSObject {
+                _ = lcSetGoWakeScene(vc)
+            }
+            lcSetGoLog("appSwitcher restore center=\(v.center) bounds=\(v.bounds.size) alpha=\(v.alpha) hidden=\(v.isHidden)")
+        }
+        for v in backdrop { v.removeFromSuperview() }
+        backdrop = []
+        backdropView = nil
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // 1.28.28: full layout only on size change.
+        // Layout passes fire for title frame writes
+        // etc.; each one used to rewrite every
+        // borrowed window (bounds/transform/corner)
+        // mid-scroll = jank.
+        if view.bounds.size != lastLayoutSize {
+            layoutCards()
+        }
+    }
+
+    private func currentLayout() -> LCSetGoSwitcherLayout {
+        LCSetGoSwitcherLayout(
+            screenSize: view.bounds.size,
+            safeTop: view.safeAreaInsets.top,
+            safeBottom: view.safeAreaInsets.bottom,
+            cardCount: entries.count)
+    }
+
+    private func layoutCards() {
+        guard view.bounds.width > 0, !entries.isEmpty,
+              !restored else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        lastLayoutSize = view.bounds.size
+        let layout = currentLayout()
+        self.layout = layout
+        if scroll.frame != view.bounds {
+            scroll.frame = view.bounds
+        }
+        let contentSize = CGSize(
+            width: layout.contentWidth,
+            height: view.bounds.height)
+        if scroll.contentSize != contentSize {
+            scroll.contentSize = contentSize
+        }
+        if !didInitialOffset {
+            didInitialOffset = true
+            scroll.contentOffset = CGPoint(
+                x: layout.offset(forPage: startPage), y: 0)
+        }
+        let pageFloat = layout.pageFloat(
+            forOffset: scroll.contentOffset.x)
+        let hosting = LCSetGoQuickDock.hostingView()
+        // Hosting conversion delta once per tick,
+        // not per card.
+        var hostingDelta = CGPoint.zero
+        if let hosting {
+            let originInWindow = view.convert(
+                CGPoint.zero, to: nil)
+            let originInHosting = hosting.convert(
+                originInWindow, from: nil)
+            hostingDelta = originInHosting
+        }
+        cachedHostingDelta = hostingDelta
+        if let backdropView, let hosting,
+           backdropView.frame != hosting.bounds {
+            backdropView.frame = hosting.bounds
+        }
+        if cachedAspects.count != entries.count {
+            cachedAspects = entries.indices.map {
+                cardAspect($0)
+            }
+        }
+        for (i, entry) in entries.enumerated() {
+            let aspect = cachedAspects[i]
+            let placed = layout.cardFrame(
+                index: i, pageFloat: pageFloat, aspect: aspect)
+            var rect = placed.rect
+            rect.origin.y += dragOffsets[i]
+            cardRects[i] = rect
+            cardZ[i] = placed.zIndex
+            if let v = entry.view, v.bounds.width > 10,
+               !closingUUIDs.contains(entry.uuid) {
+                // Re-assert visibility every layout:
+                // borrow unhid once, host/scene could
+                // re-hide a minimized guest and the
+                // card stayed black (1.28.16).
+                if v.isHidden, !scrollStillsActive, !postersActive {
+                    v.isHidden = false
+                }
+                if v.alpha != 1, !postersActive {
+                    v.alpha = 1
+                }
+                // 1.28.27 geometry: scale against
+                // the ORIGINAL borrowed bounds
+                // (full screen), never current
+                // bounds. Host rewrites bounds to
+                // the card frame while borrowed;
+                // scaling off that double-shrinks
+                // content inside the black card.
+                let refSize = (i < borrowed.count
+                    && borrowed[i].boundsSize.width > 10)
+                    ? borrowed[i].boundsSize
+                    : v.bounds.size
+                // 1.28.38: 2pt epsilon (see
+                // geometryDrifted): sub-point
+                // bounds/scene writes reflow the
+                // guest = periodic scale shake.
+                if abs(v.bounds.width - refSize.width) > 2
+                    || abs(v.bounds.height
+                           - refSize.height) > 2 {
+                    v.bounds.size = refSize
+                    v.setNeedsLayout()
+                }
+                if i < borrowed.count {
+                    if abs(v.bounds.origin.x
+                           - borrowed[i].boundsOrigin.x) > 2
+                        || abs(v.bounds.origin.y
+                           - borrowed[i].boundsOrigin.y) > 2 {
+                        v.bounds.origin =
+                            borrowed[i].boundsOrigin
+                    }
+                    if v.layer.anchorPoint
+                        != CGPoint(x: 0.5, y: 0.5) {
+                        v.layer.anchorPoint =
+                            CGPoint(x: 0.5, y: 0.5)
+                    }
+                    for (holder, frame)
+                        in borrowed[i].sceneFrames
+                        where abs(holder.frame.minX - frame.minX) > 2
+                            || abs(holder.frame.minY - frame.minY) > 2
+                            || abs(holder.frame.width - frame.width) > 2
+                            || abs(holder.frame.height - frame.height) > 2 {
+                        holder.frame = frame
+                    }
+                }
+                // Uniform: rect aspect == ref
+                // aspect (cardFrame aspect-fit),
+                // so width scale == height scale
+                // == cardWidth/screenWidth.
+                let scale = rect.width / refSize.width
+                    * placed.scale
+                let center = CGPoint(
+                    x: rect.midX + hostingDelta.x,
+                    y: rect.midY + hostingDelta.y)
+                // Jank: only touch center/transform
+                // when actually moved; implicit CA
+                // animations on live remote layers
+                // every scroll tick dropped frames.
+                if abs(v.center.x - center.x) > 0.01
+                    || abs(v.center.y - center.y) > 0.01 {
+                    v.center = center
+                }
+                // Pure scale at full layout; capture
+                // base for scrollTick direct transform.
+                baseCenters[i] = center
+                refWidths[i] = refSize.width
+                if i < lastScrollScale.count {
+                    lastScrollScale[i] = scale
+                }
+                let t = CGAffineTransform(
+                    scaleX: scale, y: scale)
+                // 1.28.38: settle layout must not
+                // write exact transform first
+                // (then captured visual, then
+                // animate = one-frame pop/抖).
+                if !suppressTransformWrite
+                    && (abs(v.transform.a - t.a) > 0.0001
+                        || abs(v.transform.tx - t.tx) > 0.01
+                        || abs(v.transform.ty - t.ty) > 0.01) {
+                    v.transform = t
+                }
+                let cr = layout.cornerRadius
+                    / max(scale, 0.01)
+                if abs(v.layer.cornerRadius - cr) > 0.01 {
+                    v.layer.cornerRadius = cr
+                }
+                if v.layer.zPosition != CGFloat(placed.zIndex) {
+                    v.layer.zPosition = CGFloat(placed.zIndex)
+                }
+            }
+            if i < stillViews.count, let still = stillViews[i] {
+                still.frame = rect.offsetBy(
+                    dx: hostingDelta.x, dy: hostingDelta.y)
+                still.layer.zPosition =
+                    CGFloat(placed.zIndex) + 0.5
+            }
+            let rel = CGFloat(i) - pageFloat
+            let title = layout.titleFrame(
+                cardRect: placed.rect, scale: placed.scale,
+                rel: rel, nameWidth: titleNameWidths[i],
+                dragOffsetY: dragOffsets[i])
+            // Manual component check: transform
+            // == pulls libswiftCoreGraphics
+            // (1.28.28 trap), keep deps same set.
+            if abs(titleIcons[i].transform.tx) > 0.01
+                || abs(titleIcons[i].transform.ty) > 0.01 {
+                titleIcons[i].transform =
+                    CGAffineTransform(a: 1, b: 0, c: 0,
+                                      d: 1, tx: 0, ty: 0)
+            }
+            if abs(titleLabels[i].transform.tx) > 0.01
+                || abs(titleLabels[i].transform.ty) > 0.01 {
+                titleLabels[i].transform =
+                    CGAffineTransform(a: 1, b: 0, c: 0,
+                                      d: 1, tx: 0, ty: 0)
+            }
+            if titleIcons[i].frame != title.iconFrame {
+                titleIcons[i].frame = title.iconFrame
+            }
+            if titleLabels[i].frame != title.nameFrame {
+                titleLabels[i].frame = title.nameFrame
+            }
+            if i < titleBaseIcon.count {
+                titleBaseIcon[i] = title.iconFrame
+                titleBaseName[i] = title.nameFrame
+            }
+            if abs(lastTitleAlpha[i] - title.alpha) > 0.01 {
+                lastTitleAlpha[i] = title.alpha
+                titleIcons[i].alpha = title.alpha
+                titleLabels[i].alpha = title.alpha
+            }
+        }
+    }
+
+    /// 1.28.24 scroll fast path. The deck cards
+    /// are borrowed windows in hosting, NOT in
+    /// the scroll view, so every contentOffset
+    /// tick used to run full layoutCards: fresh
+    /// layout struct, hosting KVC lookup, view
+    /// coordinate conversion, visibility
+    /// re-asserts, title frame writes, and a
+    /// scale/cornerRadius change on every live
+    /// CALayerHost window (remote-layer resample
+    /// per frame). That main-thread + render
+    /// work per tick is the 不跟手 lag: offset
+    /// moved with the finger, cards caught up
+    /// a frame or more later.
+    /// Fast path: cached layout/delta/aspects,
+    /// contentOffset -> center.x only (1:1 with
+    /// finger for rel>=0, stack fold left), no
+    /// scale change while scrolling (scale is
+    /// 1.8%/page, applied at rest by full
+    /// layout), titles move by center/alpha.
+    private func scrollTick() {
+        guard let layout, !restored,
+              cachedAspects.count == entries.count,
+              baseCenters.count == entries.count
+        else { layoutCards(); return }
+        // 1.28.35: NO explicit CATransaction here.
+        // begin/commit per gesture sample forced a
+        // render-server flush mid-frame, several
+        // times per vsync (pan callbacks are not
+        // vsync-aligned) = 一顿一顿. UIView
+        // transform/alpha writes outside an
+        // animation block are already immediate
+        // (no implicit CA animation to disable);
+        // letting the runloop batch them at frame
+        // end is the smooth path.
+        let pageFloat = layout.pageFloat(
+            forOffset: scroll.contentOffset.x)
+        for i in entries.indices {
+            if closingUUIDs.contains(entries[i].uuid) {
+                continue
+            }
+            let rel = CGFloat(i) - pageFloat
+            let placed = layout.cardFrame(
+                index: i, pageFloat: pageFloat,
+                aspect: cachedAspects[i])
+            var rect = placed.rect
+            rect.origin.y += dragOffsets[i]
+            cardRects[i] = rect
+            cardZ[i] = placed.zIndex
+            // 1.28.34 per-frame cuts (Jonny: 滑动
+            // 卡顿). Old tick wrote transform
+            // (scale+translation) + zPosition +
+            // title frames/alpha for EVERY card
+            // every frame. On live CALayerHost
+            // cards with masksToBounds+corner, a
+            // scale change forces remote-layer
+            // resample + offscreen clip per card
+            // per frame; title frame writes force
+            // label layout. Now:
+            // - offscreen cards (rel>2.2 right,
+            //   rel<-3.2 folded stack) get NO
+            //   writes at all;
+            // - scale frozen drag+snap (1.28.37,
+            //   quantized snap steps shook);
+            //   translation exact every frame,
+            //   exact scale animated once at rest;
+            // - zPosition is constant (index+2),
+            //   set by full layout only;
+            // - titles only where alpha>0
+            //   (rel -0.45..1.65), alpha quantized.
+            if postersActive, i < posters.count,
+               let poster = posters[i],
+               i < posterBase.count,
+               posterBase[i].width > 10 {
+                // 1.28.37: frozen poster scale.
+                // Old ps=rect/posterBase ignored
+                // placed.scale, so poster size !=
+                // live size (pop on switch), and
+                // any rect wobble scaled content.
+                var ps: CGFloat = 1
+                if i < posterFrozenScale.count,
+                   posterFrozenScale[i] > 0 {
+                    ps = posterFrozenScale[i]
+                    // 1.28.38: during snap, ease
+                    // poster scale toward exact
+                    // placed.scale in the same
+                    // motion (monotonic lerp, no
+                    // steps); settle then has
+                    // ~nothing left to animate.
+                    if snapAnimating {
+                        ps += (placed.scale - ps) * 0.35
+                        if abs(placed.scale - ps) < 0.0002 {
+                            ps = placed.scale
+                        }
+                        posterFrozenScale[i] = ps
+                    }
+                }
+                let pdx = rect.midX - posterBase[i].midX
+                let pdy = rect.midY - posterBase[i].midY
+                if abs(poster.transform.a - ps) > 0.0001
+                    || abs(poster.transform.tx - pdx) > 0.01
+                    || abs(poster.transform.ty - pdy) > 0.01 {
+                    poster.transform = CGAffineTransform(
+                        a: ps, b: 0, c: 0, d: ps,
+                        tx: pdx, ty: pdy)
+                }
+            } else if rel > -3.2, rel < 2.2,
+               let v = entries[i].view,
+               v.bounds.width > 10, refWidths[i] > 10 {
+                // 1.28.37: scale FROZEN for the
+                // whole drag AND snap (rigid
+                // translation only). 1.28.34 froze
+                // finger-down but snap updated
+                // scale in 0.004 quantized steps;
+                // spring overshoot crossed those
+                // thresholds back and forth =
+                // card shaking, content scaling
+                // continuously (Jonny 1.28.36
+                // video). Exact scale is reached
+                // once at rest via a single
+                // animated transform
+                // (settleCardsAtRest), never steps.
+                var scale = rect.width / refWidths[i]
+                    * placed.scale
+                if i < lastScrollScale.count,
+                   lastScrollScale[i] > 0 {
+                    // 1.28.38: finger drag rigid
+                    // (frozen), snap eases scale
+                    // toward exact concurrently
+                    // with translation (monotonic
+                    // lerp in the same transform
+                    // write). Old: frozen through
+                    // snap, then a second 0.22s
+                    // settle scale animation after
+                    // arrival = 缩放一直在动/抖.
+                    if snapAnimating {
+                        var eased = lastScrollScale[i]
+                        eased += (scale - eased) * 0.35
+                        if abs(scale - eased) < 0.0002 {
+                            eased = scale
+                        }
+                        lastScrollScale[i] = eased
+                        scale = eased
+                    } else {
+                        scale = lastScrollScale[i]
+                    }
+                } else if i < lastScrollScale.count {
+                    lastScrollScale[i] = scale
+                }
+                let dx = rect.midX + cachedHostingDelta.x
+                    - baseCenters[i].x
+                let dy = rect.midY + cachedHostingDelta.y
+                    - baseCenters[i].y
+                let t = CGAffineTransform(
+                    a: scale, b: 0, c: 0, d: scale,
+                    tx: dx, ty: dy)
+                if abs(v.transform.a - t.a) > 0.0001 || abs(v.transform.tx - t.tx) > 0.01 || abs(v.transform.ty - t.ty) > 0.01 { v.transform = t }
+            }
+            if rel > -0.45, rel < 1.65 {
+                let title = layout.titleFrame(
+                    cardRect: placed.rect,
+                    scale: placed.scale, rel: rel,
+                    nameWidth: titleNameWidths[i],
+                    dragOffsetY: dragOffsets[i])
+                // Transform translation, not frame:
+                // frame writes force label layout
+                // and can land a frame apart from
+                // the card transform (title/card
+                // desync = 割裂). Same rigid-body
+                // move as the card, same tick.
+                if i < titleBaseIcon.count,
+                   titleBaseIcon[i] != .zero {
+                    let idx = title.iconFrame.minX
+                        - titleBaseIcon[i].minX
+                    let idy = title.iconFrame.minY
+                        - titleBaseIcon[i].minY
+                    let it = CGAffineTransform(
+                        a: 1, b: 0, c: 0, d: 1,
+                        tx: idx, ty: idy)
+                    if abs(titleIcons[i].transform.tx - it.tx) > 0.01 || abs(titleIcons[i].transform.ty - it.ty) > 0.01 {
+                        titleIcons[i].transform = it
+                    }
+                    let ndx = title.nameFrame.minX
+                        - titleBaseName[i].minX
+                    let ndy = title.nameFrame.minY
+                        - titleBaseName[i].minY
+                    let nt = CGAffineTransform(
+                        a: 1, b: 0, c: 0, d: 1,
+                        tx: ndx, ty: ndy)
+                    if abs(titleLabels[i].transform.tx - nt.tx) > 0.01 || abs(titleLabels[i].transform.ty - nt.ty) > 0.01 {
+                        titleLabels[i].transform = nt
+                    }
+                }
+                if abs(lastTitleAlpha[i] - title.alpha) > 0.001 {
+                    lastTitleAlpha[i] = title.alpha
+                    titleIcons[i].alpha = title.alpha
+                    titleLabels[i].alpha = title.alpha
+                }
+            } else if lastTitleAlpha[i] != 0 {
+                lastTitleAlpha[i] = 0
+                titleIcons[i].alpha = 0
+                titleLabels[i].alpha = 0
+            }
+        }
+    }
+
+    private func cardAspect(_ index: Int) -> CGFloat {
+        if index < borrowed.count,
+           borrowed[index].boundsSize.height > 10 {
+            return borrowed[index].boundsSize.width
+                / borrowed[index].boundsSize.height
+        }
+        guard index < entries.count,
+              let v = entries[index].view,
+              v.bounds.height > 10 else {
+            return view.bounds.width / max(view.bounds.height, 1)
+        }
+        return v.bounds.width / v.bounds.height
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        // Vertical card drag locked: deck must not
+        // drift sideways under the finger.
+        if panAxisVertical == true,
+           abs(scrollView.contentOffset.x
+               - panStartOffset) > 0.01 {
+            scrollView.contentOffset.x = panStartOffset
+            return
+        }
+        scrollTick()
+    }
+    func scrollViewDidEndDecelerating(
+        _ scrollView: UIScrollView
+    ) {
+        snapAnimating = false
+        settleCardsAtRest()
+    }
+    func scrollViewDidEndDragging(
+        _ scrollView: UIScrollView,
+        willDecelerate decelerate: Bool
+    ) {
+        if !decelerate {
+            snapAnimating = false
+            settleCardsAtRest()
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard let layout else { return }
+        startPage = Int(layout.pageFloat(
+            forOffset: scrollView.contentOffset.x).rounded())
+        // Finger down: rigid translation (scale
+        // frozen in scrollTick), posters move,
+        // live remote layers suppressed.
+        snapAnimating = false
+        interruptSettleFreeze()
+        setPostersActive(true)
+        beginScrollStills()
+    }
+
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        // 1.28.43 native snap (ZC route):
+        // .fast deceleration + retarget to the
+        // snap page; system integrates velocity
+        // continuously (no hand spring, no
+        // velocity zeroing at the edges).
+        // willEndDragging velocity is pt/ms,
+        // snapPage threshold unit matches.
+        guard let layout else { return }
+        let pageFloat = layout.pageFloat(
+            forOffset: scrollView.contentOffset.x)
+        let page = layout.snapPage(
+            pageFloat: pageFloat,
+            velocity: velocity.x,
+            startPage: startPage)
+        targetContentOffset.pointee.x =
+            layout.offset(forPage: page)
+        // Deceleration/snap in flight: scrollTick
+        // eases scale toward exact concurrently;
+        // settle at rest is then ~nothing.
+        snapAnimating =
+            abs(targetContentOffset.pointee.x
+                - scrollView.contentOffset.x) > 0.5
+    }
+
+    /// 1.28.37: rest settle. Scale was frozen
+    /// through drag+snap; reach exact scale in
+    /// ONE critically-damped transform animation
+    /// per card (CA interpolates smoothly), not
+    /// quantized steps during snap and not an
+    /// instant pop at layoutCards. Capture the
+    /// visual state first (poster if active:
+    /// live transform is stale while suppressed),
+    /// full-layout to exact, then animate from
+    /// captured visual to exact. After this,
+    /// nothing rewrites transform at rest
+    /// (layoutCards change-only + drift epsilon).
+    private func settleCardsAtRest() {
+        // Parallel arrays, not tuples: a tuple
+        // array pulled in CGFloat nominal metadata
+        // (new undefined symbol vs 1.28.36).
+        var capIndex: [Int] = []
+        var capCenter: [CGPoint] = []
+        var capScale: [CGFloat] = []
+        for i in entries.indices
+        where !closingUUIDs.contains(entries[i].uuid) {
+            if postersActive, i < posters.count,
+               let poster = posters[i],
+               i < refWidths.count, refWidths[i] > 10 {
+                capIndex.append(i)
+                capCenter.append(CGPoint(
+                    x: poster.center.x
+                        + poster.transform.tx,
+                    y: poster.center.y
+                        + poster.transform.ty))
+                capScale.append(
+                    poster.bounds.width
+                        * poster.transform.a
+                        / refWidths[i])
+            } else if let v = entries[i].view,
+                      v.bounds.width > 10 {
+                // No Optional<CGFloat> (map/??):
+                // it pulled CGFloat nominal metadata
+                // as a new undefined symbol.
+                var tx = v.transform.tx
+                var ty = v.transform.ty
+                var sc = v.transform.a
+                if let pres = v.layer.presentation() {
+                    tx = CGFloat(pres.transform.m41)
+                    ty = CGFloat(pres.transform.m42)
+                    sc = CGFloat(pres.transform.m11)
+                }
+                capIndex.append(i)
+                capCenter.append(CGPoint(
+                    x: v.center.x + tx,
+                    y: v.center.y + ty))
+                capScale.append(sc)
+            }
+        }
+        setPostersActive(false)
+        endScrollStills()
+        // 1.28.38: layout exact geometry but
+        // suppress its transform write; old
+        // order wrote exact, then captured
+        // visual, then animated = pop/抖.
+        // Snap already eased scale ~exact
+        // (scrollTick lerp), so this settle
+        // is now a tiny remainder, shorter.
+        suppressTransformWrite = true
+        layoutCards()
+        suppressTransformWrite = false
+        settleGeneration += 1
+        let generation = settleGeneration
+        var animating = false
+        for k in capIndex.indices {
+            let i = capIndex[k]
+            guard i < entries.count,
+                  let v = entries[i].view,
+                  i < lastScrollScale.count,
+                  lastScrollScale[i] > 0 else { continue }
+            let exact = lastScrollScale[i]
+            let centerOff = abs(capCenter[k].x - v.center.x)
+                + abs(capCenter[k].y - v.center.y)
+            guard abs(capScale[k] - exact) > 0.0005
+                    || centerOff > 0.5
+            else {
+                // Already exact: one write only
+                // if model transform is stale
+                // (poster was moving, live not).
+                let t = CGAffineTransform(
+                    scaleX: exact, y: exact)
+                if abs(v.transform.a - t.a) > 0.0001
+                    || abs(v.transform.tx) > 0.01
+                    || abs(v.transform.ty) > 0.01 {
+                    v.transform = t
+                }
+                continue
+            }
+            animating = true
+            v.transform = CGAffineTransform(
+                a: capScale[k], b: 0, c: 0,
+                d: capScale[k],
+                tx: capCenter[k].x - v.center.x,
+                ty: capCenter[k].y - v.center.y)
+            UIView.animate(
+                withDuration: 0.16, delay: 0,
+                usingSpringWithDamping: 1,
+                initialSpringVelocity: 0,
+                options: [.allowUserInteraction,
+                          .beginFromCurrentState],
+                animations: {
+                    v.transform = CGAffineTransform(
+                        scaleX: exact, y: exact)
+                }, completion: { [weak self] _ in
+                    guard let self,
+                          settleGeneration == generation
+                    else { return }
+                    settleAnimating = false
+                })
+        }
+        settleAnimating = animating
+    }
+
+    /// Topmost card under a point (title strip
+    /// counts as part of its card), nil = blank.
+    private func cardIndex(at point: CGPoint) -> Int? {
+        var best: Int?
+        var bestZ = Int.min
+        for i in entries.indices {
+            var rect = cardRects[i]
+            rect.origin.y -= LCSetGoSwitcherMetrics.titleBarHeight
+                + LCSetGoSwitcherMetrics.titleLift
+            rect.size.height += LCSetGoSwitcherMetrics.titleBarHeight
+                + LCSetGoSwitcherMetrics.titleLift
+            if rect.contains(point), cardZ[i] >= bestZ {
+                best = i
+                bestZ = cardZ[i]
+            }
+        }
+        return best
+    }
+
+    @objc private func overlayTapped(
+        _ recognizer: UITapGestureRecognizer
+    ) {
+        endScrollStills()
+        let point = recognizer.location(in: view)
+        guard let index = cardIndex(at: point) else {
+            lcSetGoLog("appSwitcher blank tap goHome")
+            restoreBorrowed()
+            onDismiss?(true)
+            return
+        }
+        let uuid = entries[index].uuid
+        lcSetGoLog("appSwitcher card tap switch uuid=\(uuid)")
+        restoreBorrowed()
+        onDismiss?(false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            LCSetGoQuickDock.bringToFront(uuid: uuid)
+        }
+    }
+
+    /// Sample a poster at low res; real guest
+    /// content has bright/varied pixels, a failed
+    /// remote-layer snapshot is (near) all black.
+    private static func posterLooksReal(
+        _ poster: UIView
+    ) -> Bool {
+        let size = CGSize(width: 24, height: 48)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(
+            size: size, format: format).image { _ in
+            poster.drawHierarchy(
+                in: CGRect(origin: .zero, size: size),
+                afterScreenUpdates: false)
+        }
+        guard let cg = image.cgImage,
+              let data = cg.dataProvider?.data,
+              let bytes = CFDataGetBytePtr(data)
+        else { return false }
+        let bpp = max(1, cg.bitsPerPixel / 8)
+        let total = cg.width * cg.height
+        guard total > 0 else { return false }
+        var bright = 0
+        var sum = 0
+        for px in 0..<total {
+            let o = px * bpp
+            let r = Int(bytes[o])
+            let g = bpp > 1 ? Int(bytes[o + 1]) : r
+            let b = bpp > 2 ? Int(bytes[o + 2]) : r
+            let lum = (r + g + b) / 3
+            sum += lum
+            if lum > 40 { bright += 1 }
+        }
+        // >2% non-dark pixels or mean > 12.
+        return bright * 50 > total || sum / total > 12
+    }
+
+    private func capturePosters() {
+        guard !restored, !postersActive else { return }
+        // 1.28.37: never snapshot mid-drag/snap
+        // (afterScreenUpdates hitch + poster swap
+        // under the finger = jitter). Retry at rest.
+        // 1.28.38: settle scale animation too.
+        if panIndex != nil || snapAnimating
+            || settleAnimating {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) { [weak self] in
+                self?.capturePosters()
+            }
+            return
+        }
+        for v in posters { v?.removeFromSuperview() }
+        posters = []
+        posterBase = []
+        posterFrozenScale = Array(
+            repeating: 0, count: entries.count)
+        var captured = 0
+        for i in entries.indices {
+            var poster: UIView?
+            if let v = entries[i].view,
+               i < cardRects.count,
+               cardRects[i].width > 10 {
+                // 1.28.36: snapshotView of the
+                // CALayerHost guest can come back
+                // black (Jonny 1.28.35: sliding =
+                // black cards, titles only).
+                // afterScreenUpdates:true once per
+                // deck, then VALIDATE pixels;
+                // black poster is discarded and
+                // the card stays live (vsync
+                // coalescing still applies).
+                // Reference FloatingMenu posters
+                // are captured guest-side and read
+                // from storage, not host snapshot.
+                if let shot = v.snapshotView(
+                    afterScreenUpdates: true),
+                   Self.posterLooksReal(shot) {
+                    poster = shot
+                } else {
+                    lcSetGoLog("appSwitcher poster black, live fallback i=\(i)")
+                }
+            }
+            if let poster {
+                poster.frame = cardRects[i]
+                poster.isUserInteractionEnabled = false
+                poster.layer.cornerRadius =
+                    layout?.cornerRadius ?? 36
+                poster.layer.cornerCurve = .continuous
+                poster.layer.masksToBounds = true
+                poster.isHidden = true
+                // Below titles, above scroll/backdrop.
+                view.insertSubview(poster, at: 1)
+                captured += 1
+            }
+            posters.append(poster)
+            posterBase.append(
+                i < cardRects.count ? cardRects[i] : .zero)
+        }
+        lcSetGoLog("appSwitcher posters captured=\(captured)/\(entries.count)")
+    }
+    private func setPostersActive(_ active: Bool) {
+        guard active != postersActive else { return }
+        if active,
+           !posters.contains(where: { $0 != nil }) {
+            return
+        }
+        postersActive = active
+        for i in entries.indices {
+            if i < posters.count, let poster = posters[i] {
+                poster.isHidden = !active
+                if active {
+                    poster.transform = CGAffineTransform(
+                        a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+                    poster.frame = cardRects[i]
+                    if i < posterBase.count {
+                        posterBase[i] = cardRects[i]
+                    }
+                    // 1.28.37: poster visual size =
+                    // live visual size. Live scale is
+                    // frozen (lastScrollScale =
+                    // rect/ref * placed.scale at
+                    // freeze); poster frame is the
+                    // unscaled rect, so its frozen
+                    // scale is placed.scale at freeze.
+                    var baseScale: CGFloat = 1
+                    if i < refWidths.count,
+                       refWidths[i] > 10,
+                       cardRects[i].width > 10 {
+                        baseScale = cardRects[i].width
+                            / refWidths[i]
+                    }
+                    var frozen: CGFloat = 1
+                    if i < lastScrollScale.count,
+                       lastScrollScale[i] > 0,
+                       baseScale > 0 {
+                        frozen = lastScrollScale[i]
+                            / baseScale
+                    }
+                    if i < posterFrozenScale.count {
+                        posterFrozenScale[i] = frozen
+                    }
+                    poster.transform = CGAffineTransform(
+                        scaleX: frozen, y: frozen)
+                }
+            }
+            // Suppress remote layers while posters
+            // move; cards without a poster stay live.
+            if i < posters.count, posters[i] != nil,
+               let v = entries[i].view {
+                // 1.28.39: alpha=0 was not enough:
+                // host/scene alpha re-asserts could
+                // resurrect the live remote layer
+                // under the moving poster = double
+                // content/title ghosting. Hard-hide;
+                // layoutCards must not unhide while
+                // posters are active (guard below).
+                v.alpha = active ? 0 : 1
+                v.isHidden = active
+            }
+        }
+        // 1.28.39: poster/title/card same frame
+        // at activation; waiting for the next
+        // display-link tick left one frame with
+        // poster at the stale rect.
+        if active { scrollTick() }
+    }
+
+    // 1.28.35 vsync coalescing, kept for the
+    // vertical card drag only (1.28.43:
+    // horizontal is native scroll tracking,
+    // already vsync-aligned by the system).
+    // .changed records a pending tick; the
+    // 120Hz CADisplayLink in .common modes
+    // applies it once per vsync.
+    private func startPanLink() {
+        guard panLink == nil else { return }
+        let link = CADisplayLink(
+            target: self,
+            selector: #selector(panLinkTick))
+        // 1.28.39: default link rate is 60Hz;
+        // on ProMotion the finger/screen run
+        // 120Hz, so cards stepped every other
+        // frame = 滑动很抖 (Jonny video).
+        link.preferredFrameRateRange =
+            CAFrameRateRange(minimum: 80,
+                             maximum: 120,
+                             preferred: 120)
+        link.add(to: .main, forMode: .common)
+        panLink = link
+    }
+    private func stopPanLink(applyPending: Bool) {
+        panLink?.invalidate()
+        panLink = nil
+        if applyPending, pendingTick {
+            scrollTick()
+        }
+        pendingTick = false
+    }
+    @objc private func panLinkTick() {
+        if pendingTick {
+            pendingTick = false
+            scrollTick()
+        }
+    }
+
+    /// Interrupt a rest-settle scale animation:
+    /// freeze scale at the presentation value
+    /// and rebase baseCenters so the next drag
+    /// starts rigid from what is on screen
+    /// (1.28.37/38; called from cardPan began
+    /// and scroll willBeginDragging).
+    private func interruptSettleFreeze() {
+        settleAnimating = false
+        settleGeneration += 1
+        for i in entries.indices {
+            guard let v = entries[i].view,
+                  let keys = v.layer.animationKeys(),
+                  !keys.isEmpty,
+                  let pres = v.layer.presentation()
+            else { continue }
+            let t = pres.transform
+            if i < lastScrollScale.count,
+               t.m11 > 0 {
+                lastScrollScale[i] = CGFloat(t.m11)
+            }
+            v.layer.removeAllAnimations()
+            v.transform = CGAffineTransform(
+                a: CGFloat(t.m11), b: CGFloat(t.m12),
+                c: CGFloat(t.m21), d: CGFloat(t.m22),
+                tx: CGFloat(t.m41), ty: CGFloat(t.m42))
+            if i < baseCenters.count,
+               i < cardRects.count {
+                baseCenters[i] = CGPoint(
+                    x: cardRects[i].midX
+                        + cachedHostingDelta.x
+                        - CGFloat(t.m41),
+                    y: cardRects[i].midY
+                        + cachedHostingDelta.y
+                        - CGFloat(t.m42))
+            }
+        }
+    }
+
+    /// 1.28.43: cardPan is vertical-only
+    /// (swipe-up close). Horizontal belongs
+    /// to the native scroll pan; both begin
+    /// together, axis locks once travel is
+    /// unambiguous (>8pt). Horizontal lock =
+    /// cardPan stands down, scroll drives.
+    /// Vertical lock = scroll pan disabled
+    /// for this touch so the deck cannot
+    /// drift sideways, posters off (live
+    /// card drags), offset pinned.
+    @objc private func cardPanned(
+        _ recognizer: UIPanGestureRecognizer
+    ) {
+        switch recognizer.state {
+        case .began:
+            panIndex = cardIndex(
+                at: recognizer.location(in: view))
+            panAxisVertical = nil
+            panStartOffset = scroll.contentOffset.x
+            interruptSettleFreeze()
+            beginScrollStills()
+        case .changed:
+            guard let index = panIndex else { return }
+            let t = recognizer.translation(in: view)
+            if panAxisVertical == nil,
+               abs(t.x) + abs(t.y) > 8 {
+                panAxisVertical = abs(t.y) > abs(t.x)
+                if panAxisVertical == true {
+                    scroll.panGestureRecognizer
+                        .isEnabled = false
+                    if abs(scroll.contentOffset.x
+                           - panStartOffset) > 0.01 {
+                        scroll.contentOffset.x =
+                            panStartOffset
+                    }
+                    setPostersActive(false)
+                    endScrollStills()
+                    layoutCards()
+                }
+            }
+            guard panAxisVertical == true else { return }
+            dragOffsets[index] = lcSetGoSwitcherResistedTravel(
+                t.y, previewHeight: cardRects[index].height)
+            pendingTick = true
+            startPanLink()
+        case .ended, .cancelled, .failed:
+            stopPanLink(applyPending: true)
+            scroll.panGestureRecognizer.isEnabled = true
+            guard let index = panIndex else { return }
+            let wasVertical = panAxisVertical == true
+            panIndex = nil
+            panAxisVertical = nil
+            guard wasVertical else { return }
+            let t = recognizer.translation(in: view)
+            let v = recognizer.velocity(in: view)
+            if lcSetGoSwitcherShouldClose(
+                travel: t, startOffset: 0, velocityY: v.y,
+                previewHeight: cardRects[index].height) {
+                closeCard(index: index)
+            } else {
+                dragOffsets[index] = 0
+                UIView.animate(
+                    withDuration: 0.30, delay: 0,
+                    usingSpringWithDamping: 1,
+                    initialSpringVelocity: 0,
+                    options: [.beginFromCurrentState,
+                              .allowUserInteraction]) {
+                    self.layoutCards()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func closeCard(index: Int) {
+        setPostersActive(false)
+        // Backdrop stays opaque matte through the
+        // fade: guest alpha -> 0 reveals dark
+        // matte, not desktop/white (Jonny).
+        if let backdropView {
+            backdropView.alpha = 1
+            backdropView.isHidden = false
+            if let hosting =
+                LCSetGoQuickDock.hostingView() {
+                backdropView.frame = hosting.bounds
+                hosting.insertSubview(backdropView, at: 0)
+            }
+        }
+        let entry = entries[index]
+        let uuid = entry.uuid
+        lcSetGoLog("appSwitcher card close uuid=\(uuid)")
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        closingUUIDs.insert(uuid)
+        if index < stillViews.count {
+            stillViews[index]?.removeFromSuperview()
+            stillViews[index] = nil
+        }
+        let guest = entry.view
+        UIView.animate(
+            withDuration: 0.30, delay: 0,
+            usingSpringWithDamping: 1,
+            initialSpringVelocity: 0,
+            options: [.beginFromCurrentState,
+                      .allowUserInteraction],
+            animations: {
+                if let guest {
+                    guest.transform = guest.transform
+                        .translatedBy(
+                            x: 0,
+                            y: -guest.bounds.height * 1.1)
+                    guest.alpha = 0
+                }
+                if index < self.titleIcons.count {
+                    self.titleIcons[index].alpha = 0
+                    self.titleLabels[index].alpha = 0
+                }
+            }, completion: { [weak self] _ in
+                guard let self else { return }
+                // Restore placement, then close via
+                // QuickDock.close (hides first: no
+                // curl on any exit).
+                if index < borrowed.count {
+                    let b = borrowed[index]
+                    if let v = b.view {
+                        v.layer.removeAllAnimations()
+                        v.center = b.center
+                        v.transform = b.transform
+                        v.alpha = b.alpha
+                        v.isHidden = b.hidden
+                        v.isUserInteractionEnabled = b.interaction
+                        v.layer.cornerRadius = b.cornerRadius
+                        v.layer.masksToBounds = b.masksToBounds
+                        v.layer.zPosition = b.zPosition
+                        for (sub, wasHidden) in b.subHidden {
+                            sub.isHidden = wasHidden
+                        }
+                        for (sub, wasAlpha) in b.subAlpha {
+                            sub.alpha = wasAlpha
+                        }
+                        v.layer.borderWidth = b.borderWidth
+                        restoreLayerInput(b)
+                    }
+                    borrowed.remove(at: index)
+                }
+                closingUUIDs.remove(uuid)
+                LCSetGoQuickDock.close(uuid: uuid)
+                if index < entries.count {
+                    titleIcons[index].removeFromSuperview()
+                    titleLabels[index].removeFromSuperview()
+                    titleIcons.remove(at: index)
+                    titleLabels.remove(at: index)
+                    titleNameWidths.remove(at: index)
+                    dragOffsets.remove(at: index)
+                    if index < cachedAspects.count {
+                        cachedAspects.remove(at: index)
+                    }
+                    if index < baseCenters.count {
+                        baseCenters.remove(at: index)
+                        refWidths.remove(at: index)
+                        lastTitleAlpha.remove(at: index)
+                    }
+                    if index < lastScrollScale.count {
+                        lastScrollScale.remove(at: index)
+                    }
+                    if index < titleBaseIcon.count {
+                        titleBaseIcon.remove(at: index)
+                        titleBaseName.remove(at: index)
+                    }
+                    cardRects.remove(at: index)
+                    cardZ.remove(at: index)
+                    if index < stillViews.count {
+                        stillViews.remove(at: index)
+                    }
+                    if index < posters.count {
+                        posters[index]?.removeFromSuperview()
+                        posters.remove(at: index)
+                    }
+                    if index < posterBase.count {
+                        posterBase.remove(at: index)
+                    }
+                    if index < posterFrozenScale.count {
+                        posterFrozenScale.remove(at: index)
+                    }
+                    entries.remove(at: index)
+                }
+                if entries.isEmpty {
+                    restoreBorrowed()
+                    onDismiss?(false)
+                } else {
+                    UIView.animate(withDuration: 0.27) {
+                        self.layoutCards()
+                    }
+                }
+            })
+    }
+
+    func gestureRecognizerShouldBegin(
+        _ gestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        // 1.28.23: never gate here (see scroll view
+        // note). False = recognizer dead for the
+        // whole touch; first-sample translation is
+        // too small/diagonal to judge direction.
+        true
+    }
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+        // cardPan + scroll pan begin together;
+        // axis lock in handlers decides who acts.
+        gestureRecognizer === cardPan
+            || other === cardPan
+    }
+}
+
+
 // MARK: - 屏幕悬浮按钮 (1.25.0, Jonny)
 //
 // ZC's HomeButton ported to the plugin: one 52pt
@@ -5344,11 +9929,10 @@ enum LCSetGoGlobalCopy {
 // (alert+1, never key), AssistiveTouch rings,
 // pan to move with edge settle (edge + fraction
 // persisted in the app-group defaults, shared
-// host<->classic guest), 5s dimming. ZC dims to
-// invisible and wakes on any screen touch via a
-// sendEvent hook; the plugin dims to 0.35 instead
-// so no UIApplication hook is needed and the
-// button stays findable/tappable.
+// host<->classic guest). Jonny 2026-12-31 纠正:
+// 原来 5 秒不操作变浅 (alpha 0.35), 改成 5 秒
+// 不操作消失 (alpha 0), 再次操作屏幕时出现。
+// sendEvent 钩子只看触摸 phase。
 //
 // Actions (Jonny): tap = back to the LC desktop
 // (host: minimize all guest windows; classic
@@ -5385,6 +9969,15 @@ enum LCSetGoFloatingButton {
         LCSetGoFloatingViewController?
     private static var timer: Timer?
     private static var isGuest = false
+    // 1.28.14 guest->host touch wake (Darwin notify,
+    // ZC's goHome/closeAllApps channel shape).
+    private static let wakeName = CFNotificationName(
+        "com.jonny.lcsetgo.floatingWake" as CFString)
+    private static var wakeOnly = false
+    private static var wakeObserverInstalled = false
+    private static var lastWakePost = Date.distantPast
+    private static var lastWakeLog = Date.distantPast
+    private static let wakeToken = NSObject()
 
     static func installHost() {
         // Mirror the host switch for classic guests.
@@ -5406,6 +9999,70 @@ enum LCSetGoFloatingButton {
         start(guest: true)
     }
 
+    /// Multitask (LiveProcess) guest: no button of
+    /// its own, only the sendEvent touch watch
+    /// forwarding a throttled wake to the host,
+    /// whose button is on screen but deaf to guest
+    /// touches (they land in this process).
+    static func startGuestWake() {
+        guard enabled else {
+            lcSetGoGuestLog("floating wake off, not installed")
+            return
+        }
+        isGuest = true
+        wakeOnly = true
+        installTouchHook()
+        lcSetGoGuestLog("floating wake hook installed (liveProcess)")
+    }
+
+    private static func installWakeObserver() {
+        guard !wakeObserverInstalled else { return }
+        wakeObserverInstalled = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(wakeToken).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    LCSetGoFloatingButton.noteGuestWake()
+                }
+            },
+            wakeName.rawValue, nil, .deliverImmediately)
+        log("floating wake observer installed")
+    }
+
+    private static func noteGuestWake() {
+        guard enabled, !hiddenForSwitcher,
+              let controller, window != nil
+        else { return }
+        if Date().timeIntervalSince(lastWakeLog) > 5 {
+            lastWakeLog = Date()
+            log("floating wake from guest touch")
+        }
+        controller.showForScreenTouch()
+        controller.scheduleHideAfterIdle()
+    }
+
+    /// 1.28.32 (Jonny): no floating button over
+    /// the app switcher deck. Host only: guest
+    /// processes have no window here (wakeOnly)
+    /// and their logic is untouched. tick and
+    /// the touch/wake show paths all respect
+    /// the flag, so nothing resurrects it while
+    /// the deck is up.
+    private static var hiddenForSwitcher = false
+    static func setHiddenForSwitcher(_ hidden: Bool) {
+        guard !isGuest else { return }
+        hiddenForSwitcher = hidden
+        if hidden {
+            window?.isHidden = true
+        } else if enabled, window != nil {
+            window?.isHidden = false
+            controller?.showForScreenTouch()
+            controller?.scheduleHideAfterIdle()
+        }
+        log("floating button hiddenForSwitcher=\(hidden)")
+    }
+
     static func switchFlipped(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: defaultsKey)
         LCSetGoTrafficLights.sharedDefaults()?.set(
@@ -5420,6 +10077,8 @@ enum LCSetGoFloatingButton {
 
     private static func start(guest: Bool) {
         isGuest = guest
+        installTouchHook()
+        if !guest { installWakeObserver() }
         guard window == nil else {
             window?.isHidden = false
             controller?.showButton()
@@ -5447,7 +10106,12 @@ enum LCSetGoFloatingButton {
             }
         }
         vc.onDoubleTap = {
-            log("floating button double tap (reserved)")
+            if isGuest {
+                log("floating button double tap guest reserved")
+            } else if !LCSetGoNewUI.presentSwitcher(source: "floatingButton") {
+                log("floating button double tap switcher unavailable, goHome fallback")
+                LCSetGoTrafficLights.goHome()
+            }
         }
         let win = LCSetGoFloatingWindow(windowScene: scene)
         win.setValue(2001, forKey: "windowLevel") // .alert + 1, via KVC: UIWindowLevel arithmetic pulls Swift-overlay symbols outside the verified tbd set
@@ -5467,6 +10131,65 @@ enum LCSetGoFloatingButton {
         window = nil
         controller = nil
         log("floating button unmounted")
+    }
+
+    private static var touchHookInstalled = false
+    private static var originalSendEventIMP: IMP?
+
+    /// Screen-touch watch (Jonny): operating the
+    /// screen shows the button; 5s without operation
+    /// it disappears. Fail closed: no method, no
+    /// hook, button simply stays visible.
+    private static func installTouchHook() {
+        guard !touchHookInstalled else { return }
+        let sel = Selector(("sendEvent:"))
+        guard let method = class_getInstanceMethod(
+            UIApplication.self, sel) else {
+            log("floating button touch hook skipped: no sendEvent")
+            return
+        }
+        originalSendEventIMP = method_getImplementation(method)
+        let block: @convention(block) (UIApplication, UIEvent) -> Void = { app, event in
+            if let imp = LCSetGoFloatingButton.originalSendEventIMP {
+                typealias Fn = @convention(c) (UIApplication, Selector, UIEvent) -> Void
+                unsafeBitCast(imp, to: Fn.self)(app, sel, event)
+            }
+            LCSetGoFloatingButton.noteScreenEvent(event)
+        }
+        method_setImplementation(
+            method, imp_implementationWithBlock(block))
+        touchHookInstalled = true
+        log("floating button touch hook installed")
+    }
+
+    private static func noteScreenEvent(_ event: UIEvent) {
+        guard enabled, event.type == .touches,
+              let touches = event.allTouches,
+              touches.contains(where: {
+                  $0.phase == .began
+              }) else { return }
+        if wakeOnly {
+            // Guest process: forward the wake to the
+            // host button, throttled (ZC watches
+            // began only, in the guest).
+            guard Date().timeIntervalSince(lastWakePost)
+                    > 0.5 else { return }
+            lastWakePost = Date()
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                wakeName, nil, nil, true)
+            return
+        }
+        guard !hiddenForSwitcher,
+              let controller, let window else { return }
+        // Touches on the button itself don't count.
+        guard touches.contains(where: {
+            $0.phase == .began && $0.window !== window
+        }) else { return }
+        // ZC showButton: brighten + restart the 5s
+        // countdown from the touch.
+        controller.showForScreenTouch()
+        controller.scheduleHideAfterIdle()
     }
 
     private static func startTimer() {
@@ -5490,7 +10213,7 @@ enum LCSetGoFloatingButton {
            let scene = mainScene() {
             window?.windowScene = scene
         }
-        window?.isHidden = false
+        window?.isHidden = hiddenForSwitcher
     }
 
     private static func mainScene() -> UIWindowScene? {
@@ -5565,13 +10288,14 @@ final class LCSetGoFloatingViewController: UIViewController {
     private var isDragging = false
     private var suppressNextTap = false
     private var dragOffset = CGPoint.zero
-    private var dimGeneration: UInt = 0
+    private var idleGeneration: UInt = 0
+    private var hiddenForTouch = false
     private var edge = 1
     private var fraction: CGFloat = 0.62
 
     private static let edgeMargin: CGFloat = 6
-    private static let dimDelay: TimeInterval = 5
-    private static let dimAlpha: CGFloat = 0.35
+    private static let idleShowDelay: TimeInterval = 5
+    private static let idleAlpha: CGFloat = 0
     private static let flingCarry: CGFloat = 0.12
 
     override func loadView() {
@@ -5605,7 +10329,7 @@ final class LCSetGoFloatingViewController: UIViewController {
         super.viewDidAppear(animated)
         reloadPlacement()
         view.setNeedsLayout()
-        dimSoon()
+        showNow()
     }
 
     override func viewDidLayoutSubviews() {
@@ -5680,7 +10404,7 @@ final class LCSetGoFloatingViewController: UIViewController {
     }
 
     @objc private func touchedDown() { brighten() }
-    @objc private func letGo() { dimSoon() }
+    @objc private func letGo() { scheduleHideAfterIdle() }
 
     @objc private func longPressed(
         _ recognizer: UILongPressGestureRecognizer
@@ -5691,17 +10415,17 @@ final class LCSetGoFloatingViewController: UIViewController {
         suppressNextTap = true
         UIImpactFeedbackGenerator(style: .medium)
             .impactOccurred()
-        dimSoon()
+        scheduleHideAfterIdle()
         onLongPress?()
     }
 
     @objc private func pressed() {
         if suppressNextTap {
             suppressNextTap = false
-            dimSoon()
+            scheduleHideAfterIdle()
             return
         }
-        dimSoon()
+        scheduleHideAfterIdle()
         UIImpactFeedbackGenerator(style: .light)
             .impactOccurred()
         if let pending = pendingTap {
@@ -5755,14 +10479,15 @@ final class LCSetGoFloatingViewController: UIViewController {
                           .allowUserInteraction]) {
                 self.button.center = target
             }
-            dimSoon()
+            scheduleHideAfterIdle()
         default:
             break
         }
     }
 
     private func brighten() {
-        dimGeneration += 1
+        idleGeneration += 1
+        hiddenForTouch = false
         UIView.animate(
             withDuration: 0.15, delay: 0,
             options: [.beginFromCurrentState,
@@ -5771,30 +10496,50 @@ final class LCSetGoFloatingViewController: UIViewController {
         }
     }
 
-    private func dimSoon() {
-        dimGeneration += 1
-        let generation = dimGeneration
+    /// Operating the screen again: show at once.
+    func showForScreenTouch() {
+        idleGeneration += 1
+        hiddenForTouch = false
+        UIView.animate(
+            withDuration: 0.2, delay: 0,
+            options: [.beginFromCurrentState,
+                      .allowUserInteraction]) {
+            self.button.alpha = 1
+        }
+    }
+
+    /// 5s without operation: disappear (alpha 0,
+    /// was dim to 0.35 before Jonny's correction).
+    func scheduleHideAfterIdle() {
+        idleGeneration += 1
+        let generation = idleGeneration
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + Self.dimDelay) { [weak self] in
+            deadline: .now() + Self.idleShowDelay) { [weak self] in
             guard let self,
-                  dimGeneration == generation,
+                  idleGeneration == generation,
                   !isDragging, !button.isTracking
             else { return }
+            hiddenForTouch = true
             UIView.animate(
                 withDuration: 0.3, delay: 0,
                 options: [.beginFromCurrentState,
                           .allowUserInteraction]) {
-                self.button.alpha = Self.dimAlpha
+                self.button.alpha = Self.idleAlpha
             }
         }
+    }
+
+    private func showNow() {
+        button.alpha = 1
+        hiddenForTouch = false
+        scheduleHideAfterIdle()
     }
 
     func showButton() {
         reloadPlacement()
         view.setNeedsLayout()
         button.isHidden = false
-        brighten()
-        dimSoon()
+        showNow()
     }
 
     // Leave status bar / orientations to the app
@@ -6155,9 +10900,28 @@ final class LCSetGoPanelPresentationController:
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
-        // Drag only from top strip (grabber/nav
-        // area); content scroll/switches untouched.
-        touch.location(in: presentedView).y < 64
+        // 1.28.19 (Jonny): drag anywhere on the
+        // panel, not only the grabber strip.
+        // Touches starting on a control (switch/
+        // button) stay with the control so flips
+        // and taps still work.
+        var v = touch.view
+        while let cur = v, cur !== presentedView {
+            if cur is UIControl { return false }
+            v = cur.superview
+        }
+        return true
+    }
+    func gestureRecognizerShouldBegin(
+        _ gestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        // Only vertical drags move the panel;
+        // horizontal movement is not ours.
+        guard let pan = gestureRecognizer
+                as? UIPanGestureRecognizer,
+              let c = containerView else { return true }
+        let v = pan.velocity(in: c)
+        return abs(v.y) >= abs(v.x)
     }
     @objc private func panned(_ pan: UIPanGestureRecognizer) {
         guard let c = containerView,
@@ -6499,6 +11263,7 @@ final class LCSetGoPanelViewController: UIViewController {
         // drag-up never exposes white.
         let panelFrost = UIVisualEffectView(
             effect: panelEffect)
+        panelFrost.alpha = 0.70 // variant C
         panelFrost.translatesAutoresizingMaskIntoConstraints = false
         panelFrost.clipsToBounds = true
         panelFrost.isUserInteractionEnabled = false
@@ -6520,7 +11285,7 @@ final class LCSetGoPanelViewController: UIViewController {
         fixedTint.clipsToBounds = true
         fixedTint.backgroundColor = UIColor
             .systemBackground.withAlphaComponent(
-                panelWallpaperView == nil ? 0.12 : 0.02)
+                panelWallpaperView == nil ? 0 : 0)
         fixedTint.isUserInteractionEnabled = false
         fixedTint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(fixedTint)
@@ -6656,7 +11421,7 @@ final class LCSetGoPanelViewController: UIViewController {
         // 1.10.0: 隐藏快捷栏 own switch (Jonny
         // reopened it); 1.11.0 renamed and second.
         let quickDockSwitch = UISwitch()
-        quickDockSwitch.isOn = LCSetGoQuickDock.hideEnabled
+        quickDockSwitch.isOn = UserDefaults.standard.bool(forKey: LCSetGoQuickDock.defaultsKey)
         quickDockSwitch.addAction(UIAction { action in
             guard let toggle = action.sender as? UISwitch else { return }
             UserDefaults.standard.set(
@@ -6755,6 +11520,30 @@ final class LCSetGoPanelViewController: UIViewController {
             else { return }
             LCSetGoAutoSign.switchFlipped(toggle.isOn)
         }, for: .valueChanged)
+        // 1.28.15 (Jonny): 默认覆盖安装, default
+        // on; same-bundle install auto-replaces
+        // the existing copy, no confirm dialog.
+        let overwriteSwitch = UISwitch()
+        overwriteSwitch.isOn = LCSetGoDefaultOverwrite.enabled
+        overwriteSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            UserDefaults.standard.set(
+                toggle.isOn,
+                forKey: LCSetGoDefaultOverwrite.defaultsKey)
+            lcSetGoLog("default overwrite switch=\(toggle.isOn)")
+        }, for: .valueChanged)
+        // 1.28.17 (Jonny): 应用保活, default off;
+        // guest processes run a silent-audio loop
+        // (CZFKeepAlive route) so backgrounded
+        // apps are not suspended/killed.
+        let keepAliveSwitch = UISwitch()
+        keepAliveSwitch.isOn = LCSetGoKeepAlive.enabled
+        keepAliveSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoKeepAlive.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
         // 1.25.0 (Jonny): 自动图标颜色, default on.
         let autoIconSwitch = UISwitch()
         autoIconSwitch.isOn = LCSetGoGridDecor.autoIconEnabled
@@ -6775,6 +11564,23 @@ final class LCSetGoPanelViewController: UIViewController {
             guard let toggle = action.sender as? UISwitch
             else { return }
             LCSetGoFloatingButton.switchFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        // 1.28.4 (Jonny): new快捷栏 / App切换器, 默认关。
+        let newQuickBarSwitch = UISwitch()
+        newQuickBarSwitch.isOn = UserDefaults.standard
+            .bool(forKey: LCSetGoNewUI.quickBarKey)
+        newQuickBarSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoNewUI.quickBarFlipped(toggle.isOn)
+        }, for: .valueChanged)
+        let appSwitcherSwitch = UISwitch()
+        appSwitcherSwitch.isOn = UserDefaults.standard
+            .bool(forKey: LCSetGoNewUI.switcherKey)
+        appSwitcherSwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch
+            else { return }
+            LCSetGoNewUI.switcherFlipped(toggle.isOn)
         }, for: .valueChanged)
         // 1.27.0 (Jonny): StikJIT 整行, 系统组。
         // 左开关 (默认关) + 右导入配对文件按钮。
@@ -6899,10 +11705,23 @@ final class LCSetGoPanelViewController: UIViewController {
                 makeCard(title: "单任务控制按钮",
                          symbol: "rectangle",
                          control: globalSwitch)),
+            // 1.28.19 (Jonny): 多任务模式右边空位
+            // 填满 — new快捷栏上移补位。
+            // 1.28.38 (Jonny): App切换器单独
+            // makeCard 整行, 开关被顶到最右,
+            // 中间空一大片; 改双列左列,
+            // 右列空占位, 开关与左列对齐。
             makeRow(
                 makeCard(title: "多任务模式",
                          symbol: "rectangle.3.group",
                          control: multitaskSwitch),
+                makeCard(title: "new快捷栏",
+                         symbol: "sidebar.right",
+                         control: newQuickBarSwitch)),
+            makeRow(
+                makeCard(title: "App切换器",
+                         symbol: "rectangle.stack",
+                         control: appSwitcherSwitch),
                 UIView()),
             desktopHeader,
             makeRow(
@@ -6927,6 +11746,13 @@ final class LCSetGoPanelViewController: UIViewController {
                 makeCard(title: "模块自动签名",
                          symbol: "signature",
                          control: autoSignSwitch)),
+            makeRow(
+                makeCard(title: "默认覆盖安装",
+                         symbol: "square.and.arrow.down",
+                         control: overwriteSwitch),
+                makeCard(title: "应用保活",
+                         symbol: "heart.circle",
+                         control: keepAliveSwitch)),
             // 1.27.0 (Jonny): StikJIT 独占一行。
             makeStikJITRow(),
         ])
@@ -7372,6 +12198,8 @@ func lcStikJITInstallOpenURLHook(
 @_silgen_name("LCStikJITOpenOriginalURL")
 func lcStikJITOpenOriginalURL(_ url: UnsafePointer<CChar>)
 
+@_silgen_name("LCSetGoWakeScene")
+func lcSetGoWakeScene(_ decoratedVC: NSObject) -> Bool
 @_silgen_name("LCStikJITSetAppInfo")
 func lcStikJITSetAppInfo(_ info: NSDictionary) -> Bool
 
@@ -8004,14 +12832,28 @@ final class LCSetGoStikJIT {
         // multi-route approach as self-update, plus
         // jsDelivr CDN mirror: api -> github raw
         // redirect -> jsdelivr -> raw/manifest url.
-        // sha256+size still verify the zip, so a
-        // mirror cannot serve a wrong payload.
+        // 1.28.20: validation lives inside each
+        // route attempt. A 200 with an unparseable
+        // manifest, or a zip whose size/sha256
+        // does not match that manifest (e.g.
+        // jsDelivr @main serving one side stale),
+        // falls through to the next route; only
+        // when every route fails do we report
+        // failure. Note the sha256 comes from the
+        // same manifest, not pinned in code: it
+        // catches corruption and stale/mismatched
+        // pairs, not a mirror substituting both
+        // manifest and zip together.
         func fetchRoutes(
             _ routes: [(String, String)],
-            _ done: @escaping (Data?) -> Void
+            from start: Int = 0,
+            validate: @escaping (Data) -> String?,
+            _ done: @escaping (Data?, Int) -> Void
         ) {
             func attempt(_ i: Int) {
-                if i >= routes.count { done(nil); return }
+                if i >= routes.count {
+                    done(nil, i); return
+                }
                 let (name, urlString) = routes[i]
                 guard let url = URL(string: urlString)
                 else { attempt(i + 1); return }
@@ -8045,13 +12887,20 @@ final class LCSetGoStikJIT {
                             + "status=\(status)")
                         attempt(i + 1); return
                     }
+                    if let reason = validate(data) {
+                        lcStikJITLog(
+                            "payload fetch \(name) "
+                            + "rejected: \(reason), "
+                            + "trying next route")
+                        attempt(i + 1); return
+                    }
                     lcStikJITLog(
                         "payload fetch \(name) ok "
                         + "\(data.count) B")
-                    done(data)
+                    done(data, i)
                 }.resume()
             }
-            attempt(0)
+            attempt(start)
         }
         let manifestRoutes: [(String, String)] = [
             ("api", "https://api.github.com/repos/"
@@ -8065,20 +12914,36 @@ final class LCSetGoStikJIT {
                 + "ZCJIT/version.json"),
             ("raw", Self.payloadManifestURL),
         ]
-        fetchRoutes(manifestRoutes) { [weak self] data in
-            guard let self else { return }
-            guard let data,
-                  let obj = try? JSONSerialization
+        func parseManifest(_ data: Data)
+            -> (version: String, url: String,
+                sha: String, size: Int?)? {
+            guard let obj = try? JSONSerialization
                     .jsonObject(with: data)
                     as? [String: Any],
                   let version = obj["version"] as? String,
-                  let urlString = obj["url"] as? String,
+                  let url = obj["url"] as? String,
                   let sha = obj["sha256"] as? String
+            else { return nil }
+            return (version, url, sha,
+                    obj["size"] as? Int)
+        }
+        func attemptManifest(_ from: Int) {
+        fetchRoutes(manifestRoutes, from: from,
+                    validate: { data in
+            parseManifest(data) == nil
+                ? "manifest parse failed" : nil
+        }) { [weak self] data, manifestIndex in
+            guard let self else { return }
+            guard let data,
+                  let manifest = parseManifest(data)
             else {
                 fail("载荷清单下载失败（网络无法访问 GitHub，请换网络或开代理后重试）")
                 return
             }
-            let expectedSize = obj["size"] as? Int
+            let version = manifest.version
+            let urlString = manifest.url
+            let sha = manifest.sha
+            let expectedSize = manifest.size
             lcStikJITLog("payload manifest version="
                          + "\(version) size="
                          + "\(expectedSize ?? -1) url="
@@ -8096,25 +12961,44 @@ final class LCSetGoStikJIT {
                     + "ZCJIT/ZCJIT.framework.zip"),
                 ("raw", urlString),
             ]
-            fetchRoutes(zipRoutes) { [weak self] zipData in
-                guard let self else { return }
-                guard let zipData else {
-                    fail("载荷下载失败（网络无法访问 GitHub，请换网络或开代理后重试）")
-                    return
-                }
+            var zipMismatchSeen = false
+            fetchRoutes(zipRoutes, validate: { data in
                 if let expectedSize,
-                   zipData.count != expectedSize {
-                    fail("size mismatch "
-                         + "\(zipData.count) != "
-                         + "\(expectedSize)")
-                    return
+                   data.count != expectedSize {
+                    zipMismatchSeen = true
+                    return "size mismatch "
+                        + "\(data.count) != "
+                        + "\(expectedSize)"
                 }
-                let digest = SHA256.hash(data: zipData)
+                let digest = SHA256.hash(data: data)
                     .map { String(format: "%02x", $0) }
                     .joined()
-                guard digest.lowercased()
-                        == sha.lowercased() else {
-                    fail("sha256 mismatch")
+                if digest.lowercased()
+                    != sha.lowercased() {
+                    zipMismatchSeen = true
+                    return "sha256 mismatch"
+                }
+                return nil
+            }) { [weak self] zipData, _ in
+                guard let self else { return }
+                guard let zipData else {
+                    // Every zip route mismatched this
+                    // manifest (or was unreachable):
+                    // the manifest itself may be the
+                    // stale side, so try the next
+                    // manifest route before failing.
+                    if zipMismatchSeen,
+                       manifestIndex + 1
+                        < manifestRoutes.count {
+                        lcStikJITLog(
+                            "payload zip routes "
+                            + "exhausted, trying next "
+                            + "manifest route")
+                        attemptManifest(
+                            manifestIndex + 1)
+                    } else {
+                        fail("载荷下载失败（网络无法访问 GitHub，请换网络或开代理后重试）")
+                    }
                     return
                 }
                 lcStikJITLog("payload zip verified "
@@ -8154,6 +13038,8 @@ final class LCSetGoStikJIT {
                 }
             }
         }
+        }
+        attemptManifest(0)
     }
 
     /// Minimal zip extractor: central directory,
