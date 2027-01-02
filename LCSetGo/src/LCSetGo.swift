@@ -576,7 +576,7 @@ import CryptoKit
 import Compression
 
 enum LCSetGoInfo {
-    static let version = "1.29.0"
+    static let version = "1.30.0"
     static let buildDate = "2027-01-01"
     // 1.0.4: update check/download go through the GitHub API
     // contents endpoint first — raw.githubusercontent.com sits
@@ -812,7 +812,6 @@ final class LCSetGoGuestLights {
         tapHookInstalled = true
         lcSetGoGuestLog("lights status bar tap hook installed on UIStatusBarManager")
     }
-
     private static func keyWindow() -> UIWindow? {
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene else { continue }
@@ -2268,6 +2267,8 @@ final class LCSetGoCapsuleController: NSObject,
         lcSetGoLog("start step nocurl done")
         LCSetGoDefaultOverwrite.install()
         lcSetGoLog("start step defaultoverwrite done")
+        LCSetGoDownloadBar.install()
+        lcSetGoLog("start step downloadbar done")
         LCSetGoWindowBar.install()
         lcSetGoLog("start step windowbar done")
         LCSetGoDockCleanup.runOnce()
@@ -4072,6 +4073,7 @@ enum LCSetGoDefaultOverwrite {
 
     private static var originalIMP: IMP?
     private static var installed = false
+    private static var ghostWindow: UIWindow?
 
     static func install() {
         guard !installed else { return }
@@ -4100,6 +4102,12 @@ enum LCSetGoDefaultOverwrite {
                     presenter, sel, presented,
                     animated, completion)
             }
+            if let alert = presented as? UIAlertController,
+               LCSetGoDownloadBar.shouldSuppressCancelError(alert) {
+                lcSetGoLog("download cancel error alert suppressed")
+                completion?()
+                return
+            }
             guard LCSetGoDefaultOverwrite.enabled,
                   let alert = presented as? UIAlertController,
                   alert.preferredStyle == .alert,
@@ -4113,25 +4121,45 @@ enum LCSetGoDefaultOverwrite {
                 return
             }
             lcSetGoLog("default overwrite auto replace title=\(action.title ?? "?") actions=\(alert.actions.count)")
-            alert.view.alpha = 0
-            // Present invisible first: the host
-            // choose() finish dismisses the alert
-            // and resumes its continuation in the
-            // dismiss completion; firing the
-            // handler without presenting could
-            // leave that completion uncalled.
-            guard let imp = LCSetGoDefaultOverwrite.originalIMP else {
+            // 1.29.1: alpha-0 alert still flashed
+            // the system dimming backdrop for a
+            // frame (Jonny video). Present in a
+            // separate alpha-0 window instead:
+            // alert + dimming render there,
+            // main window untouched, host
+            // choose() dismiss completion still
+            // resumes its continuation.
+            guard let imp = LCSetGoDefaultOverwrite.originalIMP,
+                  let scene = presenter.viewIfLoaded?.window?.windowScene
+                      ?? UIApplication.shared.connectedScenes
+                          .compactMap({ $0 as? UIWindowScene }).first
+            else {
                 handler(action)
                 completion?()
                 return
             }
+            let ghost = UIWindow(windowScene: scene)
+            ghost.windowLevel = UIWindow.Level(rawValue: 2001)
+            ghost.alpha = 0
+            ghost.isUserInteractionEnabled = false
+            let root = UIViewController()
+            ghost.rootViewController = root
+            ghost.isHidden = false
+            LCSetGoDefaultOverwrite.ghostWindow = ghost
             typealias Fn = @convention(c) (
                 UIViewController, Selector,
                 UIViewController, Bool, CompBlock?) -> Void
             unsafeBitCast(imp, to: Fn.self)(
-                presenter, sel, alert, false) {
+                root, sel, alert, false) {
                     completion?()
                     handler(action)
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 1.0) {
+                        ghost.isHidden = true
+                        if LCSetGoDefaultOverwrite.ghostWindow === ghost {
+                            LCSetGoDefaultOverwrite.ghostWindow = nil
+                        }
+                    }
                 }
         }
         method_setImplementation(
@@ -4179,6 +4207,628 @@ enum LCSetGoDefaultOverwrite {
             value as AnyObject, to: HandlerBlock.self)
         return { block($0) }
     }
+}
+
+
+// MARK: - 下载进度顶部胶囊 (1.29.1, Jonny)
+//
+// LC link install shows a centered SwiftUI
+// DownloadAlert overlay (LCDownloadView:
+// DownloadAlertModifier on LCTabView, driven
+// by DownloadHelper.isDownloading). Jonny:
+// no big box in front, move progress to the
+// install progress bar area. Set hooks the
+// upstream DownloadDelegate URLSession
+// callbacks (NSObject, ObjC selectors),
+// shows a top capsule with progress + % +
+// cancel, and hides the overlay layers
+// (dim + 300pt card subtree) while active,
+// restoring opacity when done. Fail-closed:
+// class/selector missing -> log, untouched.
+enum LCSetGoDownloadBar {
+    private static var installed = false
+    private static var nativeBar: UIProgressView?
+    private static var ownBar = false
+    private static var task: URLSessionDownloadTask?
+    private static var scanTimer: Timer?
+    private static var scanLink: CADisplayLink?
+    private static var hidden: [(CALayer, Float)] = []
+    private static var active = false
+    private static var inHide = false
+    private static var suppressErrorUntil = Date.distantPast
+
+    static func install() {
+        guard !installed else { return }
+        let names = ["LiveContainerSwiftUI.DownloadDelegate",
+                     "DownloadDelegate"]
+        guard let cls = names.compactMap({
+            NSClassFromString($0) }).first else {
+            lcSetGoLog("download bar hook skipped: delegate class not found")
+            return
+        }
+        typealias WriteFn = @convention(c) (
+            AnyObject, Selector, URLSession,
+            URLSessionDownloadTask, Int64, Int64, Int64) -> Void
+        let writeSel = Selector((
+            "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:"))
+        guard let m = class_getInstanceMethod(cls, writeSel) else {
+            lcSetGoLog("download bar hook skipped: didWriteData not found")
+            return
+        }
+        let origWrite = method_getImplementation(m)
+        let writeBlock: @convention(block) (
+            AnyObject, URLSession, URLSessionDownloadTask,
+            Int64, Int64, Int64) -> Void = {
+            obj, session, dlTask, written, totalWritten, expected in
+            unsafeBitCast(origWrite, to: WriteFn.self)(
+                obj, writeSel, session, dlTask,
+                written, totalWritten, expected)
+            LCSetGoDownloadBar.update(
+                task: dlTask, done: totalWritten, total: expected)
+        }
+        method_setImplementation(
+            m, imp_implementationWithBlock(writeBlock))
+
+        typealias DoneFn = @convention(c) (
+            AnyObject, Selector, URLSession,
+            URLSessionTask, Error?) -> Void
+        let doneSel = Selector((
+            "URLSession:task:didCompleteWithError:"))
+        if let dm = class_getInstanceMethod(cls, doneSel) {
+            let origDone = method_getImplementation(dm)
+            let doneBlock: @convention(block) (
+                AnyObject, URLSession, URLSessionTask,
+                Error?) -> Void = { obj, session, t, err in
+                unsafeBitCast(origDone, to: DoneFn.self)(
+                    obj, doneSel, session, t, err)
+                LCSetGoDownloadBar.finish()
+            }
+            method_setImplementation(
+                dm, imp_implementationWithBlock(doneBlock))
+        }
+        installPreArmHooks()
+        installLayerHooks()
+        installed = true
+        lcSetGoLog("download bar hook installed")
+    }
+
+
+    /// 1.29.2: overlay renders when
+    /// isDownloading flips, before first
+    /// didWriteData (0KB frame, capsule late).
+    /// DownloadHelper creates the session +
+    /// DownloadDelegate synchronously right
+    /// after flipping isDownloading, before
+    /// SwiftUI presents the overlay. Hook
+    /// session creation to pre-arm: capsule
+    /// same turn, display-link scan hides
+    /// overlay layers the frame they appear.
+    private static func installPreArmHooks() {
+        let sessionCls: AnyClass = URLSession.self
+        typealias InitFn = @convention(c) (
+            AnyObject, Selector, URLSessionConfiguration,
+            URLSessionDelegate?, OperationQueue?) -> AnyObject
+        let initSel = Selector((
+            "initWithConfiguration:delegate:delegateQueue:"))
+        if let m = class_getInstanceMethod(sessionCls, initSel) {
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, URLSessionConfiguration,
+                URLSessionDelegate?, OperationQueue?
+            ) -> AnyObject = { obj, config, delegate, queue in
+                let session = unsafeBitCast(orig, to: InitFn.self)(
+                    obj, initSel, config, delegate, queue)
+                if let delegate,
+                   String(describing: type(of: delegate))
+                       .contains("DownloadDelegate") {
+                    LCSetGoDownloadBar.begin()
+                }
+                return session
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        typealias TaskFn = @convention(c) (
+            AnyObject, Selector, URL) -> URLSessionDownloadTask
+        let taskSel = Selector(("downloadTaskWithURL:"))
+        if let m = class_getInstanceMethod(sessionCls, taskSel) {
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, URL) -> URLSessionDownloadTask = {
+                obj, url in
+                let dlTask = unsafeBitCast(orig, to: TaskFn.self)(
+                    obj, taskSel, url)
+                if let session = obj as? URLSession,
+                   let delegate = session.delegate,
+                   String(describing: type(of: delegate))
+                       .contains("DownloadDelegate") {
+                    LCSetGoDownloadBar.begin(task: dlTask)
+                }
+                return dlTask
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+    }
+
+    /// 1.29.5 (Jonny): dim still flashes one
+    /// frame. Two leaks: (1) display-link tick
+    /// can run before SwiftUI commits the
+    /// overlay layers that frame, so they
+    /// present once and hide next tick;
+    /// (2) SwiftUI opacity transition leaves a
+    /// CABasicAnimation driving presentation
+    /// opacity after model opacity is set 0.
+    /// Fix: hook layer mounting + opacity sets
+    /// so hiding happens synchronously in the
+    /// same call stack that adds/raises the
+    /// overlay, before presentation; hideOverlay
+    /// also kills the opacity animation.
+    /// Hooks only act while a download is
+    /// active; otherwise pass through.
+    private static func installLayerHooks() {
+        let cls: AnyClass = CALayer.self
+        typealias AddFn = @convention(c) (
+            AnyObject, Selector, CALayer) -> Void
+        for name in ["addSublayer:"] {
+            let sel = Selector((name))
+            guard let m = class_getInstanceMethod(cls, sel)
+            else { continue }
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, CALayer) -> Void = { obj, sub in
+                unsafeBitCast(orig, to: AddFn.self)(obj, sel, sub)
+                LCSetGoDownloadBar.layerMounted(sub)
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        typealias InsertIdxFn = @convention(c) (
+            AnyObject, Selector, CALayer, UInt32) -> Void
+        let idxSel = Selector(("insertSublayer:atIndex:"))
+        if let m = class_getInstanceMethod(cls, idxSel) {
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, CALayer, UInt32) -> Void = {
+                obj, sub, idx in
+                unsafeBitCast(orig, to: InsertIdxFn.self)(
+                    obj, idxSel, sub, idx)
+                LCSetGoDownloadBar.layerMounted(sub)
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        typealias InsertRelFn = @convention(c) (
+            AnyObject, Selector, CALayer, CALayer?) -> Void
+        for name in ["insertSublayer:below:",
+                     "insertSublayer:above:"] {
+            let sel = Selector((name))
+            guard let m = class_getInstanceMethod(cls, sel)
+            else { continue }
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, CALayer, CALayer?) -> Void = {
+                obj, sub, rel in
+                unsafeBitCast(orig, to: InsertRelFn.self)(
+                    obj, sel, sub, rel)
+                LCSetGoDownloadBar.layerMounted(sub)
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        typealias ReplaceFn = @convention(c) (
+            AnyObject, Selector, CALayer, CALayer) -> Void
+        let repSel = Selector(("replaceSublayer:with:"))
+        if let m = class_getInstanceMethod(cls, repSel) {
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, CALayer, CALayer) -> Void = {
+                obj, old, new in
+                unsafeBitCast(orig, to: ReplaceFn.self)(
+                    obj, repSel, old, new)
+                LCSetGoDownloadBar.layerMounted(new)
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        typealias OpacityFn = @convention(c) (
+            AnyObject, Selector, Float) -> Void
+        let opSel = Selector(("setOpacity:"))
+        if let m = class_getInstanceMethod(cls, opSel) {
+            let orig = method_getImplementation(m)
+            let block: @convention(block) (
+                AnyObject, Float) -> Void = { obj, value in
+                unsafeBitCast(orig, to: OpacityFn.self)(
+                    obj, opSel, value)
+                if value > 0, let layer = obj as? CALayer {
+                    LCSetGoDownloadBar.layerMounted(layer)
+                }
+            }
+            method_setImplementation(
+                m, imp_implementationWithBlock(block))
+        }
+        lcSetGoLog("download layer hooks installed")
+    }
+
+    /// Synchronous same-stack hide when a layer
+    /// mounts or raises opacity during an active
+    /// download. Cheap gates first: only layers
+    /// already in a window, plausibly fullscreen
+    /// dim or the 300pt card, trigger a scan.
+    fileprivate static func layerMounted(_ layer: CALayer) {
+        guard active, !inHide, Thread.isMainThread else { return }
+        guard layer.opacity > 0 else { return }
+        var node: CALayer? = layer
+        var inWindow = false
+        while let current = node {
+            if current.delegate is UIWindow {
+                inWindow = true; break
+            }
+            node = current.superlayer
+        }
+        guard inWindow, let window = keyWindow() else { return }
+        let win = window.bounds
+        let frame = layer.convert(layer.bounds, to: window.layer)
+        let dimLike = frame.width >= win.width * 0.9
+            && frame.height >= win.height * 0.85
+        let cardLike = abs(frame.width - 300) < 40
+            && frame.height > 80 && frame.height < 320
+            && abs(frame.midX - win.midX) < 60
+        // A fresh container may mount before its
+        // children get final frames; a fullscreen
+        // container counts too (scan decides).
+        guard dimLike || cardLike else { return }
+        hideOverlay()
+    }
+
+    private static func begin(
+        task dlTask: URLSessionDownloadTask? = nil) {
+        let work = {
+            if let dlTask { task = dlTask }
+            guard !active else { return }
+            active = true
+            lcSetGoLog("download bar pre-arm")
+            showProgress(done: 0, total: 0)
+            hideOverlay()
+            startScan()
+        }
+        if Thread.isMainThread { work() }
+        else { DispatchQueue.main.async(execute: work) }
+    }
+
+    private static func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }.first
+    }
+
+    private static func update(
+        task dlTask: URLSessionDownloadTask,
+        done: Int64, total: Int64) {
+        DispatchQueue.main.async {
+            task = dlTask
+            if !active { begin(task: dlTask) }
+            showProgress(done: done, total: total)
+            hideOverlay()
+        }
+    }
+
+    private static func finish() {
+        DispatchQueue.main.async {
+            guard active else { return }
+            active = false
+            scanTimer?.invalidate(); scanTimer = nil
+            scanLink?.invalidate(); scanLink = nil
+            for (layer, opacity) in hidden {
+                layer.opacity = opacity
+            }
+            hidden.removeAll()
+            if ownBar { nativeBar?.removeFromSuperview() }
+            else { nativeBar?.isHidden = true }
+            nativeBar = nil; ownBar = false; task = nil
+            lcSetGoLog("download bar hide, overlay restored")
+        }
+    }
+
+    private static func startScan() {
+        scanTimer?.invalidate()
+        scanTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.15, repeats: true) { _ in
+            if active { hideOverlay() }
+        }
+        // Per-frame scan: hide overlay layers
+        // in the same frame SwiftUI adds them,
+        // before presentation.
+        scanLink?.invalidate()
+        let link = CADisplayLink(
+            target: LCSetGoDownloadBarTarget.shared,
+            selector: #selector(
+                LCSetGoDownloadBarTarget.scanTick))
+        link.preferredFrameRateRange =
+            CAFrameRateRange(minimum: 60, maximum: 120,
+                             preferred: 120)
+        link.add(to: .main, forMode: .common)
+        scanLink = link
+    }
+
+    fileprivate static func scanTick() {
+        if active { hideOverlay() }
+    }
+
+    /// 1.29.3 (Jonny): all downloads (overwrite
+    /// and new install) drive LC native install
+    /// progress bar; no icon ring, no capsule.
+    private static func showProgress(done: Int64, total: Int64) {
+        showNativeBar(done: done, total: total)
+    }
+
+    private static func showNativeBar(done: Int64, total: Int64) {
+        guard let window = keyWindow() else { return }
+        if nativeBar == nil || nativeBar?.window == nil {
+            nativeBar = findNativeBar(in: window)
+            ownBar = false
+            if nativeBar == nil, let navBar = findNavBar(in: window) {
+                let bar = UIProgressView(progressViewStyle: .bar)
+                attach(bar, to: navBar)
+                nativeBar = bar; ownBar = true
+            }
+            if nativeBar != nil {
+                lcSetGoLog("download native bar own=\(ownBar)")
+            }
+        }
+        guard let bar = nativeBar else { return }
+        bar.isHidden = false
+        if total > 0 {
+            bar.setProgress(
+                min(1, max(0, Float(done) / Float(total))),
+                animated: false)
+        } else if bar.progress == 0 {
+            bar.setProgress(0.02, animated: false)
+        }
+    }
+
+    private static func findNativeBar(
+        in window: UIWindow) -> UIProgressView? {
+        var found: UIProgressView?
+        func walk(_ view: UIView) {
+            if found != nil { return }
+            if let bar = view as? UIProgressView,
+               view.superview is UINavigationBar
+                || String(describing: type(of: view.superview ?? view))
+                    .contains("NavigationBar") {
+                found = bar; return
+            }
+            for sub in view.subviews { walk(sub) }
+        }
+        walk(window)
+        return found
+    }
+
+    private static func findNavBar(
+        in window: UIWindow) -> UINavigationBar? {
+        var found: UINavigationBar?
+        func walk(_ view: UIView) {
+            if found != nil { return }
+            if let bar = view as? UINavigationBar,
+               !bar.isHidden, bar.bounds.width > 100 {
+                found = bar; return
+            }
+            for sub in view.subviews { walk(sub) }
+        }
+        walk(window)
+        return found
+    }
+
+    private static func attach(
+        _ bar: UIProgressView, to navBar: UINavigationBar) {
+        let row = navBar.subviews.first {
+            let name = NSStringFromClass($0.classForCoder)
+            return name == "_UINavigationBarContentView"
+                || name == "UIKit.NavigationBarContentView"
+        } ?? navBar
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(
+                equalTo: row.leadingAnchor),
+            bar.trailingAnchor.constraint(
+                equalTo: row.trailingAnchor),
+            bar.bottomAnchor.constraint(
+                equalTo: row.bottomAnchor),
+        ])
+    }
+
+    fileprivate static func cancelTapped() {
+        lcSetGoLog("download bar cancel tapped")
+        // task.cancel alone surfaces NSURLErrorCancelled
+        // as an error alert (helper.cancel sets the
+        // cancelled flag first; we cannot reach it).
+        // Suppress that one alert for 5s.
+        suppressErrorUntil = Date().addingTimeInterval(5)
+        task?.cancel()
+    }
+
+    static func shouldSuppressCancelError(
+        _ alert: UIAlertController) -> Bool {
+        guard Date() < suppressErrorUntil else { return false }
+        let text = ((alert.title ?? "") + " "
+            + (alert.message ?? "")).lowercased()
+        return text.contains("cancel")
+            || text.contains("取消") || text.contains("error")
+            || text.contains("错误") || text.contains("錯誤")
+    }
+
+    /// Hide SwiftUI DownloadAlert overlay:
+    /// fullscreen dim (Color.black.opacity(0.2),
+    /// sibling of the 300pt card in upstream
+    /// LCDownloadView) and every topmost layer
+    /// inside the card rect. Restored on finish.
+    /// 1.29.4 (Jonny): screen still dimmed --
+    /// card hid but dim stayed. SwiftUI Color
+    /// does not reliably land as a layer with
+    /// backgroundColor alpha 0.1-0.35 (it can be
+    /// layer opacity, or drawn contents), so the
+    /// old isDim test missed it. Now: dim scan
+    /// runs even without the card, effective
+    /// alpha = bg alpha x layer opacity, drawn
+    /// leaf layers count, and fullscreen small
+    /// sibling subtrees along the card ancestor
+    /// chain (dim is the card's sibling) hide too.
+    private static func hideOverlay() {
+        guard !inHide, let window = keyWindow() else { return }
+        inHide = true
+        defer { inHide = false }
+        let win = window.bounds
+        var cardLayer: CALayer?
+        var cardRect: CGRect?
+        var layers: [CALayer] = []
+        func walk(_ layer: CALayer) {
+            layers.append(layer)
+            for sub in layer.sublayers ?? [] { walk(sub) }
+        }
+        walk(window.layer)
+        for layer in layers {
+            let frame = layer.convert(layer.bounds, to: window.layer)
+            if abs(frame.width - 300) < 6,
+               frame.height > 100, frame.height < 260,
+               abs(frame.midX - win.midX) < 8,
+               abs(frame.midY - win.midY) < 120,
+               layer.cornerRadius > 8 {
+                cardLayer = layer
+                cardRect = frame
+                break
+            }
+        }
+        func fullscreenish(_ frame: CGRect) -> Bool {
+            frame.width >= win.width * 0.9
+                && frame.height >= win.height * 0.85
+                && abs(frame.midX - win.midX) < 60
+                && abs(frame.midY - win.midY) < 80
+        }
+        func descendantCount(_ layer: CALayer, cap: Int) -> Int {
+            var count = 0
+            for sub in layer.sublayers ?? [] {
+                count += 1 + descendantCount(sub, cap: cap)
+                if count > cap { return count }
+            }
+            return count
+        }
+        var toHide: [CALayer] = []
+        var dimCount = 0
+        // Dim candidates anywhere: fullscreen,
+        // translucent dark fill however SwiftUI
+        // landed it, small subtree (not desktop).
+        for layer in layers where layer !== window.layer {
+            if hidden.contains(where: { $0.0 === layer }) { continue }
+            if let cardLayer, layer === cardLayer
+                || isDescendant(cardLayer, of: layer) { continue }
+            let frame = layer.convert(layer.bounds, to: window.layer)
+            guard fullscreenish(frame) else { continue }
+            guard descendantCount(layer, cap: 4) <= 4 else { continue }
+            let bgAlpha = layer.backgroundColor?.alpha ?? 0
+            let effective = bgAlpha * CGFloat(layer.opacity)
+            let translucentFill = layer.backgroundColor != nil
+                && effective > 0.04 && effective < 0.55
+            let translucentDrawn = layer.contents != nil
+                && layer.opacity > 0.04 && layer.opacity < 0.55
+            if translucentFill || translucentDrawn {
+                toHide.append(layer)
+                dimCount += 1
+            }
+        }
+        // Dim as card sibling: walk up from the
+        // card, hide fullscreen small sibling
+        // subtrees (desktop content sibling has
+        // many descendants and is excluded).
+        if let cardLayer {
+            var node: CALayer? = cardLayer
+            var depth = 0
+            while let current = node, depth < 6 {
+                if let parent = current.superlayer {
+                    for sibling in parent.sublayers ?? []
+                    where sibling !== current {
+                        if hidden.contains(where: {
+                            $0.0 === sibling }) { continue }
+                        if toHide.contains(where: {
+                            $0 === sibling }) { continue }
+                        let frame = sibling.convert(
+                            sibling.bounds, to: window.layer)
+                        if fullscreenish(frame),
+                           descendantCount(sibling, cap: 4) <= 4 {
+                            toHide.append(sibling)
+                            dimCount += 1
+                        }
+                    }
+                }
+                node = current.superlayer
+                depth += 1
+            }
+        }
+        // Card subtree layers.
+        if let card = cardRect {
+            let expanded = card.insetBy(dx: -4, dy: -4)
+            for layer in layers where layer !== window.layer {
+                if hidden.contains(where: { $0.0 === layer }) { continue }
+                if toHide.contains(where: { $0 === layer }) { continue }
+                let frame = layer.convert(layer.bounds, to: window.layer)
+                if expanded.contains(frame),
+                   frame.width > 4, frame.height > 4 {
+                    toHide.append(layer)
+                }
+            }
+        }
+        // Only topmost: skip descendants of a
+        // layer already being hidden, and never
+        // hide our own native bar subtree.
+        let barLayer = nativeBar?.layer
+        var added = 0
+        for layer in toHide {
+            var node: CALayer? = layer
+            var skip = false
+            while let current = node {
+                if current === barLayer { skip = true; break }
+                node = current.superlayer
+            }
+            if skip { continue }
+            if toHide.contains(where: {
+                $0 !== layer && isDescendant(layer, of: $0)
+            }) { continue }
+            hidden.append((layer, layer.opacity))
+            // 1.29.5: kill SwiftUI opacity
+            // transition animation, else
+            // presentation opacity keeps
+            // fading in over model 0 = flash.
+            layer.removeAnimation(forKey: "opacity")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = 0
+            CATransaction.commit()
+            added += 1
+        }
+        if added > 0 {
+            lcSetGoLog("download overlay hidden layers=\(hidden.count) dim=\(dimCount)")
+        }
+    }
+
+    private static func isDescendant(
+        _ layer: CALayer, of ancestor: CALayer) -> Bool {
+        var node = layer.superlayer
+        while let current = node {
+            if current === ancestor { return true }
+            node = current.superlayer
+        }
+        return false
+    }
+}
+
+final class LCSetGoDownloadBarTarget: NSObject {
+    static let shared = LCSetGoDownloadBarTarget()
+    @objc func cancel() { LCSetGoDownloadBar.cancelTapped() }
+    @objc func scanTick() { LCSetGoDownloadBar.scanTick() }
 }
 
 
